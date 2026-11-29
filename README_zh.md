@@ -151,29 +151,30 @@ token = ""
 `config.example.toml` 已包含两个场馆：`[venues.badminton]`（润杨羽毛球馆）与 `[venues.tennis]`（欣园网球场）。
 只要还是这两个场馆，场馆 ID 与场地 ID 都可以保留示例值；网球 `court_no` 留空，进页面后再选。
 
-### 从旧版（单场馆）config.toml 迁移
+### 从旧版（单场馆）config.toml 迁移：一条命令
 
-旧版把 `[gym]`、`[auto]`、`[courts]` 平铺在文件里。新版**不会自动改写**这份文件（服务端正在迁移窗口期，改错配置代价很高），需要手工迁移一次：
+旧版把 `[gym]`、`[auto]`、`[courts]` 平铺在文件里。新版**不会在服务端启动时自动改写**这份文件（服务端正在迁移窗口期，改错配置代价很高），但不需要手工复制：
 
 ```powershell
-Copy-Item config.toml config.toml.bak-$(Get-Date -Format yyyyMMdd-HHmmss)
+.\.venv\Scripts\Activate.ps1
+python migrate_config.py --dry-run   # 先看迁移结果，不写任何文件
+python migrate_config.py             # 备份 + 迁移 + 校验 + 原子写回
 ```
 
-1. 备份后，把旧文件的这些行搬进新结构（注释、用户信息、Token、场地映射、调优参数都原样保留）：
+脚本会：
 
-   | 旧位置 | 新位置 |
-   |---|---|
-   | `[gym] id/name` | `[venues.badminton] id/name` |
-   | `[order] offset_days` | `[venues.badminton] offset_days` |
-   | `[auto] slot_start/slot_end/save_order_at/court_no` | `[venues.badminton.auto]` 同名键 |
-   | `[courts]` | `[venues.badminton.courts]`，场地编号写成**字符串**：`8 = "1298…"` |
-   | `[tuning]` | 不变 |
+1. 自动备份成 `config.toml.bak-migrate-<时间戳>`；
+2. 把旧结构搬成多场馆结构：用户信息、Token、场地映射、调优参数与注释原样保留，整数场地编号改成字符串，并补上网球三段；
+3. 写回前逐项校验（用户信息、Token、`[order]` 其余字段、`[tuning]`、羽毛球的馆 id / 名称 / `offset_days` / 时段 / 触发时刻 / 场地映射都必须一字未变），**任何一项不一致就不写文件**；
+4. 写回后再读一次，读不出来就用备份还原。
 
-2. 再把 `[venues.tennis]`、`[venues.tennis.auto]`、`[venues.tennis.courts]` 三段从 `config.example.toml` 复制过来即可。
+失败时原文件保持不动。想回退：
 
-迁移完成后打开页面，羽毛球的目标场地、时段、触发时刻应与迁移前完全一致。若仍然启动的是旧结构，页面顶部会提示「config.toml 仍是旧版单场馆结构」，此时修改设置会失败但不会破坏文件。
+```powershell
+python migrate_config.py --rollback  # 用最近一次备份还原
+```
 
-> 迁移函数本身在 `config_model.migrate_text()`，会保留注释与原行，把整数编号转成字符串，并生成网球段；可以离线验证迁移结果，但不会未经确认地写回你的配置。
+迁移完成后打开页面，羽毛球的目标场地、时段、触发时刻应与迁移前完全一致。若是无法迁移的旧配置（比如场馆不是润杨羽毛球馆），脚本会拒绝并说明原因，此时请参照 `config.example.toml` 手工处理。
 
 ---
 

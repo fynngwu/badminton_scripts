@@ -106,11 +106,13 @@ def is_legacy_config(text: str) -> bool:
     """旧版单场馆结构：有平铺的 [courts]，或缺少 [venues.badminton]。
 
     以 tomllib 解析结果为准，注释里出现 [venues.*] 之类的文字不会误判。
+    无法解析的文件算"没法用"，按旧结构处理：只读展示，拒绝写入与迁移。
     """
     try:
-        return "courts" in tomllib_loads(text) or "badminton" not in (tomllib_loads(text).get("venues") or {})
+        data = tomllib_loads(text)
     except tomllib.TOMLDecodeError:
-        return False
+        return True
+    return "courts" in data or "badminton" not in (data.get("venues") or {})
 
 
 def _duplicate_tables(text: str) -> list[str]:
@@ -156,13 +158,13 @@ def _update_config(apply, path: Path | None = None) -> None:
     path = _config_path(path)
     previous = path.stat()
     text = path.read_text(encoding="utf-8")
-    if is_legacy_config(text):
-        raise RuntimeError(LEGACY_MIGRATION_ERROR)
     duplicates = _duplicate_tables(text)
     if duplicates:
-        # 重复表头在原来能被 tomllib 容忍的写法下只会让服务端读不到配置，
-        # 这里宁可拒绝写入，也不改坏用户的文件。
-        raise RuntimeError(f"config.toml 存在重复的表头：{', '.join(duplicates)}")
+        # 重复表头只会在读取失败时才出现：配置因此不可用，宁可拒绝写入。
+        raise RuntimeError(f"config.toml 存在重复的表头（{', '.join(duplicates)}），"
+                           f"请先修复后再保存")
+    if is_legacy_config(text):
+        raise RuntimeError(LEGACY_MIGRATION_ERROR)
     new_text = "\n".join(apply(text.splitlines())) + "\n"
     if new_text != text:
         _replace_config_file(path, new_text, previous)
