@@ -11,11 +11,10 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import sys
 import time
 
-from utils import CONFIG_PATH, RESERVATION_HOST, read_config_dict, write_config_string
+from utils import RESERVATION_HOST, read_config_dict, refresh_user
 
 log = logging.getLogger("court")
 
@@ -64,35 +63,35 @@ def _capture_issued_token(flow) -> None:  # type: ignore[no-untyped-def]
         path = flow.request.path.split("?", 1)[0]
         stamp = time.strftime("%H:%M:%S")
 
-        current = str(read_config_dict().get("order", {}).get("token", "") or "")
-        if current == token:
+        if _current_token() == token:
             return
-        write_config_string("token", token)
+        # 写入 [order].token；与会话刷新并行时每次写入都是独立的原子读改写。
+        _write(lambda: refresh_user(token, _user_values()))
         print(f"[{stamp}] [TOKEN] 签发成功 {token[:8]}... {path}")
     except Exception as e:
         print(f"[TOKEN] 写入失败: {e}", file=sys.stderr)
 
 
-def _replace_in_section(text: str, section: str, key: str, value: str) -> str:
-    """只替换 TOML 指定 section 内的字符串字段。"""
-    m = re.search(
-        rf"(?ms)^\[{re.escape(section)}\]\s*$.*?(?=^\[|\Z)",
-        text,
-    )
-    if not m:
-        raise RuntimeError(f"config.toml 缺少 [{section}]")
+def _user_values() -> dict:
+    """用户资料：只读配置里的现有值（Token 刷新时不覆盖其余字段）。"""
+    user = read_config_dict().get("user") or {}
+    return {key: str(user.get(key) or "") for key in ("id", "customer_id", "name", "tel")}
 
-    block = m.group(0)
-    new_block, n = re.subn(
-        rf'(?m)^(\s*{re.escape(key)}\s*=\s*)"[^"]*"',
-        lambda x: f'{x.group(1)}"{value}"',
-        block,
-        count=1,
-    )
-    if not n:
-        raise RuntimeError(f"config.toml 缺少 [{section}].{key}")
 
-    return text[:m.start()] + new_block + text[m.end():]
+def _current_token() -> str:
+    return str(read_config_dict().get("order", {}).get("token", "") or "")
+
+
+def _write(action) -> None:
+    """把文件写入完整重试一遍：写入失败时重新读取，不会覆盖其它线程的修改。"""
+    for attempt in range(5):
+        try:
+            action()
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise RuntimeError("config.toml 正被其他程序占用，请关闭正在编辑它的程序后重试")
+            time.sleep(0.1)
 
 
 def _capture_profile(flow) -> None:  # type: ignore[no-untyped-def]
@@ -121,26 +120,11 @@ def _capture_profile(flow) -> None:  # type: ignore[no-untyped-def]
         if missing:
             raise RuntimeError("用户资料缺少字段: " + ", ".join(missing))
 
-        text = CONFIG_PATH.read_text(encoding="utf-8")
-        for (section, key), value in values.items():
-            text = _replace_in_section(text, section, key, str(value))
+        profile = {key: str(value) for (_, key), value in values.items()}
+        # getUserInfoByUserid 不签发 Token：只更新用户资料，保留现有 [order].token。
+        token = str(data.get("token") or "") or _current_token()
+        _write(lambda: refresh_user(token, profile))
 
-        tmp = CONFIG_PATH.with_suffix(".toml.tmp")
-        tmp.write_text(text, encoding="utf-8")
-        # Windows 上目标文件被服务端或编辑器读取时 MoveFileEx 会报 WinError 5；
-        # 这类占用通常是瞬间的，短重试即可。
-        for attempt in range(5):
-            try:
-                tmp.replace(CONFIG_PATH)
-                break
-            except PermissionError:
-                if attempt == 4:
-                    tmp.unlink(missing_ok=True)
-                    raise RuntimeError(
-                        "config.toml 正被其他程序占用，请关闭正在编辑它的程序后重试")
-                time.sleep(0.1)
-
-        token = data.get("token")
         preview = f"{str(token)[:8]}..." if token else "none"
         print(
             f"[{time.strftime('%H:%M:%S')}] [PROFILE] "

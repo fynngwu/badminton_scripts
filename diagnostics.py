@@ -115,9 +115,11 @@ def _collect_runtime() -> dict:
     jobs = snap.get("jobs") or {}
     config = snap.get("config") or {}
     order_cfg = config.get("order") or {}
-    auto, leak = jobs.get("auto") or {}, jobs.get("leak") or {}
+    venue_jobs = jobs.get("venues") or {}
     vid = jobs.get("vid") or {}
     orders = snap.get("orders") or {}
+    names = {key: (value or {}).get("name") or key
+             for key, value in (config.get("venues") or {}).items()}
 
     def size(value) -> int:
         try:
@@ -125,14 +127,29 @@ def _collect_runtime() -> dict:
         except TypeError:
             return 0
 
+    def by_venue(pick) -> str:
+        parts = []
+        for key, value in venue_jobs.items():
+            text = pick(value or {})
+            if text:
+                parts.append(f"{names.get(key, key)}：{text}")
+        return "；".join(parts) or "-"
+
+    running = [f"{names.get(key, key)}/{name}" for key, group in venue_jobs.items()
+               for name in ("auto", "leak", "refresh") if (group.get(name) or {}).get("running")]
+    if vid.get("running"):
+        running.append("VID")
+
     return {
-        "running": [name for name in ("auto", "leak", "vid", "refresh")
-                    if (jobs.get(name) or {}).get("running")],
-        "auto_phase": str(auto.get("phase") or "-"),
-        "auto_msg": str(auto.get("msg") or "-"),
-        "leak_msg": str(leak.get("msg") or "-"),
-        "leak_dates": " / ".join(leak.get("dates") or []) or "-",
+        "running": running,
+        "auto_phase": by_venue(lambda j: (j.get("auto") or {}).get("phase")),
+        "auto_msg": by_venue(lambda j: (j.get("auto") or {}).get("msg")),
+        "leak_msg": by_venue(lambda j: (j.get("leak") or {}).get("msg")),
+        "leak_dates": " / ".join((((venue_jobs.get(key) or {}).get("leak") or {}).get("dates") or [""])[0]
+                                 for key in venue_jobs) or "-",
         "vid_queue": int(vid.get("count") or 0),
+        "order": (f"{names.get(order.venue, order.venue)} {order.court.name}"
+                  if order is not None else "-"),
         "orders_msg": str(orders.get("msg") or "正常"),
         "orders_count": size(orders.get("orders")),
         "target_date": str(order_cfg.get("target_date") or "-"),
@@ -325,6 +342,7 @@ def render_markdown(report: dict, *, visibility: str = "UNKNOWN") -> str:
             ("VID 队列", rt.get("vid_queue", 0)),
             ("订单查询", f"{rt.get('orders_count', 0)} 条（{rt.get('orders_msg', '-')}）"),
             ("未确认订单", "有" if rt.get("unconfirmed") else "无"),
+            ("在途订单", rt.get("order", "-")),
             ("目标日期", rt.get("target_date", "-")),
             ("Token 已配置", "是" if rt.get("token_set") else "否"),
             ("已缓存场地", rt.get("courts", 0)),
