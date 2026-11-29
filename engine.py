@@ -692,9 +692,6 @@ class Engine:
         return {"running": self.jobs.running(job_key(venue, "refresh")),
                 "date": st.refresh_date, "started_at": st.refresh_started_at}
 
-    def cached(self, venue: str, date: str) -> list[dict]:
-        return [r for (v, d, _), r in self.schedules.items() if v == venue and d == date]
-
     async def start_refresh(self, venue: str, date: str | None = None) -> dict:
         gym = self.gym(venue)
         date = date or self.target_date(venue)

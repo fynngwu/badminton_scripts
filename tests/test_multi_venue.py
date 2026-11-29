@@ -121,8 +121,8 @@ async def test_same_court_number_on_two_venues_does_not_collide(engine_obj, serv
 
     assert engine_obj.schedules[("badminton", date, "3")]["avail"] == {"19:00": "1"}
     assert engine_obj.schedules[("tennis", date, "3")]["avail"] == {"19:00": "2"}
-    assert {r["venue"] for r in engine_obj.cached("badminton", date)} == {"badminton"}
-    assert [r["court"] for r in engine_obj.cached("tennis", date)] == ["3"]
+    # 缓存键里带场馆：两个"3号场"各存一份，互不覆盖
+    assert {k[0] for k in engine_obj.schedules if k[2] == "3"} == {"badminton", "tennis"}
 
 
 # ══════════════════════════════════════════════════════

@@ -84,10 +84,6 @@ def _gym(key: str, data: dict | None, *, offset_days: int,
     defaults = DEFAULT_VENUES[key]
     gym_courts = (_courts(block.get("courts"), category=key) if courts is None
                   else courts)
-    names = block.get("court_names") or {}
-    gym_courts = tuple(Court(no=c.no, id=c.id,
-                             name=str(names.get(c.no) or c.name))
-                       for c in gym_courts)
     try:
         offset = max(0, min(2, int(block.get("offset_days", offset_days))))
     except (TypeError, ValueError):
