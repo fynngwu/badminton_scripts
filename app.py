@@ -14,7 +14,7 @@ import signal
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from datetime import date as Date
@@ -111,59 +111,111 @@ async def diagnostics_upload_ep(request: Request, d: DiagnosticsUploadIn):
 
 # ══════════════════════════════════════════════════════
 # 配置
+#
+#   场馆归属由请求体显式给出：不同浏览器可以同时停在不同的场馆，
+#   服务端不保存"当前选中场馆"。
 # ══════════════════════════════════════════════════════
+def _venue_or_404(venue: str | None) -> str:
+    try:
+        return engine.gym(venue).category
+    except KeyError as exc:
+        raise HTTPException(404, str(exc.args[0] if exc.args else exc)) from None
+
+
 @app.get("/api/state")
 async def get_state():
     return engine.snapshot()
 
 
 class ConfigIn(BaseModel):
+    venue: str | None = None
     offset_days: int | None = None
     token: str | None = None
     slot_start: str | None = None
     slot_end: str | None = None
     save_order_at: str | None = None
-    court_no: int | None = None
+    court_no: str | None = None
+    daily_restart: bool | None = None
 
 
 @app.patch("/api/config")
 async def set_config(d: ConfigIn):
+    # 配置结构有问题（例如仍是旧版单场馆结构）时先说明原因，不要等写文件才失败。
+    problem = engine.config_error
+    if problem:
+        return {"ok": False, "msg": problem}
     try:
         if d.offset_days is not None:
-            engine.update_offset_days(d.offset_days)
+            venue = _venue_or_404(d.venue)
+            engine.update_offset_days(venue, d.offset_days)
         if d.token:
             engine.update_token(d.token)
-        if any(v is not None for v in (d.slot_start, d.slot_end, d.save_order_at, d.court_no)):
-            a = engine.config.auto
-            await engine.update_auto_config(d.slot_start or a.slot_start,
-                d.slot_end or a.slot_end, d.save_order_at or a.save_order_at, d.court_no)
+        if any(v is not None for v in (d.slot_start, d.slot_end, d.save_order_at,
+                                       d.court_no, d.daily_restart)):
+            venue = _venue_or_404(d.venue)
+            a = engine.gym(venue).auto
+            await engine.update_auto_config(
+                venue, d.slot_start or a.slot_start, d.slot_end or a.slot_end,
+                d.save_order_at or a.save_order_at,
+                d.court_no if d.court_no is not None else None,
+                d.daily_restart)
         await engine.apply_config_change()
-        return {"ok": True, "target_date": engine.target_date}
+        return {"ok": True, "venues": {k: engine.target_date(k)
+                                       for k in engine.config.venues}}
+    except HTTPException:
+        raise
     except Exception as exc:
         return {"ok": False, "msg": str(exc)}
 
 
 class JobIn(BaseModel):
+    # 场馆目前没有用 PATCH 改名；id 与显示名只在任务启动时读取配置。
+    venue: str | None = None
     running: bool
     date: Date | None = None
 
 
+# 任务归属：auto/refresh/leak 属于某个场馆；vid 是全局共享资源。
+VENUE_JOBS = {"auto": (engine.start_auto, engine.stop_auto),
+              "leak": (engine.start_leak, engine.stop_leak),
+              "refresh": (engine.start_refresh, engine.stop_refresh)}
+GLOBAL_JOBS = {"vid": (engine.start_vid_pool, engine.stop_vid_pool)}
+
+
 @app.put("/api/jobs/{name}")
 async def control_job(name: str, d: JobIn):
-    jobs = {"auto": (engine.start_auto, engine.stop_auto),
-            "leak": (engine.start_leak, engine.stop_leak),
-            "vid": (engine.start_vid_pool, engine.stop_vid_pool),
-            "refresh": (engine.start_refresh, engine.stop_refresh)}
-    if name not in jobs:
-        from fastapi import HTTPException
+    if name in GLOBAL_JOBS:
+        start, stop = GLOBAL_JOBS[name]
+        if not d.running:
+            await stop()
+            return {"ok": True}
+        return await start()
+
+    if name not in VENUE_JOBS:
         raise HTTPException(404, "Unknown job")
-    start, stop = jobs[name]
+    venue = _venue_or_404(d.venue)
+    start, stop = VENUE_JOBS[name]
     if not d.running:
-        await stop()
+        await stop(venue)
         return {"ok": True}
     if name == "refresh":
-        return await start(d.date.isoformat() if d.date else None)
-    return await start()
+        return await start(venue, d.date.isoformat() if d.date else None)
+    return await start(venue)
+
+
+class ReserveIn(BaseModel):
+    venue: str | None = None
+    court_no: str
+    start: str
+    end: str
+    date: Date | None = None
+
+
+@app.post("/api/reserve")
+async def reserve_ep(d: ReserveIn):
+    venue = _venue_or_404(d.venue)
+    return await engine.reserve(venue, d.court_no, d.start, d.end,
+                                d.date.isoformat() if d.date else None)
 
 
 @app.post("/api/token/fetch")
@@ -174,18 +226,6 @@ async def token_fetch():
 @app.post("/api/mitm/restart")
 async def mitm_restart_ep():
     return {"ok": await engine.restart_mitm()}
-
-
-class ReserveIn(BaseModel):
-    court_no: int
-    start: str
-    end: str
-    date: Date | None = None
-
-
-@app.post("/api/reserve")
-async def reserve_ep(d: ReserveIn):
-    return await engine.reserve(d.court_no, d.start, d.end, d.date.isoformat() if d.date else None)
 
 
 @app.get("/api/orders")
