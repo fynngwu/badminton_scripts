@@ -62,76 +62,273 @@ RESERVATION_HOST = "reservation.sustech.edu.cn"
 
 
 
+# 场馆类别：决定检漏、跨天自动启动等场馆级行为；场馆 id 与场地映射来自配置。
+VENUE_CATEGORIES = ("badminton", "tennis")
+
+
 @dataclass(frozen=True)
 class Court:
-    no: int
-    id: str
-    name: str
+    """某场馆下的一块运动场地。编号是字符串，显示名称独立保存。"""
+
+    no: str       # 场地编号："1"…"10"、"A"、"B"
+    id: str       # 服务端 groundId，必须保持字符串
+    name: str     # 显示名称："3号场"、"练习场A场"
 
 
 # ══════════════════════════════════════════════════════
 # 配置文件读写（原子操作）
 # ══════════════════════════════════════════════════════
-def read_config_dict(path: Path = CONFIG_PATH) -> dict:
-    with path.open("rb") as f:
-        return tomllib.load(f)
+def read_config_dict(path: Path | None = None) -> dict:
+    return tomllib.loads(_config_path(path).read_text(encoding="utf-8"))
 
 
-def write_config_string(key: str, value: str, path: Path = CONFIG_PATH) -> None:
+def read_config_dict_text(path: Path | None = None) -> str:
+    return _config_path(path).read_text(encoding="utf-8")
+
+
+def _config_path(path: Path | None = None) -> Path:
+    # 每次调用都读模块属性：mitm 插件与服务端必须看同一个 CONFIG_PATH。
+    return path or CONFIG_PATH
+
+
+def tomllib_loads(text: str) -> dict:
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        # 旧版 frontend 曾把 JSON 数组写进 TOML，这一现象本身不构成结构变更信号。
+        cleaned = re.sub(r"(?m)^\s*court_order\s*=.*\r?\n?", "", text)
+        if cleaned == text:
+            raise
+        return tomllib.loads(cleaned)
+
+
+def is_legacy_config(text: str) -> bool:
+    """旧版单场馆结构：有平铺的 [courts]，或缺少 [venues.badminton]。
+
+    以 tomllib 解析结果为准，注释里出现 [venues.*] 之类的文字不会误判。
+    """
+    try:
+        return "courts" in tomllib_loads(text) or "badminton" not in (tomllib_loads(text).get("venues") or {})
+    except tomllib.TOMLDecodeError:
+        return False
+
+
+def _duplicate_tables(text: str) -> list[str]:
+    seen: set[str] = set()
+    duplicated: list[str] = []
+    for line in text.splitlines():
+        match = re.match(r"^\s*\[([^\[\]]+)\]\s*(#.*)?$", line)
+        if not match:
+            continue
+        name = match.group(1).strip()
+        if name in seen:
+            duplicated.append(name)
+        seen.add(name)
+    return duplicated
+
+
+def _section_bounds(lines: list[str], header: str) -> tuple[int, int]:
+    """返回 section 主体所在的行区间 [start, end)，end 是下一个表头或 EOF。"""
+    match = re.compile(rf"^\s*\[{re.escape(header)}\]\s*(#.*)?$")
+    for start, line in enumerate(lines):
+        if match.match(line):
+            end = start + 1
+            while end < len(lines) and not re.match(r"^\s*\[", lines[end]):
+                end += 1
+            return start + 1, end
+    raise RuntimeError(f"config.toml 缺少 [{header}]")
+
+
+def _quote(value: str) -> str:
+    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+# ══════════════════════════════════════════════════════
+# 配置文件读写（读改写，原子替换）
+#
+#   热重载读的是文件本身，所以写入必须走"读 → 改 → 校验 → 原子替换 + 保留 mtime"，
+#   否则两次写会互相覆盖，且会触发一次多余的"用户改了配置"重载。
+# ══════════════════════════════════════════════════════
+def _update_config(apply, path: Path | None = None) -> None:
+    """apply(lines) -> lines：对文件内容的全部修改一次性执行。"""
+    from state import LEGACY_MIGRATION_ERROR
+
+    path = _config_path(path)
+    previous = path.stat()
     text = path.read_text(encoding="utf-8")
-    pattern = rf'(?m)^(\s*{re.escape(key)}\s*=\s*)"[^"]*"'
-    new_text, n = re.subn(pattern, rf'\1"{value}"', text, count=1)
-    if n == 0:
-        raise RuntimeError(f"config.toml 未找到字符串字段 {key!r}")
-    path.write_text(new_text, encoding="utf-8")
+    if is_legacy_config(text):
+        raise RuntimeError(LEGACY_MIGRATION_ERROR)
+    duplicates = _duplicate_tables(text)
+    if duplicates:
+        # 重复表头在原来能被 tomllib 容忍的写法下只会让服务端读不到配置，
+        # 这里宁可拒绝写入，也不改坏用户的文件。
+        raise RuntimeError(f"config.toml 存在重复的表头：{', '.join(duplicates)}")
+    new_text = "\n".join(apply(text.splitlines())) + "\n"
+    if new_text != text:
+        _replace_config_file(path, new_text, previous)
 
 
-def write_config_int(key: str, value: int, path: Path = CONFIG_PATH) -> None:
-    text = path.read_text(encoding="utf-8")
-    pattern = rf'(?m)^(\s*{re.escape(key)}\s*=\s*)-?\d+'
-    new_text, n = re.subn(pattern, rf'\g<1>{int(value)}', text, count=1)
-    if n == 0:
-        raise RuntimeError(f"config.toml 未找到整数字段 {key!r}")
-    path.write_text(new_text, encoding="utf-8")
+def _replace_config_file(path: Path, text: str, previous) -> None:
+    probe = tomllib_loads(text)
+    if not probe:
+        raise RuntimeError("config.toml 写入内容无法解析，已放弃写入")
+    tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise RuntimeError(
+                        "config.toml 正被其他程序占用，请关闭正在编辑它的程序后重试")
+                time.sleep(0.1)
+        os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
-def write_config_string_renamed(key: str, old_key: str, value: str,
-                                path: Path = CONFIG_PATH) -> None:
-    """写字符串字段；若新字段不存在，把旧字段整行改名为新字段再写。"""
-    text = path.read_text(encoding="utf-8")
-    pattern = rf'(?m)^(\s*{re.escape(key)}\s*=\s*)"[^"]*"'
-    new_text, n = re.subn(pattern, rf'\1"{value}"', text, count=1)
-    if n:
-        path.write_text(new_text, encoding="utf-8")
-        return
-    pattern_old = rf'(?m)^(\s*){re.escape(old_key)}(\s*=\s*)"[^"]*"'
-    new_text, n = re.subn(pattern_old, rf'\1{key}\2"{value}"', text, count=1)
-    if n:
-        path.write_text(new_text, encoding="utf-8")
-        return
-    raise RuntimeError(f"config.toml 未找到字段 {key!r} 或 {old_key!r}")
+class ConfigWrite:
+    """一次 config.toml 修改：在哪张表、写哪个键、值是什么。"""
+
+    def __init__(self, section: str, key: str, value):
+        self.section, self.key, self.value = section, key, value
+
+    def apply(self, lines: list[str]) -> list[str]:
+        """把这次修改应用到 lines，返回新的行列表（不原地修改）。"""
+        if isinstance(self.value, bool):
+            rendered = f"{self.key} = {'true' if self.value else 'false'}"
+        elif isinstance(self.value, int):
+            rendered = f"{self.key} = {self.value}"
+        else:
+            rendered = f"{self.key} = {_quote(self.value)}"
+        try:
+            start, end = _section_bounds(lines, self.section)
+        except RuntimeError:
+            # 缺少目标表时追加到文件末尾，不破坏既有内容。
+            return lines + ["", f"[{self.section}]", rendered]
+        for i in range(start, end):
+            if re.match(rf"^\s*{re.escape(self.key)}\s*=", lines[i]):
+                lines[i] = rendered
+                return lines
+        # 插到段内最后一个非空行之后，避免粘在表头注释或下个段头下面。
+        pos = start
+        for i in range(start, end):
+            if lines[i].strip() and not lines[i].lstrip().startswith("#"):
+                pos = i + 1
+        lines.insert(pos, rendered)
+        return lines
 
 
-def write_config_int_renamed(key: str, old_key: str, value: int,
-                             path: Path = CONFIG_PATH) -> None:
-    """写整数字段；旧的数组/标量字段整行改名，新字段不存在则插到 [auto] 段首。"""
-    text = path.read_text(encoding="utf-8")
-    pattern = rf'(?m)^(\s*{re.escape(key)}\s*=\s*)[^\n]*'
-    new_text, n = re.subn(pattern, rf'\g<1>{int(value)}', text, count=1)
-    if n:
-        path.write_text(new_text, encoding="utf-8")
-        return
-    new_text, n = re.subn(
-        rf'(?m)^(\s*){re.escape(old_key)}(\s*=\s*)[^\n]*',
-        rf'\g<1>{key}\g<2>{int(value)}', text, count=1)
-    if n:
-        path.write_text(new_text, encoding="utf-8")
-        return
-    m = re.search(r'(?m)^\[auto\][^\n]*$', text)
-    if not m:
-        raise RuntimeError(f"config.toml 未找到 [auto] 段，无法写入 {key}")
-    new_text = text[:m.end()] + f"\n{key} = {int(value)}" + text[m.end():]
-    path.write_text(new_text, encoding="utf-8")
+def write_string(section: str, key: str, value: str, path: Path | None = None) -> None:
+    _update_config(ConfigWrite(section, key, value).apply, path)
+
+
+def write_config(*writes: ConfigWrite, path: Path | None = None) -> None:
+    """一次读改写写入多处修改：全部生效，或者文件完全不变。"""
+    def apply(lines: list[str]) -> list[str]:
+        for write in writes:
+            lines = write.apply(lines)
+        return lines
+
+    _update_config(apply, path)
+
+
+def write_int(section: str, key: str, value: int, path: Path | None = None) -> None:
+    _update_config(ConfigWrite(section, key, int(value)).apply, path)
+
+
+def write_bool(section: str, key: str, value: bool, path: Path | None = None) -> None:
+    _update_config(ConfigWrite(section, key, bool(value)).apply, path)
+
+
+def refresh_user(token: str, profile: dict, path: Path | None = None) -> None:
+    """用户资料 + Token 的一次原子写入：字段值没变就不碰文件。
+
+    旧版此处在顶层写入任何名字叫 token 的字段；新版只写 [order].token，
+    且在其它字段都没变化时完全不写文件，mtime 不变，不会触发一次配置重载。
+    """
+    try:
+        data = read_config_dict(path)
+        same = str(data.get("order", {}).get("token", "") or "") == token
+        if same and all(str((data.get("user") or {}).get(k) or "") == v
+                        for k, v in profile.items()):
+            return
+    except (OSError, tomllib.TOMLDecodeError, ValueError):
+        pass
+
+    def mutate(lines: list[str]) -> list[str]:
+        for section, key in (("user", "id"), ("user", "customer_id"),
+                             ("user", "name"), ("user", "tel")):
+            lines = ConfigWrite(section, key, profile[key]).apply(lines)
+        return ConfigWrite("order", "token", token).apply(lines)
+
+    _update_config(mutate, path)
+
+
+# ══════════════════════════════════════════════════════
+# Token 自检与自动获取（服务端已进入迁移窗口的旧结构无法配置网球场）
+# ══════════════════════════════════════════════════════
+def resolve_token() -> str:
+    """读取当前 Token。
+
+    返回文件里 [order].token 的实际值；空串说明 Token 还没有写入配置
+    （Windows 上写入失败时文件里仍是旧值或空值），由调用方判断。
+    """
+    from state import LEGACY_MIGRATION_ERROR
+
+    text = read_config_dict_text()
+    if is_legacy_config(text):
+        raise RuntimeError(LEGACY_MIGRATION_ERROR)
+    return str((tomllib_loads(text).get("order") or {}).get("token") or "")
+
+
+async def fetch_token_via_window(*, wait: float, rounds: int,
+                                 log: logging.Logger) -> tuple[str, int]:
+    """反复刷新窗口直到拿到新 Token。
+
+    返回 (token, 实际刷新轮数)；失败抛 RuntimeError。
+    """
+    from state import LEGACY_MIGRATION_ERROR
+
+    if is_legacy_config(read_config_dict_text()):
+        raise RuntimeError(LEGACY_MIGRATION_ERROR)
+    old = str(read_config_dict().get("order", {}).get("token", "") or "")
+    for round_no in range(1, rounds + 1):
+        log.info("会话刷新 %d/%d：触发窗口刷新，最多等待 %.1fs 捕获新凭证",
+                 round_no, rounds, wait)
+        started = time.monotonic()
+        try:
+            sent = await asyncio.to_thread(refresh_window)
+        except Exception as exc:
+            # 窗口线程异常时无法判断页面是否已被操作，按可能产生凭证处理。
+            sent = True
+            log.warning("预约窗口刷新异常: %s", exc)
+        refresh_ms = (time.monotonic() - started) * 1000
+        if not sent:
+            log.warning("预约窗口未确认发送 Ctrl+R，仍检查本轮是否捕获新凭证")
+
+        capture_started = time.monotonic()
+        deadline = time.monotonic() + wait
+        while True:
+            # 同一轮内的多次观察（A、A、A、B）只有不同于原值的 B 算成功。
+            try:
+                token = str(read_config_dict().get("order", {}).get("token", "") or "")
+            except (OSError, tomllib.TOMLDecodeError):
+                token = ""
+            if token and token != old:
+                log.info("✅ Token 已更新（第 %d 轮）: %s...（窗口操作 %.0fms，"
+                         "刷新后捕获 %.0fms，合计 %.0fms）",
+                         round_no, token[:8], refresh_ms,
+                         (time.monotonic() - capture_started) * 1000,
+                         refresh_ms + (time.monotonic() - capture_started) * 1000)
+                return token, round_no
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.1)
+        log.warning("第 %d/%d 轮未获得新 Token（等待 %.1fs）", round_no, rounds, wait)
+    raise RuntimeError(f"{rounds} 轮会话刷新均未获得新 Token（每轮最多等待 {wait:.1f}s）")
 
 
 # ══════════════════════════════════════════════════════
@@ -441,11 +638,16 @@ async def get_vid_once(timeout: float = 2.0,
 # ══════════════════════════════════════════════════════
 # 预约 API（走 cffi 全局 session，HTTP/2 + 连接复用）
 # ══════════════════════════════════════════════════════
-async def get_order_once(court: Court, date: str, token: str, user_id: str,
-                         timeout: float = 4.0, *, quiet: bool = False) -> dict:
-    """单次查询某个场地的时段配置；quiet 仅关闭常规 DEBUG 日志。"""
+async def get_order_once(venue_id: str, venue_name: str, court: Court, date: str,
+                         token: str, user_id: str, timeout: float = 4.0, *,
+                         quiet: bool = False) -> dict:
+    """单次查询某场馆某块场地的时段配置；quiet 仅关闭常规 DEBUG 日志。
+
+    成功时附带该场地当天的预约规则（rules），供界面与下单校验使用。
+    """
     try:
-        r = await limited_get(URL_QUERY, court_name=court.name, quiet=quiet, params={
+        r = await limited_get(URL_QUERY, court_name=f"[{venue_name}] {court.name}",
+                              quiet=quiet, params={
             "groundId": court.id, "startDate": date, "endDate": date,
             "userid": user_id, "token": token,
         }, timeout=timeout)
@@ -484,14 +686,92 @@ async def get_order_once(court: Court, date: str, token: str, user_id: str,
                 "type":         blk.get("type"),
             })
     blocks.sort(key=lambda b: b["time"])
-    return {"ok": True, "auth_fail": False, "avail": avail, "blocks": blocks}
+    return {"ok": True, "auth_fail": False, "avail": avail, "blocks": blocks,
+            "rules": BookingRules.from_query(j.get("data"))}
+
+
+@dataclass(frozen=True)
+class BookingRules:
+    """服务端查询接口给出的预约规则：时间网格、最小单位、最大时长、运营时段。
+
+    没有查询结果之前用场馆级默认值；拿到任一场地结果后以服务端为准。
+    """
+
+    block: int = 30                      # 最小预约单位（分钟）
+    max_minutes: int = 120               # 单笔最长预约时长
+    grid: tuple[int, ...] = tuple(range(8 * 60, 23 * 60 + 1, 30))
+    closed: frozenset[int] = frozenset()  # 当天固定不可预约的网格点
+
+    @classmethod
+    def from_query(cls, data) -> "BookingRules":
+        data = data if isinstance(data, dict) else {}
+        block = _positive(data.get("blockMinTime"), 30)
+        longest = _positive(data.get("maxOrderTime"), 120)
+        columns = data.get("blockColumnList")
+        grid: list[int] = []
+        for col in columns if isinstance(columns, list) else []:
+            minute = hm_minutes(str(col))
+            if minute is not None and (not grid or minute > grid[-1]):
+                grid.append(minute)
+        if len(grid) < 2:
+            return cls(block=block, max_minutes=longest)
+
+        closed = set()
+        seen: dict[str, set] = {}
+        for cfg in data.get("configList") or []:
+            for blk in (cfg or {}).get("timeBlockList") or []:
+                start = hm_minutes(norm_hm(blk.get("time", "")))
+                if start is None:
+                    continue
+                seen.setdefault(str(blk.get("status")), set()).add(start)
+        # 所有日期该网格点都是"停止开放"：不进入可预约范围。
+        if "3" in seen:
+            closed = {t for t in seen["3"] if not any(t in v for k, v in seen.items() if k != "3")}
+        return cls(block=block, max_minutes=longest,
+                   grid=tuple(grid), closed=frozenset(closed))
+
+    def to_dict(self) -> dict:
+        return {"block": self.block, "max_minutes": self.max_minutes,
+                "open": self.open_hhmm(), "closed": sorted(hhmm(t) for t in self.closed)}
+
+    def open_minutes(self) -> tuple[int, int]:
+        """首个可预约起点与最后一个可预约终点（自 00:00 起的分钟数）。"""
+        points = [t for t in self.grid if t not in self.closed]
+        if len(points) < 2:
+            return 0, 0
+        return points[0], points[-1]
+
+    def open_hhmm(self) -> tuple[str, str]:
+        return tuple(hhmm(m) for m in self.open_minutes())
+
+
+def _positive(value, default: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return number if number > 0 else default
+
+
+def hm_minutes(text: str) -> int | None:
+    text = norm_hm(text.strip()) if text else ""
+    if ":" not in text:
+        return None
+    hour, _, minute = text.partition(":")
+    if not (hour.isdigit() and minute.isdigit()):
+        return None
+    return int(hour) * 60 + int(minute)
+
+
+def hhmm(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
 async def save_order_once(
     *,
-    vid: str, court: Court, date: str, start: str, end: str, token: str,
+    vid: str, venue_id: str, venue_name: str, court: Court, date: str,
+    start: str, end: str, token: str,
     user_id: str, customer_id: str, customer_name: str, customer_tel: str,
-    gym_id: str, gym_name: str,
 ) -> dict:
     """单次 POST saveOrder。只返回原始响应 dict，不发事件、不落盘。"""
     st = f"{date} {start}:00"
@@ -505,7 +785,8 @@ async def save_order_once(
         "customerEmail": "", "customerId": customer_id,
         "customerName": customer_name, "customerTel": customer_tel,
         "endTime": et, "groundId": court.id, "groundName": court.name,
-        "groundType": "0", "gymId": gym_id, "gymName": gym_name,
+        # 下单 body 的 groundType 恒为字符串 "0"，与场地详情接口的数值 groundType 无关。
+        "groundType": "0", "gymId": venue_id, "gymName": venue_name,
         "id": vid, "isIllegal": "0", "messagePushType": "0",
         "orderDate": order_time, "startTime": st,
         "tmpEndTime": et, "tmpOrderDate": order_time, "tmpStartTime": st,
@@ -514,7 +795,8 @@ async def save_order_once(
 
     sent_at = format_stamp()
     t0 = time.monotonic()
-    log.info("→ 下单 %s 发送 @ %s (vid=%s…)", court.name, sent_at[11:], vid[:8])
+    tag = f"[{venue_name}] {court.name}"
+    log.info("→ 下单 %s 发送 @ %s (vid=%s…)", tag, sent_at[11:], vid[:8])
 
     try:
         r = await get_cffi_session().post(
@@ -524,7 +806,7 @@ async def save_order_once(
         dt_ms = int((time.monotonic() - t0) * 1000)
         returned_at = format_stamp()
         log.info("← 下单 %s 返回 @ %s (+%dms): HTTP %d | %s",
-                 court.name, returned_at[11:], dt_ms, r.status_code, r.text[:180])
+                 tag, returned_at[11:], dt_ms, r.status_code, r.text[:180])
         try:
             result = r.json()
         except Exception:
@@ -532,7 +814,7 @@ async def save_order_once(
     except Exception as e:
         dt_ms = int((time.monotonic() - t0) * 1000)
         returned_at = format_stamp()
-        log.warning("✗ 下单 %s 异常 (+%dms): %s", court.name, dt_ms, e)
+        log.warning("✗ 下单 %s 异常 (+%dms): %s", tag, dt_ms, e)
         result = {"success": False, "msg": str(e), "uncertain": True}
 
     if not isinstance(result, dict):
