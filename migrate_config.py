@@ -36,9 +36,10 @@ def _backup(path: Path) -> Path:
 def _verify(before: dict, after: dict) -> list[str]:
     """迁移只允许改变结构；这些内容必须原样保留。"""
     problems: list[str] = []
-    for section in ("user", "tuning"):
-        if before.get(section) != after.get(section):
-            problems.append(f"[{section}] 内容发生变化")
+    if before.get("user") != after.get("user"):
+        problems.append("[user] 内容发生变化")
+    if "tuning" in after and before.get("tuning") != after.get("tuning"):
+        problems.append("[tuning] 内容发生变化")
     # offset_days 会被搬到场馆段，比较时去掉它，其余 [order] 内容必须一致
     old_order = {k: v for k, v in (before.get("order") or {}).items() if k != "offset_days"}
     if old_order != (after.get("order") or {}):
@@ -80,6 +81,7 @@ def _summary(before: dict, after: dict) -> list[str]:
         f"网球：{len(tennis['courts'])} 个场地（含练习场 A/B），初始未选目标场地，"
         f"跨天自动 {'开' if (tennis.get('auto') or {}).get('daily_restart') else '关'}",
         f"Token：{'已保留' if (after.get('order') or {}).get('token') else '空（需要重新获取）'}",
+        "已删除 [tuning]：代码从不读取这段，参数已内置为默认值",
     ]
     return lines
 

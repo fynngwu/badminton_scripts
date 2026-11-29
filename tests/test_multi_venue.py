@@ -75,7 +75,8 @@ def test_legacy_config_migration_keeps_badminton_settings():
     assert badminton["auto"]["daily_restart"] is True        # 羽毛球默认保持跨天自动启动
     assert badminton["courts"] == {"1": "111", "2": "222", "9": "999", "10": "1010"}
 
-    assert data["tuning"] == {"probe_backoff": 2.5, "leak_interval": 7.0}
+    # [tuning] 代码从不读取，迁移时整段删除，避免"改了没用"
+    assert "tuning" not in data
 
     # 解析成运行时配置后，场地名称与编号都是字符串
     cfg = config_model.parse_config(data)
@@ -213,7 +214,7 @@ async def test_venue_plans_are_written_independently(engine_obj, workdir):
     assert engine_obj.gym("badminton").auto.slot_start == "16:00"
     # 其它段落与注释仍在
     text = (workdir / "config.toml").read_text(encoding="utf-8")
-    assert "[tuning]" in text and "probe_backoff" in text
+    assert "[venues.tennis.auto]" in text and "[venues.badminton.courts]" in text
 
 
 # ══════════════════════════════════════════════════════

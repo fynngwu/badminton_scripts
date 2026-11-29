@@ -26,7 +26,7 @@ def test_migrate_writes_new_structure_and_backs_up(legacy_config, capsys):
     assert data["venues"]["badminton"]["auto"]["daily_restart"] is True
     assert data["venues"]["tennis"]["auto"]["daily_restart"] is False
     assert "court_no" not in data["venues"]["tennis"]["auto"]
-    assert data["tuning"] == {"probe_backoff": 2.5, "leak_interval": 7.0}
+    assert "tuning" not in data
 
     backups = list(legacy_config.parent.glob("config.toml.bak-migrate-*"))
     assert len(backups) == 1

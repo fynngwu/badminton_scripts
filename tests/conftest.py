@@ -79,16 +79,6 @@ def load_api() -> dict:
     return json.loads((FIXTURES / "venue_api.json").read_text(encoding="utf-8"))
 
 
-def query_reply(ground_id: str, date: str) -> dict:
-    """getOrderTimeConfigList 的成功响应：把 fixture 的配置平移到目标日期。"""
-    api = load_api()["time_config"]
-    fixture_date = api["configList"][0]["date"]
-    payload = json.loads(json.dumps(api))
-    for cfg in payload["configList"]:
-        cfg["date"] = date if cfg["date"] == fixture_date else date
-    return {"success": True, "code": 200, "msg": "操作成功", "data": payload}
-
-
 def iso(days: int = 0) -> str:
     return (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d")
 

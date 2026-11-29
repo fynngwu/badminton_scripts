@@ -222,8 +222,8 @@ def migrate_text(text: str) -> str | None:
     result += ["[venues.tennis.courts]"] + [f'{key} = "{value}"' for key, value in
                                             TENNIS_COURTS.items()] + [""]
 
-    if tuning:
-        result += ["[tuning]"] + tuning + [""]
+    # [tuning] 不迁移：代码从不读取这段（参数已内置为 Tuning 默认值），
+    # 留着只会让人以为改了有用。
     for name, lines in others:
         result += [f"[{name}]"] + lines + [""]
     return "\n".join(result).rstrip("\n") + "\n"
