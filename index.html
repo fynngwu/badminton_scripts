@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>羽毛球场预约</title>
+<title>场馆预约助手</title>
 <style>
 :root{
   --bg:#0d1117; --bg-elev:#161b22; --bg-input:#0b0f16;
@@ -197,7 +197,13 @@ button:disabled {
 </head>
 <body>
 
-<h1>🏸 羽毛球场预约</h1>
+<h1>场馆预约助手</h1>
+
+<div class="card row" id="venue-switch" style="gap:8px;">
+  <label style="font-weight:700;">场馆</label>
+  <div class="row" id="venue-tabs" style="gap:6px;"></div>
+  <span class="mini" id="venue-task-note" style="margin-left:auto;"></span>
+</div>
 
 <div class="card row">
   <label>Token</label>
@@ -232,6 +238,11 @@ button:disabled {
     <input id="auto-rt" style="width:105px" placeholder="20:00:05">
     <button class="auto" id="btn-auto">启动全自动</button>
   </div>
+  <div class="row" style="margin-bottom:6px;">
+    <label>跨天自动启动</label>
+    <input type="checkbox" id="auto-daily" style="width:auto;">
+    <span class="mini" id="auto-daily-hint"></span>
+  </div>
   <div class="mini" style="margin:4px 0 8px;">
     目标场地（单选；选择新场地会取消之前的选择，启动全自动时写入 config）
   </div>
@@ -247,7 +258,7 @@ button:disabled {
   </div>
 </div>
 
-<div class="card">
+<div class="card" id="leak-card">
   <div class="row">
     <label style="font-weight:700;">常驻检漏</label>
     <button class="auto" id="btn-leak">启动检漏</button>
@@ -270,9 +281,16 @@ button:disabled {
 </div>
 
 <div class="card" id="auto-status" style="display:none">
-  <span class="pill" id="auto-phase">idle</span>
-  <span class="mini" id="auto-msg" style="margin-left:10px;"></span>
+  <div class="row"><span class="mini" id="auto-venue"></span>
+    <span class="pill" id="auto-phase">idle</span>
+    <span class="mini" id="auto-msg" style="margin-left:10px;"></span></div>
   <div class="mini" style="margin-top:8px;">已申请：<span id="auto-applied">无</span></div>
+  <div id="other-auto" class="mini" style="margin-top:6px;color:#ffa657;"></div>
+</div>
+
+<div class="card" id="order-busy" style="display:none;border-color:#6b3e0e;">
+  <span class="mini" style="color:#ffa657;">⚠ 全局订单协调：</span>
+  <span class="mini" id="order-busy-msg"></span>
 </div>
 
 <div class="section">
@@ -298,14 +316,12 @@ button:disabled {
 </div>
 
 <div class="section">
-  <h2>可抢场地 <span class="mini" style="font-weight:normal;color:#6b7280;">
-    (时长优先 · 同长按起始时间倒序 · 每段最多合并 2 小时 · 至 22:00)</span></h2>
+  <h2>可抢场地 <span class="mini" id="free-hint" style="font-weight:normal;color:#6b7280;"></span></h2>
   <div id="free"></div>
 </div>
 
 <div class="section">
-  <h2>已被占用 <span class="mini" style="font-weight:normal;color:#6b7280;">
-    (仅 08:00-22:00)</span></h2>
+  <h2>已被占用 <span class="mini" id="occ-hint" style="font-weight:normal;color:#6b7280;"></span></h2>
   <div id="occupied"></div>
 </div>
 
@@ -313,10 +329,25 @@ button:disabled {
 
 <script>
 const $ = id => document.getElementById(id);
+let sse = null;
 
 // ── 全局状态 ──
-let targetCourt = 0;
-let allCourtNos = [];
+//   config 是所有场馆的配置；state 中除 courts/logs/orders 外的内容都属于「当前场馆」。
+// 当前场馆按标签页保存在 sessionStorage：同一浏览器可以同时打开两个场馆。
+const VIEW_KEY = "court-view-venue";
+const state = {
+  config: null,
+  jobs: {},                 // {venues: {badminton: {auto, refresh, leak}, tennis: {...}}, vid, token}
+  courts: new Map(),        // "${venue}/${date}/${courtNo}" → 刷新结果
+  leakFound: {},            // venue → 检漏发现
+  lastLog: 0,
+  current: sessionStorage.getItem(VIEW_KEY) || "",
+  order: {busy: false},
+  planDirty: {slot_start: false, slot_end: false, save_order_at: false, daily_restart: false},
+};
+let streamReady = false;
+let snapshotReady = false;
+const pendingJobs = new Set();
 
 function toast(msg, kind="ok", ms=3200) {
   const box = $("toast");
@@ -327,38 +358,68 @@ function toast(msg, kind="ok", ms=3200) {
   setTimeout(() => { el.style.opacity = "0"; setTimeout(() => el.remove(), 250); }, ms);
 }
 
-function fillTimeSelect(sel, fromMin, toMin) {
-  for (let m = fromMin; m <= toMin; m += 30) {
-    const hh = String(Math.floor(m / 60)).padStart(2, "0");
-    const mm = String(m % 60).padStart(2, "0");
-    const val = `${hh}:${mm}`;
-    const opt = document.createElement("option");
-    opt.value = opt.textContent = val;
-    sel.appendChild(opt);
-  }
-}
-fillTimeSelect($("auto-ss"), 8 * 60, 21 * 60 + 30);
-fillTimeSelect($("auto-se"), 8 * 60 + 30, 22 * 60);
-
-const SCAN_START = 8 * 60;
-const SCAN_END   = 22 * 60;
-const MAX_SLOTS  = 4;
-
-let sse = null;
-let streamReady = false;
-let snapshotReady = false;
-const pendingJobs = new Set();
-const state = {jobs: {}, courts: new Map(), lastLog: 0};
-
 const escHtml = s => String(s).replace(/[&<>"']/g, c =>
   ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
 const fmtMin = m =>
   String(Math.floor(m / 60)).padStart(2, "0") + ":" +
   String(m % 60).padStart(2, "0");
 const hm2min = t => {
-  const [h, m] = t.split(":").map(Number);
+  const [h, m] = String(t).split(":").map(Number);
   return h * 60 + m;
 };
+const isTime = t => /^\d{1,2}:\d{2}$/.test(String(t || ""));
+
+// ── 当前场馆视图 ──
+const venueKeys = () => state.config?.venue_order || [];
+const venue = key => (state.config?.venues || {})[key] || null;
+const currentVenue = () => venue(state.current);
+function targetDate() { return currentVenue()?.target_date || ""; }
+function rules() {
+  return currentVenue()?.rules || {block: 30, max_minutes: 120, open: ["08:00", "22:00"], closed: []};
+}
+// 场地显示名称只来自配置（解析时已确定），界面不按编号拼名称。
+function courtName(no, venueKey) {
+  return venue(venueKey || state.current)?.courts?.[no] || String(no);
+}
+// 网格点是否在可预约范围内（服务端当天的运营时段）
+function isOpenGrid(minute) {
+  const r = rules();
+  const open = (r.open || []).map(hm2min);
+  if (open.length < 2) return true;
+  return minute >= open[0] && minute <= open[1];
+}
+function inSelectable(minute) { return isOpenGrid(minute); }
+
+// 时段下拉：起点取网格，终点取网格 + 最大预约时长；都不超过运营结束时间。
+function fillTimeSelect(sel, kind) {
+  const r = rules();
+  const keep = sel.value;
+  const open = (r.open || ["08:00", "22:00"]).map(hm2min);
+  const end = open[1], begin = open[0];
+  const limit = Math.max(1, Math.round((r.max_minutes || 120) / (r.block || 30)));
+  sel.replaceChildren();
+  const startOptions = [];
+  for (let m = begin; m <= end; m += (r.block || 30)) {
+    if (!inSelectable(m)) continue;
+    if (kind === "start" && m + (r.block || 30) > end) continue;
+    startOptions.push(m);
+  }
+  if (!startOptions.length) return;
+  const add = (minute) => {
+    const opt = document.createElement("option");
+    opt.value = opt.textContent = fmtMin(minute);
+    sel.appendChild(opt);
+  };
+  if (kind === "start") startOptions.forEach(add);
+  else {
+    const base = hm2min($("auto-ss").value || fmtMin(startOptions[0]));
+    const last = Math.min(end, base + limit * (r.block || 30));
+    for (let m = base + (r.block || 30); m <= last; m += (r.block || 30)) {
+      if (inSelectable(m)) add(m);
+    }
+  }
+  if ([...sel.options].some(o => o.value === keep)) sel.value = keep;
+}
 
 const ACTIVITY_KEYWORDS = [
   "工会", "比赛", "活动", "大会", "赛", "训练",
@@ -378,18 +439,27 @@ function isFree(avail, t) {
       || avail[String(+p[0]) + ":" + p[1]] === "1";
 }
 
+function scanRange() {
+  const open = (rules().open || ["08:00", "22:00"]).map(hm2min);
+  return {start: open[0], end: open[1]};
+}
+
 function computeRuns(avail) {
+  const r = rules();
+  const unit = r.block || 30;
+  const maxSlots = Math.max(1, Math.floor((r.max_minutes || 120) / unit));
+  const {start: scanStart, end: scanEnd} = scanRange();
   const runs = [];
-  let i = SCAN_START;
-  while (i < SCAN_END) {
-    if (!isFree(avail, fmtMin(i))) { i += 30; continue; }
+  let i = scanStart;
+  while (i < scanEnd) {
+    if (!isFree(avail, fmtMin(i))) { i += unit; continue; }
     let j = i;
-    while (j < SCAN_END && isFree(avail, fmtMin(j))) j += 30;
+    while (j < scanEnd && isFree(avail, fmtMin(j))) j += unit;
     let s = i;
     while (s < j) {
-      const e = Math.min(s + MAX_SLOTS * 30, j);
+      const e = Math.min(s + maxSlots * unit, j);
       runs.push({ start: fmtMin(s), end: fmtMin(e) });
-      s += MAX_SLOTS * 30;
+      s += maxSlots * unit;
     }
     i = j;
   }
@@ -431,22 +501,29 @@ function groupByName(spans) {
     a.name.localeCompare(b.name, "zh-Hans-CN"));
 }
 
+// 当前场馆、当前日期下已刷新的场地
+function venueCourts() {
+  const v = state.current, d = targetDate();
+  return [...state.courts.values()].filter(r => r.venue === v && r.date === d);
+}
+
 function renderFree() {
   const freeByStart = {};
-  for (const r of state.courts.values()) {
-    if (r.date !== $("cur-date").textContent) continue;
+  for (const r of venueCourts()) {
     for (const run of computeRuns(r.avail)) {
-      (freeByStart[run.start] ||= []).push({court: r.court, ...run});
+      (freeByStart[run.start] ||= []).push({court: r.court, name: r.name, ...run});
     }
   }
   const box = $("free");
   const starts = Object.keys(freeByStart);
+  const r = rules();
+  $("free-hint").textContent = `(时长优先 · 同长按起始时间倒序 · 每段最多合并 ${r.max_minutes} 分钟 · 至 ${(r.open || [])[1] || "22:00"})`;
   if (!starts.length) { box.innerHTML = `<div class="hint">暂无空闲场地</div>`; return; }
 
   const groups = starts.map(st => {
     const items = [...freeByStart[st]]
       .map(i => ({ ...i, dur: hm2min(i.end) - hm2min(i.start) }))
-      .sort((a, b) => b.dur - a.dur || a.court - b.court);
+      .sort((a, b) => b.dur - a.dur || String(a.court).localeCompare(String(b.court), "zh-Hans-CN", {numeric: true}));
     return { st, items, maxDur: items[0].dur };
   });
 
@@ -455,11 +532,12 @@ function renderFree() {
     || hm2min(b.st) - hm2min(a.st)
   );
 
+  const venueKey = escHtml(state.current);
   box.innerHTML = groups.map(({ st, items }) => {
     const rows = items.map(i =>
       `<button class="avail-btn"
-        data-date="${escHtml($("cur-date").textContent)}" data-court="${i.court}" data-start="${i.start}" data-end="${i.end}">
-        ${i.court}号场 · ${i.start}-${i.end}
+        data-venue="${venueKey}" data-date="${escHtml(targetDate())}" data-court="${escHtml(i.court)}" data-start="${i.start}" data-end="${i.end}">
+        ${escHtml(courtName(i.court))} · ${i.start}-${i.end}
       </button>`).join("");
     return `<div class="occ-group" style="border-left-color:#2ea043;">
       <div class="occ-head">
@@ -471,15 +549,20 @@ function renderFree() {
   }).join("");
 }
 
+const courtSort = (a, b) =>
+  String(a.court ?? a).localeCompare(String(b.court ?? b), "zh-Hans-CN", {numeric: true});
+const courtLabel = (no, name) => name || courtName(no);
+
 function renderOccupied() {
   const allSpans = [];
-  for (const r of state.courts.values()) {
-    if (r.date !== $("cur-date").textContent) continue;
-    const blocks = (r.blocks || []).filter(b => b && b.time && b.time < "22:00");
-    for (const sp of mergeBlocks(blocks)) allSpans.push({...sp, court: r.court});
+  const openEnd = (rules().open || ["08:00", "22:00"])[1];
+  for (const r of venueCourts()) {
+    const blocks = (r.blocks || []).filter(b => b && b.time && b.time < openEnd);
+    for (const sp of mergeBlocks(blocks)) allSpans.push({...sp, court: r.court, courtName: r.name});
   }
 
   const box = $("occupied");
+  $("occ-hint").textContent = `(仅 ${(rules().open || ["08:00", "22:00"])[0]}-${openEnd})`;
   if (!allSpans.length) { box.innerHTML = `<div class="hint">暂无占用信息</div>`; return; }
 
   const courses = [], activities = [], evening = [], day = [];
@@ -494,21 +577,21 @@ function renderOccupied() {
   let html = "";
 
   if (courses.length) {
-    courses.sort((a, b) => a.start.localeCompare(b.start) || a.court - b.court);
+    courses.sort((a, b) => a.start.localeCompare(b.start) || String(a.court).localeCompare(String(b.court), "zh-Hans-CN", {numeric: true}));
     const timeGroups = new Map();
     for (const c of courses) {
       const k = `${c.start}-${c.end}`;
       if (!timeGroups.has(k)) timeGroups.set(k, []);
-      if (!timeGroups.get(k).includes(c.court)) timeGroups.get(k).push(c.court);
+      if (!timeGroups.get(k).some(x => x.court === c.court)) timeGroups.get(k).push(c);
     }
     html += `<div class="occ-category">
       <h3 class="occ-cat-title">📚 课程时间 <span class="mini">(固定占用)</span></h3>
       <div class="occ-courses">`;
     for (const time of [...timeGroups.keys()].sort()) {
-      const courts = timeGroups.get(time).sort((a, b) => a - b);
+      const courts = timeGroups.get(time).sort(courtSort);
       html += `<div class="course-row">
         <span class="course-time">${escHtml(time)}</span>
-        <span class="course-courts">${courts.map(c => c + "号场").join(" / ")}</span>
+        <span class="course-courts">${courts.map(c => escHtml(courtLabel(c.court, c.courtName))).join(" / ")}</span>
       </div>`;
     }
     html += `</div></div>`;
@@ -519,8 +602,8 @@ function renderOccupied() {
       <h3 class="occ-cat-title">🏆 活动 / 团体征用</h3>`;
     for (const g of groupByName(activities)) {
       const items = g.spans
-        .sort((a, b) => a.start.localeCompare(b.start) || a.court - b.court)
-        .map(s => `<span class="occ-item">${s.court}号场 ${escHtml(s.start)}-${escHtml(s.end)}</span>`)
+        .sort((a, b) => a.start.localeCompare(b.start) || courtSort(a, b))
+        .map(s => `<span class="occ-item">${escHtml(courtLabel(s.court, s.courtName))} ${escHtml(s.start)}-${escHtml(s.end)}</span>`)
         .join("");
       html += `<div class="occ-group" style="border-left-color:#a371f7;">
         <div class="occ-head">
@@ -539,8 +622,8 @@ function renderOccupied() {
       <h3 class="occ-cat-title">🔥 晚间热门时段抢场者 <span class="mini">(18:00-22:00)</span></h3>`;
     for (const g of groupByName(evening)) {
       const items = g.spans
-        .sort((a, b) => a.start.localeCompare(b.start) || a.court - b.court)
-        .map(s => `<span class="occ-item" style="background:#2a1f3d;border-color:#4a3670;color:#d2a8ff;">${s.court}号场 ${escHtml(s.start)}-${escHtml(s.end)}</span>`)
+        .sort((a, b) => a.start.localeCompare(b.start) || courtSort(a, b))
+        .map(s => `<span class="occ-item" style="background:#2a1f3d;border-color:#4a3670;color:#d2a8ff;">${escHtml(courtLabel(s.court, s.courtName))} ${escHtml(s.start)}-${escHtml(s.end)}</span>`)
         .join("");
       const meta = [g.code, g.tel, g.type].filter(Boolean).join(" · ");
       html += `<div class="occ-group" style="border-left-color:#f0883e;">
@@ -563,16 +646,17 @@ function renderOccupied() {
     }
     const starts = [...byStart.keys()].sort();
     const peopleSet = new Set(day.map(s => s.name));
+    const dayRange = `08:00-18:00`;
 
     html += `<details class="occ-fold">
-      <summary>👥 其他时段散客 (白天 08:00-18:00) —— 共 ${peopleSet.size} 人 / ${day.length} 段，点击展开</summary>
+      <summary>👥 其他时段散客 (白天 ${dayRange}) —— 共 ${peopleSet.size} 人 / ${day.length} 段，点击展开</summary>
       <div style="margin-top:12px;">`;
 
     for (const st of starts) {
       const items = byStart.get(st).sort((a, b) =>
-        a.court - b.court || a.end.localeCompare(b.end));
+        courtSort(a, b) || a.end.localeCompare(b.end));
       const rows = items.map(s =>
-        `<span class="occ-item">${s.court}号场 · <b style="color:#c9d1d9;">${escHtml(s.name)}</b> · ${escHtml(s.start)}-${escHtml(s.end)}</span>`
+        `<span class="occ-item">${escHtml(courtLabel(s.court, s.courtName))} · <b style="color:#c9d1d9;">${escHtml(s.name)}</b> · ${escHtml(s.start)}-${escHtml(s.end)}</span>`
       ).join("");
       html += `<div class="occ-group" style="border-left-color:#2c3440;">
         <div class="occ-head">
@@ -590,9 +674,11 @@ function renderOccupied() {
 
 function render() { renderFree(); renderOccupied(); }
 function onResult(r) {
-  if (!r || !r.ok) return;
-  state.courts.set(`${r.date}/${r.court}`, r);
-  render();
+  if (!r) return;
+  const key = `${r.venue}/${r.date}/${r.court}`;
+  if (!r.ok) { state.courts.delete(key); return render(); }
+  state.courts.set(key, r);
+  if (r.venue === state.current) render();
 }
 
 function addLog(e) {
@@ -606,60 +692,93 @@ function addLog(e) {
   while (el.childNodes.length > 400) el.removeChild(el.lastChild);
 }
 
-// ── 目标场地选择器（严格单选） ──
-function renderCourtPicker() {
-  const box = $("court-picker");
-  box.innerHTML = "";
-  if (!allCourtNos.length) {
-    box.innerHTML = `<div class="hint">未从 config 读取到场地</div>`;
-    return;
-  }
-  for (const no of allCourtNos) {
+// ── 场馆切换 ──
+function renderVenueTabs() {
+  const box = $("venue-tabs");
+  box.replaceChildren();
+  for (const key of venueKeys()) {
+    const v = venue(key);
     const el = document.createElement("div");
-    const on = targetCourt === no;
+    const on = key === state.current;
     el.className = "court-pick" + (on ? " on" : "");
-    el.textContent = `${no}号场`;
-    el.setAttribute("role", "radio");
-    el.setAttribute("aria-checked", on ? "true" : "false");
-    el.addEventListener("click", async () => {
-      targetCourt = no;
-      renderCourtPicker();
-      await saveAutoPlan({ requireCourt: true });
-    });
+    el.textContent = `${v.icon || ""} ${v.name}`;
+    el.setAttribute("role", "tab");
+    el.setAttribute("aria-selected", on ? "true" : "false");
+    el.addEventListener("click", () => switchVenue(key));
     box.appendChild(el);
   }
 }
 
-// 从 config.toml 派生的配置同步到 UI
-function applyConfig(cfg) {
-  const o = cfg.order || {};
+function switchVenue(key) {
+  if (!venue(key) || key === state.current) return;
+  state.current = key;
+  sessionStorage.setItem(VIEW_KEY, key);
+  state.planDirty = {slot_start: false, slot_end: false, save_order_at: false, daily_restart: false};
+  renderVenueTabs();
+  applyVenueView();
+  renderJobs(state.jobs);
+  render();
+}
+
+// 只刷新「当前场馆」相关的控件；另一个场馆的后台任务不受影响。
+function applyVenueView() {
+  const v = currentVenue();
+  if (!v) return;
   const sel = $("date-offset");
-  if (typeof o.offset_days === "number") {
-    if (sel.value !== String(o.offset_days)) sel.value = String(o.offset_days);
-  }
-  if (o.target_date) $("cur-date").textContent = o.target_date;
-  const tok = $("token");
-  tok.placeholder = o.token_set
-    ? "已配置（粘贴新 token 覆盖）"
-    : "粘贴 token";
+  if (sel.value !== String(v.offset_days)) sel.value = String(v.offset_days);
+  $("cur-date").textContent = v.target_date || "-";
 
-  const a = cfg.auto;
-  $("auto-ss").value = a.slot_start;
-  $("auto-se").value = a.slot_end;
-  $("auto-rt").value = a.save_order_at;
+  // 预约偏好按场馆恢复。用户正在编辑的字段（planDirty）不覆盖；
+  // 其它标签页保存配置触发的刷新也不会冲掉没保存的输入。
+  if (!state.planDirty.save_order_at) $("auto-rt").value = v.auto.save_order_at;
+  fillTimeSelect($("auto-ss"), "start");
+  if (!state.planDirty.slot_start
+      && [...$("auto-ss").options].some(o => o.value === v.auto.slot_start))
+    $("auto-ss").value = v.auto.slot_start;
+  fillTimeSelect($("auto-se"), "end");
+  if (!state.planDirty.slot_end
+      && [...$("auto-se").options].some(o => o.value === v.auto.slot_end))
+    $("auto-se").value = v.auto.slot_end;
+  if (!state.planDirty.daily_restart) $("auto-daily").checked = !!v.auto.daily_restart;
+  $("auto-daily-hint").textContent = v.auto.daily_restart
+    ? "跨天后自动启动本场馆的全自动模式" : "跨天后不自动启动";
 
-  // 目标场：由 config + 场地清单驱动；旧多场地配置显示为未选择
-  const courtsCfg = cfg.courts || {};
-  allCourtNos = Object.keys(courtsCfg).map(Number).sort((x, y) => x - y);
-  const configured = Number(a.court_no);
-  targetCourt = allCourtNos.includes(configured) ? configured : 0;
+  $("leak-card").style.display = v.supports_leak ? "" : "none";
   renderCourtPicker();
 
   // 只读参数展示
-  if (o.target_date) $("p-date").textContent = o.target_date;
-  $("p-slot").textContent = `${a.slot_start} - ${a.slot_end}`;
-  $("p-refresh").textContent = a.save_order_at;
-  $("p-courts").textContent = targetCourt ? `${targetCourt}号场` : "未配置";
+  if (v.target_date) $("p-date").textContent = v.target_date;
+  $("p-slot").textContent = `${v.auto.slot_start} - ${v.auto.slot_end}`;
+  $("p-refresh").textContent = v.auto.save_order_at;
+  $("p-courts").textContent = v.auto.court_no
+    ? courtName(v.auto.court_no) : "未配置";
+}
+
+// ── 目标场地选择器（单选，编号是字符串） ──
+function renderCourtPicker() {
+  const box = $("court-picker");
+  const v = currentVenue();
+  box.replaceChildren();
+  const nos = Object.keys(v?.courts || {});
+  if (!nos.length) {
+    box.innerHTML = `<div class="hint">未从 config 读取到场地</div>`;
+    return;
+  }
+  nos.sort((a, b) => a.localeCompare(b, "zh-Hans-CN", {numeric: true}));
+  for (const no of nos) {
+    const el = document.createElement("div");
+    const on = v.auto.court_no === no;
+    el.className = "court-pick" + (on ? " on" : "");
+    el.textContent = courtName(no);
+    el.setAttribute("role", "radio");
+    el.setAttribute("aria-checked", on ? "true" : "false");
+    el.addEventListener("click", async () => {
+      // 立即写入本场馆的预约偏好，再重新渲染。
+      if (!await saveAutoPlan({courtNo: no})) return;
+      renderCourtPicker();
+    });
+    box.appendChild(el);
+  }
 }
 
 async function readState() {
@@ -672,6 +791,23 @@ async function readState() {
   return d;
 }
 
+// 从 config 派生的视图同步到 UI
+function applyConfig(cfg) {
+  const v = cfg.venues || {};
+  if (!v[state.current] || state.current === "") {
+    state.current = v[cfg.default_venue] ? cfg.default_venue : (cfg.venue_order || [])[0] || "";
+  }
+  state.config = cfg;
+  if (cfg.error) toast(cfg.error, "err", 9000);
+  renderVenueTabs();
+  applyVenueView();
+
+  const tok = $("token");
+  tok.placeholder = cfg.order?.token_set
+    ? "已配置（粘贴新 token 覆盖）"
+    : "粘贴 token";
+}
+
 async function loadConfig() {
   try { applyConfig((await readState()).config); }
   catch (e) { toast(e.message, "err"); }
@@ -682,15 +818,20 @@ async function loadConfig() {
 // ══════════════════════════════════════════════════════
 function renderJobs(jobs) {
   state.jobs = jobs;
-  const {vid, auto, refresh, leak} = jobs;
-  $("vid-count").textContent = vid.count;
+  const {vid = {}, venues = {}} = jobs;
+  const v = venues[state.current] || {};
+  const {auto = {}, refresh = {}, leak} = v;
+
+  $("vid-count").textContent = vid.count ?? 0;
   $("btn-vid").textContent = vid.running ? "停止 VID" : "启动 VID";
-  const last = vid.stats.at(-1);
+  const last = (vid.stats || []).at(-1);
   $("last-solve").textContent = last ? `最近 solve：${last.ok ? last.total_ms + "ms" : "失败"}` : "最近 solve：-";
   renderControls();
-  $("btn-refresh").textContent = refresh.running ? "刷新中…" : "刷新场地";
+
+  $("btn-refresh").textContent = refresh.running ? `刷新中…（${refresh.date || ""}）` : "刷新场地";
   $("btn-auto").textContent = auto.running ? "停止全自动" : "启动全自动";
-  $("auto-status").style.display = auto.phase === "idle" ? "none" : "";
+  $("auto-status").style.display = (auto.phase || "idle") === "idle" ? "none" : "";
+  $("auto-venue").textContent = `${currentVenue()?.icon || ""} ${currentVenue()?.name || ""}`;
   $("auto-phase").textContent = auto.phase;
   $("auto-msg").textContent = auto.msg;
   $("auto-applied").textContent = (auto.applied || []).map(a => {
@@ -703,14 +844,30 @@ function renderJobs(jobs) {
     if (a.elapsed_ms) parts.push(`耗时 ${a.elapsed_ms}ms`);
     return parts.join(" · ");
   }).join(" / ") || "无";
-  $("btn-leak").textContent = leak.running ? "停止检漏" : "启动检漏";
-  const indicator = $("leak-indicator");
-  indicator.textContent = !streamReady ? "○ 状态未实时同步" : leak.running
-    ? (leak.paused ? "● 定时暂停" : "● 运行中")
-    : "○ 已停止";
-  indicator.style.color = !streamReady ? "#ffa657" : leak.running
-    ? (leak.paused ? "#ffa657" : "#7ee787") : "var(--text-dim)";
-  $("leak-status").textContent = `${leak.msg} | 目标：${leak.dates.join(" / ") || "无"}`;
+
+  // 另一个场馆正在运行的任务
+  const others = [];
+  for (const [key, jobsOf] of Object.entries(venues)) {
+    if (key === state.current) continue;
+    const name = venue(key)?.name || key;
+    const running = Object.entries(jobsOf)
+      .filter(([k, j]) => j && j.running)
+      .map(([k]) => ({auto: "全自动", refresh: "刷新场地", leak: "检漏"}[k] || k));
+    if (running.length) others.push(`${name}：${running.join(" / ")} 运行中`);
+  }
+  $("other-auto").textContent = others.length ? "后台仍在运行 → " + others.join("；") : "";
+
+  if (leak) {
+    $("btn-leak").textContent = leak.running ? "停止检漏" : "启动检漏";
+    const indicator = $("leak-indicator");
+    indicator.textContent = !streamReady ? "○ 状态未实时同步" : leak.running
+      ? (leak.paused ? "● 定时暂停" : "● 运行中")
+      : "○ 已停止";
+    indicator.style.color = !streamReady ? "#ffa657" : leak.running
+      ? (leak.paused ? "#ffa657" : "#7ee787") : "var(--text-dim)";
+    $("leak-status").textContent = `${leak.msg} | 目标：${(leak.dates || []).join(" / ") || "无"}`;
+    renderLeak(state.leakFound[state.current]);
+  }
 }
 
 const LEAK_RESULT = {
@@ -727,7 +884,7 @@ function renderLeak(d) {
   if (!d) return;
   const found = document.createElement("div");
   found.className = "mini";
-  found.textContent = `🕒 发现 ${d.found_at || "-"} · ${d.court}号场 · `
+  found.textContent = `🕒 发现 ${d.found_at || "-"} · ${courtName(d.court)} · `
     + `📅 ${d.date} ${d.start}-${d.end}`;
   const order = document.createElement("div");
   order.className = "mini";
@@ -738,10 +895,29 @@ function renderLeak(d) {
   $("leak-found").append(found, order);
 }
 
+function renderOrderState(o) {
+  state.order = o || {busy: false};
+  $("order-busy").style.display = state.order.busy ? "" : "none";
+  if (state.order.busy) {
+    const name = venue(state.order.venue)?.name || state.order.venue;
+    const where = state.order.venue === state.current ? "当前场馆" : name;
+    $("order-busy-msg").textContent =
+      `${where} ${state.order.date} ${courtName(state.order.court, state.order.venue)} ${state.order.start}-${state.order.end}`
+      + `（${state.order.scope}/${state.order.phase}）`;
+  }
+}
+
 function renderControls() {
+  const v = state.jobs.venues?.[state.current] || {};
+  const supportsLeak = currentVenue()?.supports_leak;
+  const disabled = {
+    vid: pendingJobs.has("vid"),
+    refresh: pendingJobs.has("refresh") || (streamReady && !!v.refresh?.running),
+    auto: pendingJobs.has("auto"),
+    leak: pendingJobs.has("leak") || !supportsLeak,
+  };
   for (const name of ["vid", "refresh", "auto", "leak"]) {
-    $("btn-" + name).disabled = pendingJobs.has(name) ||
-      (name === "refresh" && streamReady && !!state.jobs.refresh?.running);
+    $("btn-" + name).disabled = disabled[name];
   }
 }
 
@@ -752,12 +928,15 @@ function renderOrders(d) {
   box.replaceChildren();
   $("orders-status").textContent = d.ok
     ? `当前有效预约 ${d.orders.length} 笔` : `订单未同步：${d.msg || "未知错误"}`;
+  const gymName = gymId => Object.values(state.config?.venues || {})
+    .find(v => v.id === gymId)?.name || gymId;
   for (const o of d.orders || []) {
     const row = document.createElement("div");
     row.className = "row";
     row.style.marginTop = "8px";
     const label = document.createElement("span");
-    label.textContent = `${o.date} · ${o.gym} ${o.court} · ${o.start}-${o.end}`;
+    // 订单列表全局展示：明确写清场馆，避免同编号场地混淆。
+    label.textContent = `${o.date} · ${o.gym || gymName(o.gym_id)} ${o.court} · ${o.start}-${o.end}`;
     const button = document.createElement("button");
     button.textContent = "取消预约";
     button.disabled = ordersBusy || !d.ok;
@@ -864,12 +1043,14 @@ $("btn-diag-create").onclick = async () => {
 
 function applySnapshot(d) {
   applyConfig(d.config);
-  state.courts = new Map(d.courts.map(r => [`${r.date}/${r.court}`, r]));
+  state.courts = new Map(d.courts.map(r => [`${r.venue}/${r.date}/${r.court}`, r]));
+  state.leakFound = d.leak_found || {};
   $("log").replaceChildren();
   state.lastLog = 0;
   d.logs.forEach(addLog);
   renderJobs(d.jobs);
-  renderLeak(d.leak_found);
+  renderOrderState(d.order);
+  renderLeak(state.leakFound[state.current]);
   renderOrders(d.orders);
   render();
   snapshotReady = true;
@@ -902,13 +1083,20 @@ function connectSSE() {
     }
   });
   sse.addEventListener("orders.updated", ev => renderOrders(JSON.parse(ev.data).data));
+  sse.addEventListener("order.state", ev => renderOrderState(JSON.parse(ev.data).data));
   sse.addEventListener("jobs", ev => renderJobs(JSON.parse(ev.data).data));
   sse.addEventListener("log", ev => addLog(JSON.parse(ev.data).data));
-  sse.addEventListener("leak.found", ev => renderLeak(JSON.parse(ev.data).data));
+  sse.addEventListener("leak.found", ev => {
+    const d = JSON.parse(ev.data).data;
+    const venueKey = Object.keys(state.jobs.venues || {}).find(k =>
+      state.leakFound[k] === d) || state.current;
+    state.leakFound[venueKey] = d;
+    if (venueKey === state.current) renderLeak(d);
+  });
   sse.addEventListener("refresh.result", ev => onResult(JSON.parse(ev.data).data));
   sse.addEventListener("refresh.reset", ev => {
-    const date = JSON.parse(ev.data).data.date;
-    for (const [key, r] of state.courts) if (r.date === date) state.courts.delete(key);
+    const {venue: v, date} = JSON.parse(ev.data).data;
+    for (const [key, r] of state.courts) if (r.venue === v && r.date === date) state.courts.delete(key);
     render();
   });
   sse.addEventListener("config.updated", ev => {
@@ -925,25 +1113,33 @@ function connectSSE() {
                              : d.kind === "busy" ? "⚠ 系统繁忙"
                              : d.kind === "uncertain" ? "⚠ 结果不明确"
                              : "❌ 下单失败");
-    const name  = d.name || (d.court ? `${d.court}号场` : "");
+    const name  = d.name || (d.court ? courtName(d.court, d.venue) : "");
+    const gym   = d.gym || "";
     const msg   = d.msg ? `  —  ${d.msg}` : "";
     const code  = (d.code != null && d.code !== "") ? `  [code=${d.code}]` : "";
-    toast(`${label} · ${d.date || ""} ${name}${code}${msg}`, kind, 5000);
+    toast(`${label} · ${gym} ${d.date || ""} ${name}${code}${msg}`, kind, 5000);
   });
 }
 
-// ── 全自动参数：变更即写回 config.toml，多设备共享 ──
-async function saveAutoPlan({requireCourt = false} = {}) {
-  if (requireCourt && !targetCourt) {
-    toast("请先选择一个目标场地", "err");
-    return false;
-  }
+// ── 全自动参数：变更即写回 config.toml 中本场馆的 [venues.X.auto] ──
+async function saveAutoPlan({courtNo} = {}) {
+  if (!state.current) return false;
+  const existing = currentVenue()?.auto || {};
   const body = {
+    venue: state.current,
     slot_start: $("auto-ss").value,
     slot_end:   $("auto-se").value,
     save_order_at: $("auto-rt").value.trim(),
+    daily_restart: $("auto-daily").checked,
   };
-  if (targetCourt) body.court_no = targetCourt;
+  // 服务端返回过场地状态后才有真实的运营时段；在那之前 rules.open 只是占位。
+  const grid = currentVenue()?.rules_known ? (currentVenue().rules.open || []) : [];
+  const outside = (t) => grid.length === 2 && (hm2min(t) < hm2min(grid[0]) || hm2min(t) > hm2min(grid[1]));
+  if (outside(body.slot_start) || outside(body.slot_end)) {
+    toast(`[${currentVenue()?.name || ""}] 可预约时段为 ${grid[0]}–${grid[1]}，当前选择超出范围`, "warn", 4000);
+  }
+  if (courtNo !== undefined) body.court_no = courtNo;
+  else if (existing.court_no) body.court_no = existing.court_no;
   const r = await fetch("/api/config", {
     method: "PATCH", headers: {"Content-Type": "application/json"},
     body: JSON.stringify(body),
@@ -953,12 +1149,23 @@ async function saveAutoPlan({requireCourt = false} = {}) {
     toast("全自动参数保存失败：" + (j.msg || ""), "err", 3000);
     return false;
   }
+  state.planDirty = {slot_start: false, slot_end: false, save_order_at: false, daily_restart: false};
   return true;
 }
-["auto-ss", "auto-se", "auto-rt"].forEach(id =>
-  $(id).addEventListener("change", saveAutoPlan));
+["auto-ss", "auto-se", "auto-rt"].forEach(id => {
+  const field = {"auto-ss": "slot_start", "auto-se": "slot_end", "auto-rt": "save_order_at"}[id];
+  $(id).addEventListener("input", () => { state.planDirty[field] = true; });
+  $(id).addEventListener("change", async () => {
+    if (id === "auto-ss") { fillTimeSelect($("auto-se"), "end"); }
+    await saveAutoPlan();
+  });
+});
+$("auto-daily").addEventListener("change", () => {
+  state.planDirty.daily_restart = true;
+  saveAutoPlan();
+});
 
-// ── 日期切换：自动保存 ──
+// ── 日期切换：自动保存（每个场馆独立） ──
 $("date-offset").onchange = async () => {
   const sel = $("date-offset");
   const label = sel.selectedOptions[0].textContent;
@@ -966,7 +1173,7 @@ $("date-offset").onchange = async () => {
   try {
     const r = await fetch("/api/config", {
       method: "PATCH", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ offset_days: +sel.value }),
+      body: JSON.stringify({ venue: state.current, offset_days: +sel.value }),
     });
     const j = await r.json();
     if (!j.ok) {
@@ -974,7 +1181,7 @@ $("date-offset").onchange = async () => {
       await loadConfig();
       return;
     }
-    toast(`日期已切换到「${label}」→ ${j.target_date || ""}`, "ok", 2000);
+    toast(`[${currentVenue()?.name || ""}] 日期已切换到「${label}」→ ${j.venues?.[state.current] || ""}`, "ok", 2000);
   } catch (e) {
     toast("请求失败：" + e, "err", 3000);
     await loadConfig();
@@ -983,7 +1190,7 @@ $("date-offset").onchange = async () => {
   }
 };
 
-// ── 保存 token ──
+// ── 保存 token（全局共享） ──
 $("btn-save").onclick = async () => {
   const tok = $("token").value.trim();
   if (!tok) { toast("Token 为空，无需保存", "err"); return; }
@@ -1025,30 +1232,32 @@ $("btn-fetch-token").onclick = async () => {
 };
 
 async function setJob(name, running) {
-  if (pendingJobs.has(name)) return;
-  pendingJobs.add(name);
+  const jobVenue = name === "vid" ? null : state.current;
+  const pendingKey = jobVenue ? `${jobVenue}:${name}` : name;
+  if (pendingJobs.has(pendingKey)) return;
+  pendingJobs.add(pendingKey);
   renderControls();
   const label = {vid: "VID", refresh: "刷新场地", auto: "全自动", leak: "检漏"}[name];
   try {
-    // HTTP commands do not depend on the SSE connection.
-    // Read current state before toggling when real-time data is unavailable.
     if (!snapshotReady || !streamReady) {
       const d = await readState();
       if (!snapshotReady) applySnapshot(d);
-      else if (!streamReady) renderJobs(d.jobs);
+      else renderJobs(d.jobs);
     }
-    running ??= !state.jobs[name]?.running;
-    if (name === "refresh" && state.jobs.refresh?.running) {
-      toast("刷新任务正在运行", "warn");
-      return;
-    }
+    const current = (state.jobs.venues?.[state.current] || {})[name];
+    running ??= !current?.running;
     if (name === "auto" && running) {
-      if (!targetCourt) return toast("请先选择一个目标场地", "err");
-      if (!await saveAutoPlan({requireCourt: true})) return;
+      if (!currentVenue()?.auto.court_no) return toast("请先选择一个目标场地", "err");
+      if (!await saveAutoPlan({courtNo: currentVenue().auto.court_no})) return;
+    }
+    if (name === "leak" && !currentVenue()?.supports_leak) {
+      return toast(`${currentVenue()?.name || "该场馆"} 不支持检漏`, "err");
     }
     const body = {running};
-    if (name === "refresh") body.date = $("cur-date").textContent;
-    toast(`${label}：正在提交请求…`, "ok", 1500);
+    if (jobVenue) body.venue = jobVenue;
+    if (name === "refresh") body.date = targetDate();
+    toast(jobVenue ? `[${currentVenue()?.name || ""}] ${label}：正在提交请求…`
+                   : `${label}：正在提交请求…`, "ok", 1500);
     const r = await fetch(`/api/jobs/${name}`, {
       method: "PUT", headers: {"Content-Type": "application/json"},
       body: JSON.stringify(body),
@@ -1056,9 +1265,11 @@ async function setJob(name, running) {
     const d = await r.json().catch(() => ({}));
     if (!r.ok || !d.ok) {
       const detail = d.msg || (typeof d.detail === "string" ? d.detail : JSON.stringify(d.detail || ""));
-      throw new Error(`${label}失败${r.ok ? "" : `（HTTP ${r.status}）`}：${detail || "后端未确认操作"}`);
+      const where = jobVenue ? `[${currentVenue()?.name || ""}] ` : "";
+      throw new Error(`${where}${label}失败${r.ok ? "" : `（HTTP ${r.status}）`}：${detail || "后端未确认操作"}`);
     }
-    toast(`${label}：${running ? "启动" : "停止"}请求已确认`, "ok");
+    toast(jobVenue ? `[${currentVenue()?.name || ""}] ${label}：${running ? "启动" : "停止"}请求已确认`
+                     : `${label}：${running ? "启动" : "停止"}请求已确认`, "ok");
     if (!streamReady) {
       const snapshot = await readState();
       if (!streamReady) applySnapshot(snapshot);
@@ -1069,7 +1280,7 @@ async function setJob(name, running) {
     console.error(e);
     return false;
   } finally {
-    pendingJobs.delete(name);
+    pendingJobs.delete(pendingKey);
     renderControls();
   }
 }
@@ -1083,16 +1294,17 @@ document.addEventListener("click", async ev => {
   const el = ev.target.closest("[data-court]");
   if (!el) return;
 
-  const courtNo = +el.dataset.court;
+  const venueKey = el.dataset.venue;
+  const courtNo = el.dataset.court;          // 字符串编号："1"…"10"、"A"、"B"
   const start   = el.dataset.start;
   const end     = el.dataset.end;
-  const name    = `${courtNo}号场 ${start}-${end}`;
+  const name    = `${courtName(courtNo, venueKey)} ${start}-${end}`;
 
   try {
     const r = await fetch("/api/reserve", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ court_no: courtNo, start, end, date: el.dataset.date }),
+      body: JSON.stringify({ venue: venueKey, court_no: courtNo, start, end, date: el.dataset.date }),
     });
     const d = await r.json();
 
@@ -1100,7 +1312,7 @@ document.addEventListener("click", async ev => {
       toast(`⏳ 提交中：${name}…`, "ok", 1500);
     } else {
       const kind = d.kind === "warn" ? "warn" : "err";
-      toast(`${d.label || "❌ 无法提交"} · ${name}`
+      toast(`${d.label || "❌ 无法提交"} · ${venue(venueKey)?.name || ""} ${name}`
             + (d.msg ? `  —  ${d.msg}` : ""), kind, 4000);
     }
   } catch (e) {
