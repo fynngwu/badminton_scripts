@@ -127,7 +127,7 @@ python -c "import fastapi, cv2, httpx, mitmproxy, win32gui; print('dependencies 
 
 ---
 
-## 4. 创建 config.toml
+## 4. 创建 config.toml（多场馆）
 
 ```powershell
 Copy-Item config.example.toml config.toml
@@ -143,19 +143,38 @@ name        = "YOUR_NAME"
 tel         = "YOUR_PHONE"
 
 [order]
-offset_days = 1
 token = ""
 ```
 
-第一次部署保持：
+第一次部署保持 `token = ""`。不要复制别人的 user id、customer_id、姓名、手机号、token。
 
-```toml
-token = ""
+`config.example.toml` 已包含两个场馆：`[venues.badminton]`（润杨羽毛球馆）与 `[venues.tennis]`（欣园网球场）。
+只要还是这两个场馆，场馆 ID 与场地 ID 都可以保留示例值；网球 `court_no` 留空，进页面后再选。
+
+### 从旧版（单场馆）config.toml 迁移：一条命令
+
+旧版把 `[gym]`、`[auto]`、`[courts]` 平铺在文件里。新版**不会在服务端启动时自动改写**这份文件（服务端正在迁移窗口期，改错配置代价很高），但不需要手工复制：
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python migrate_config.py --dry-run   # 先看迁移结果，不写任何文件
+python migrate_config.py             # 备份 + 迁移 + 校验 + 原子写回
 ```
 
-不要复制别人的 user id、customer_id、姓名、手机号、token。
+脚本会：
 
-如果还是同一个润扬羽毛球馆，场馆 ID 和场地 ID 可保留示例值。
+1. 自动备份成 `config.toml.bak-migrate-<时间戳>`；
+2. 把旧结构搬成多场馆结构：用户信息、Token、场地映射、调优参数与注释原样保留，整数场地编号改成字符串，并补上网球三段；
+3. 写回前逐项校验（用户信息、Token、`[order]` 其余字段、`[tuning]`、羽毛球的馆 id / 名称 / `offset_days` / 时段 / 触发时刻 / 场地映射都必须一字未变），**任何一项不一致就不写文件**；
+4. 写回后再读一次，读不出来就用备份还原。
+
+失败时原文件保持不动。想回退：
+
+```powershell
+python migrate_config.py --rollback  # 用最近一次备份还原
+```
+
+迁移完成后打开页面，羽毛球的目标场地、时段、触发时刻应与迁移前完全一致。若是无法迁移的旧配置（比如场馆不是润杨羽毛球馆），脚本会拒绝并说明原因，此时请参照 `config.example.toml` 手工处理。
 
 ---
 
@@ -345,7 +364,22 @@ python app.py
 
 ---
 
-## 11. 更新代码
+## 11. 页面上的两个场馆
+
+顶部「🏸 羽毛球 | 🎾 网球」切换的是**当前页面的显示场馆**：每个浏览器页面可以停在不同的场馆，切换不会停止另一个场馆的后台任务（卡片上会提示另一个场馆还在跑什么）。
+
+| 功能 | 🏸 润杨羽毛球馆 | 🎾 欣园网球场 |
+|---|---|---|
+| 刷新场地 / 手动预约 / 全自动 | 支持 | 支持 |
+| 检漏 | 支持 | 无（按钮隐藏，后端也拒绝） |
+| 跨天自动启动 | 默认开启 | 默认关闭，未选目标场地时不会启动 |
+| 可预约时段 | 服务端返回 08:00–22:00 | 服务端返回 08:00–23:00（含 22:30–23:00） |
+
+两个场馆共享同一个 Token 与订单协调：同一时刻只会有一笔订单在提交，结果不明确的订单确认之前不会产生新订单。「我的预约」统一显示所有场馆的订单并写明场馆名。
+
+---
+
+## 12. 更新代码
 
 ```powershell
 cd <项目目录>
@@ -369,7 +403,8 @@ uv pip install pywin32
 ```text
 [ ] uv 已安装，Python 3.11 已由 uv 安装
 [ ] .venv 已创建，依赖安装成功
-[ ] config.toml 已创建，个人字段已修改，token 留空
+[ ] config.toml 已创建（多场馆结构），个人字段已修改，token 留空
+[ ] 若是从旧版升级：已备份并按「从旧版 config.toml 迁移」手工迁移
 [ ] fast_db.npz 存在
 [ ] mitmproxy CA 已加入 Windows Root
 [ ] 安装 CA 后企业微信已完全重启

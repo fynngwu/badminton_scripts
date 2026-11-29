@@ -1,0 +1,972 @@
+{
+ "_note": "由真实 HAR 脱敏而来：只保留结构与字段；姓名/手机号/学号/订单号已移除；不含任何 Token。",
+ "gyms": [
+  {
+   "id": "2017137857432502273",
+   "name": "综合训练馆室内篮球场",
+   "minOrderTime": 30,
+   "maxOrderTime": 120,
+   "canOrderMaxDay": 2,
+   "canOrderInitTime": "20:00"
+  },
+  {
+   "id": "2017132944518397954",
+   "name": "综合训练馆乒乓球场",
+   "minOrderTime": 30,
+   "maxOrderTime": 120,
+   "canOrderMaxDay": 2,
+   "canOrderInitTime": "20:00"
+  },
+  {
+   "id": "1994240263140274178",
+   "name": "风雨操场室外匹克球场",
+   "minOrderTime": 30,
+   "maxOrderTime": 120,
+   "canOrderMaxDay": 2,
+   "canOrderInitTime": "20:00"
+  },
+  {
+   "id": "1297444157517799426",
+   "name": "松禾足球场",
+   "minOrderTime": 30,
+   "maxOrderTime": 120,
+   "canOrderMaxDay": 2,
+   "canOrderInitTime": "20:00"
+  },
+  {
+   "id": "1297443858304540673",
+   "name": "润杨羽毛球馆",
+   "minOrderTime": 30,
+   "maxOrderTime": 120,
+   "canOrderMaxDay": 2,
+   "canOrderInitTime": "20:00"
+  },
+  {
+   "id": "1297443700225417218",
+   "name": "教师公寓篮球场",
+   "minOrderTime": 30,
+   "maxOrderTime": 120,
+   "canOrderMaxDay": 2,
+   "canOrderInitTime": "20:00"
+  },
+  {
+   "id": "1297443539294167042",
+   "name": "教师公寓网球场",
+   "minOrderTime": 30,
+   "maxOrderTime": 120,
+   "canOrderMaxDay": 2,
+   "canOrderInitTime": "20:00"
+  },
+  {
+   "id": "1297443377507278849",
+   "name": "风雨操场排球馆",
+   "minOrderTime": 30,
+   "maxOrderTime": 120,
+   "canOrderMaxDay": 2,
+   "canOrderInitTime": "20:00"
+  },
+  {
+   "id": "1297443233344856065",
+   "name": "风雨操场室内匹克球场",
+   "minOrderTime": 30,
+   "maxOrderTime": 120,
+   "canOrderMaxDay": 2,
+   "canOrderInitTime": "20:00"
+  },
+  {
+   "id": "1297442545621606401",
+   "name": "欣园篮球场",
+   "minOrderTime": 30,
+   "maxOrderTime": 120,
+   "canOrderMaxDay": 2,
+   "canOrderInitTime": "20:00"
+  },
+  {
+   "id": "1297442350645190658",
+   "name": "欣园足球场",
+   "minOrderTime": 30,
+   "maxOrderTime": 120,
+   "canOrderMaxDay": 2,
+   "canOrderInitTime": "20:00"
+  },
+  {
+   "id": "1297442093383360513",
+   "name": "欣园网球场",
+   "minOrderTime": 30,
+   "maxOrderTime": 120,
+   "canOrderMaxDay": 2,
+   "canOrderInitTime": "20:00"
+  }
+ ],
+ "ground_page": {
+  "records": [
+   {
+    "id": "1298266739389292545",
+    "name": "3号场",
+    "gymId": "1297442093383360513",
+    "groundType": 1
+   },
+   {
+    "id": "1298267145322422273",
+    "name": "6号场",
+    "gymId": "1297442093383360513",
+    "groundType": 1
+   },
+   {
+    "id": "1298267438957256705",
+    "name": "练习场A场",
+    "gymId": "1297442093383360513",
+    "groundType": 1
+   },
+   {
+    "id": "1298266633873186817",
+    "name": "2号场",
+    "gymId": "1297442093383360513",
+    "groundType": 1
+   },
+   {
+    "id": "1298267016767004674",
+    "name": "5号场",
+    "gymId": "1297442093383360513",
+    "groundType": 1
+   },
+   {
+    "id": "1298267247285952514",
+    "name": "7号场",
+    "gymId": "1297442093383360513",
+    "groundType": 1
+   },
+   {
+    "id": "1298266458362535938",
+    "name": "1号场",
+    "gymId": "1297442093383360513",
+    "groundType": 1
+   },
+   {
+    "id": "1298267438957256706",
+    "name": "练习场B场",
+    "gymId": "1297442093383360513",
+    "groundType": 1
+   },
+   {
+    "id": "1298266889507627010",
+    "name": "4号场",
+    "gymId": "1297442093383360513",
+    "groundType": 1
+   }
+  ],
+  "pages": 1,
+  "total": 9
+ },
+ "ground_detail": {
+  "id": "1298266739389292545",
+  "createUser": null,
+  "createDept": "1123598813738675201",
+  "createTime": "2020-08-25 22:31:26",
+  "updateUser": null,
+  "updateTime": "2025-01-02 11:02:14",
+  "status": 1,
+  "isDeleted": 0,
+  "tenantId": "000000",
+  "gymId": "1297442093383360513",
+  "name": "3号场",
+  "englishName": "Court No.3",
+  "introduction": "欣园网球场共计网球场9片，其中2片为练习场，7片为标准网球场。",
+  "englishIntroduction": "The Joy Highland Sports Center includes 9 tennis courts (including 2 practice courts and 7 match courts).",
+  "img": "http://supervision-rc.oss-cn-shenzhen.aliyuncs.com/upload/20200826/fdd5311462f862f8e6fdb84b9e0b2aca.jpg",
+  "usernum": null,
+  "maxusernum": null,
+  "maindevice": null,
+  "englishMaindevice": null,
+  "remark": "",
+  "groundType": 1,
+  "gymName": "欣园网球场",
+  "gymEnglishName": "Joy Highland Tennis Courts",
+  "groundCategoryId": 5,
+  "otherGroundName": null,
+  "otherGroundId": null,
+  "groundCategoryName": "网球",
+  "closeStartTime": null,
+  "closeEndTime": null,
+  "canOrderMaxDay": 2,
+  "canOrderInitTime": "20:00"
+ },
+ "time_config": {
+  "blockMinTime": 30,
+  "maxOrderTime": 120,
+  "configList": [
+   {
+    "date": "2026-11-29",
+    "timeBlockList": [
+     {
+      "time": "8:00",
+      "endTime": "8:30",
+      "timeData": 0,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "8:30",
+      "endTime": "9:00",
+      "timeData": 1,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "9:00",
+      "endTime": "9:30",
+      "timeData": 2,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "9:30",
+      "endTime": "10:00",
+      "timeData": 3,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "10:00",
+      "endTime": "10:30",
+      "timeData": 4,
+      "status": "0",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "10:30",
+      "endTime": "11:00",
+      "timeData": 5,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "11:00",
+      "endTime": "11:30",
+      "timeData": 6,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "11:30",
+      "endTime": "12:00",
+      "timeData": 7,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "12:00",
+      "endTime": "12:30",
+      "timeData": 8,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "12:30",
+      "endTime": "13:00",
+      "timeData": 9,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "13:00",
+      "endTime": "13:30",
+      "timeData": 10,
+      "status": "0",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "13:30",
+      "endTime": "14:00",
+      "timeData": 11,
+      "status": "0",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "14:00",
+      "endTime": "14:30",
+      "timeData": 12,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "14:30",
+      "endTime": "15:00",
+      "timeData": 13,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "15:00",
+      "endTime": "15:30",
+      "timeData": 14,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "15:30",
+      "endTime": "16:00",
+      "timeData": 15,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "16:00",
+      "endTime": "16:30",
+      "timeData": 16,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "16:30",
+      "endTime": "17:00",
+      "timeData": 17,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "17:00",
+      "endTime": "17:30",
+      "timeData": 18,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "17:30",
+      "endTime": "18:00",
+      "timeData": 19,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "18:00",
+      "endTime": "18:30",
+      "timeData": 20,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "18:30",
+      "endTime": "19:00",
+      "timeData": 21,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "19:00",
+      "endTime": "19:30",
+      "timeData": 22,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "19:30",
+      "endTime": "20:00",
+      "timeData": 23,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "20:00",
+      "endTime": "20:30",
+      "timeData": 24,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "20:30",
+      "endTime": "21:00",
+      "timeData": 25,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "21:00",
+      "endTime": "21:30",
+      "timeData": 26,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "21:30",
+      "endTime": "22:00",
+      "timeData": 27,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "22:00",
+      "endTime": "22:30",
+      "timeData": 28,
+      "status": "0",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "22:30",
+      "endTime": "23:00",
+      "timeData": 29,
+      "status": "0",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     }
+    ]
+   },
+   {
+    "date": "2026-11-30",
+    "timeBlockList": [
+     {
+      "time": "8:00",
+      "endTime": "8:30",
+      "timeData": 0,
+      "status": "1",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "8:30",
+      "endTime": "9:00",
+      "timeData": 1,
+      "status": "1",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "9:00",
+      "endTime": "9:30",
+      "timeData": 2,
+      "status": "1",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "9:30",
+      "endTime": "10:00",
+      "timeData": 3,
+      "status": "1",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "10:00",
+      "endTime": "10:30",
+      "timeData": 4,
+      "status": "0",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "10:30",
+      "endTime": "11:00",
+      "timeData": 5,
+      "status": "0",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "11:00",
+      "endTime": "11:30",
+      "timeData": 6,
+      "status": "0",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "11:30",
+      "endTime": "12:00",
+      "timeData": 7,
+      "status": "0",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "12:00",
+      "endTime": "12:30",
+      "timeData": 8,
+      "status": "1",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "12:30",
+      "endTime": "13:00",
+      "timeData": 9,
+      "status": "1",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "13:00",
+      "endTime": "13:30",
+      "timeData": 10,
+      "status": "1",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "13:30",
+      "endTime": "14:00",
+      "timeData": 11,
+      "status": "1",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "14:00",
+      "endTime": "14:30",
+      "timeData": 12,
+      "status": "1",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "14:30",
+      "endTime": "15:00",
+      "timeData": 13,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "15:00",
+      "endTime": "15:30",
+      "timeData": 14,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "15:30",
+      "endTime": "16:00",
+      "timeData": 15,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "16:00",
+      "endTime": "16:30",
+      "timeData": 16,
+      "status": "0",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "16:30",
+      "endTime": "17:00",
+      "timeData": 17,
+      "status": "0",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "17:00",
+      "endTime": "17:30",
+      "timeData": 18,
+      "status": "0",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "17:30",
+      "endTime": "18:00",
+      "timeData": 19,
+      "status": "0",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "18:00",
+      "endTime": "18:30",
+      "timeData": 20,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "1**********",
+      "type": "企业微信"
+     },
+     {
+      "time": "18:30",
+      "endTime": "19:00",
+      "timeData": 21,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "",
+      "type": "PC端"
+     },
+     {
+      "time": "19:00",
+      "endTime": "19:30",
+      "timeData": 22,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "",
+      "type": "PC端"
+     },
+     {
+      "time": "19:30",
+      "endTime": "20:00",
+      "timeData": 23,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "",
+      "type": "PC端"
+     },
+     {
+      "time": "20:00",
+      "endTime": "20:30",
+      "timeData": 24,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "",
+      "type": "PC端"
+     },
+     {
+      "time": "20:30",
+      "endTime": "21:00",
+      "timeData": 25,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "",
+      "type": "PC端"
+     },
+     {
+      "time": "21:00",
+      "endTime": "21:30",
+      "timeData": 26,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "",
+      "type": "PC端"
+     },
+     {
+      "time": "21:30",
+      "endTime": "22:00",
+      "timeData": 27,
+      "status": "2",
+      "customerName": "某*",
+      "customerCode": "1*******",
+      "customerTel": "",
+      "type": "PC端"
+     },
+     {
+      "time": "22:00",
+      "endTime": "22:30",
+      "timeData": 28,
+      "status": "0",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     },
+     {
+      "time": "22:30",
+      "endTime": "23:00",
+      "timeData": 29,
+      "status": "0",
+      "customerName": null,
+      "customerCode": null,
+      "customerTel": null,
+      "type": null
+     }
+    ]
+   }
+  ],
+  "blockColumnList": [
+   "8:00",
+   "8:30",
+   "9:00",
+   "9:30",
+   "10:00",
+   "10:30",
+   "11:00",
+   "11:30",
+   "12:00",
+   "12:30",
+   "13:00",
+   "13:30",
+   "14:00",
+   "14:30",
+   "15:00",
+   "15:30",
+   "16:00",
+   "16:30",
+   "17:00",
+   "17:30",
+   "18:00",
+   "18:30",
+   "19:00",
+   "19:30",
+   "20:00",
+   "20:30",
+   "21:00",
+   "21:30",
+   "22:00",
+   "22:30",
+   "23:00"
+  ]
+ },
+ "save_order_reply": {
+  "success": true,
+  "code": 200,
+  "msg": "操作成功",
+  "data": {
+   "id": "2126974020653015042",
+   "createUser": null,
+   "createDept": null,
+   "createTime": "2026-11-29 17:38:18",
+   "updateUser": null,
+   "updateTime": null,
+   "status": 2,
+   "isDeleted": null,
+   "tenantId": null,
+   "customerId": null,
+   "gymId": "1297442093383360513",
+   "groundId": "1298266739389292545",
+   "orderDate": "2026-11-30 13:00:00",
+   "startTime": "2026-11-30 13:00:00",
+   "endTime": "2026-11-30 14:30:00",
+   "cancelTime": null,
+   "checkTime": null,
+   "checkUser": null,
+   "leaveMidwayTime": null,
+   "leaveMidwayRemark": null,
+   "approveTime": null,
+   "approveUser": null,
+   "approveRemark": null,
+   "userNum": 1,
+   "attach": null,
+   "remark": null,
+   "orderNo": null,
+   "messagePushType": 0,
+   "isSendRemind": null,
+   "otherGroundId": null,
+   "ryCustomerName": null,
+   "ryCustomerUserId": null,
+   "ryCustomerTel": null,
+   "ryCustomerEmail": null,
+   "ryGymName": "欣园网球场",
+   "ryGroundName": "3号场",
+   "title": null,
+   "type": "企业微信",
+   "gymType": 1,
+   "isOverOneDay": null,
+   "approveStatus": null,
+   "isRead": 0,
+   "conferenceType": null,
+   "customerName": null,
+   "customerTel": null,
+   "customerUserId": null,
+   "customerDept": null,
+   "gymName": "欣园网球场",
+   "gymEnglishName": null,
+   "groundName": "3号场",
+   "groundEnglishName": null,
+   "groundType": 0,
+   "isIllegal": 0,
+   "customerEmail": null,
+   "createUserName": null,
+   "tmpOrderDate": "2026-11-30 17:38:00",
+   "tmpStartTime": "2026-11-30 13:00:00",
+   "tmpEndTime": "2026-11-30 14:30:00",
+   "orderId": null,
+   "captchaVerification": null
+  }
+ },
+ "order_detail_cancelled": {
+  "id": "2126974020653015042",
+  "createUser": null,
+  "createDept": null,
+  "createTime": "2026-11-29 17:38:18",
+  "updateUser": null,
+  "updateTime": "2026-11-29 17:38:25",
+  "status": 6,
+  "isDeleted": 0,
+  "tenantId": "000000",
+  "customerId": null,
+  "gymId": "1297442093383360513",
+  "groundId": "1298266739389292545",
+  "orderDate": "2026-11-30 13:00:00",
+  "startTime": "2026-11-30 13:00:00",
+  "endTime": "2026-11-30 14:30:00",
+  "cancelTime": "2026-11-29 17:38:25",
+  "checkTime": null,
+  "checkUser": null,
+  "leaveMidwayTime": null,
+  "leaveMidwayRemark": null,
+  "approveTime": null,
+  "approveUser": null,
+  "approveRemark": null,
+  "userNum": 1,
+  "attach": null,
+  "remark": null,
+  "orderNo": null,
+  "messagePushType": 0,
+  "isSendRemind": 0,
+  "otherGroundId": null,
+  "ryCustomerName": null,
+  "ryCustomerUserId": null,
+  "ryCustomerTel": null,
+  "ryCustomerEmail": null,
+  "ryGymName": "欣园网球场",
+  "ryGroundName": "3号场",
+  "title": null,
+  "type": "企业微信",
+  "gymType": 1,
+  "isOverOneDay": null,
+  "approveStatus": 0,
+  "isRead": 0,
+  "conferenceType": 0,
+  "customerName": null,
+  "customerTel": null,
+  "customerUserId": null,
+  "customerDept": null,
+  "gymName": "欣园网球场",
+  "gymEnglishName": "Joy Highland Tennis Courts",
+  "groundName": "3号场",
+  "groundEnglishName": "Court No.3",
+  "groundType": 1,
+  "isIllegal": null,
+  "customerEmail": null,
+  "createUserName": null,
+  "tmpOrderDate": null,
+  "tmpStartTime": null,
+  "tmpEndTime": null,
+  "orderId": null,
+  "captchaVerification": null
+ }
+}
