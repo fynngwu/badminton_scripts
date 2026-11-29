@@ -127,7 +127,7 @@ python -c "import fastapi, cv2, httpx, mitmproxy, win32gui; print('dependencies 
 
 ---
 
-## 4. 创建 config.toml
+## 4. 创建 config.toml（多场馆）
 
 ```powershell
 Copy-Item config.example.toml config.toml
@@ -143,19 +143,37 @@ name        = "YOUR_NAME"
 tel         = "YOUR_PHONE"
 
 [order]
-offset_days = 1
 token = ""
 ```
 
-第一次部署保持：
+第一次部署保持 `token = ""`。不要复制别人的 user id、customer_id、姓名、手机号、token。
 
-```toml
-token = ""
+`config.example.toml` 已包含两个场馆：`[venues.badminton]`（润杨羽毛球馆）与 `[venues.tennis]`（欣园网球场）。
+只要还是这两个场馆，场馆 ID 与场地 ID 都可以保留示例值；网球 `court_no` 留空，进页面后再选。
+
+### 从旧版（单场馆）config.toml 迁移
+
+旧版把 `[gym]`、`[auto]`、`[courts]` 平铺在文件里。新版**不会自动改写**这份文件（服务端正在迁移窗口期，改错配置代价很高），需要手工迁移一次：
+
+```powershell
+Copy-Item config.toml config.toml.bak-$(Get-Date -Format yyyyMMdd-HHmmss)
 ```
 
-不要复制别人的 user id、customer_id、姓名、手机号、token。
+1. 备份后，把旧文件的这些行搬进新结构（注释、用户信息、Token、场地映射、调优参数都原样保留）：
 
-如果还是同一个润扬羽毛球馆，场馆 ID 和场地 ID 可保留示例值。
+   | 旧位置 | 新位置 |
+   |---|---|
+   | `[gym] id/name` | `[venues.badminton] id/name` |
+   | `[order] offset_days` | `[venues.badminton] offset_days` |
+   | `[auto] slot_start/slot_end/save_order_at/court_no` | `[venues.badminton.auto]` 同名键 |
+   | `[courts]` | `[venues.badminton.courts]`，场地编号写成**字符串**：`8 = "1298…"` |
+   | `[tuning]` | 不变 |
+
+2. 再把 `[venues.tennis]`、`[venues.tennis.auto]`、`[venues.tennis.courts]` 三段从 `config.example.toml` 复制过来即可。
+
+迁移完成后打开页面，羽毛球的目标场地、时段、触发时刻应与迁移前完全一致。若仍然启动的是旧结构，页面顶部会提示「config.toml 仍是旧版单场馆结构」，此时修改设置会失败但不会破坏文件。
+
+> 迁移函数本身在 `config_model.migrate_text()`，会保留注释与原行，把整数编号转成字符串，并生成网球段；可以离线验证迁移结果，但不会未经确认地写回你的配置。
 
 ---
 
@@ -345,7 +363,22 @@ python app.py
 
 ---
 
-## 11. 更新代码
+## 11. 页面上的两个场馆
+
+顶部「🏸 羽毛球 | 🎾 网球」切换的是**当前页面的显示场馆**：每个浏览器页面可以停在不同的场馆，切换不会停止另一个场馆的后台任务（卡片上会提示另一个场馆还在跑什么）。
+
+| 功能 | 🏸 润杨羽毛球馆 | 🎾 欣园网球场 |
+|---|---|---|
+| 刷新场地 / 手动预约 / 全自动 | 支持 | 支持 |
+| 检漏 | 支持 | 无（按钮隐藏，后端也拒绝） |
+| 跨天自动启动 | 默认开启 | 默认关闭，未选目标场地时不会启动 |
+| 可预约时段 | 服务端返回 08:00–22:00 | 服务端返回 08:00–23:00（含 22:30–23:00） |
+
+两个场馆共享同一个 Token 与订单协调：同一时刻只会有一笔订单在提交，结果不明确的订单确认之前不会产生新订单。「我的预约」统一显示所有场馆的订单并写明场馆名。
+
+---
+
+## 12. 更新代码
 
 ```powershell
 cd <项目目录>
@@ -369,7 +402,8 @@ uv pip install pywin32
 ```text
 [ ] uv 已安装，Python 3.11 已由 uv 安装
 [ ] .venv 已创建，依赖安装成功
-[ ] config.toml 已创建，个人字段已修改，token 留空
+[ ] config.toml 已创建（多场馆结构），个人字段已修改，token 留空
+[ ] 若是从旧版升级：已备份并按「从旧版 config.toml 迁移」手工迁移
 [ ] fast_db.npz 存在
 [ ] mitmproxy CA 已加入 Windows Root
 [ ] 安装 CA 后企业微信已完全重启
