@@ -14,7 +14,8 @@ import logging
 import sys
 import time
 
-from utils import RESERVATION_HOST, read_config_dict, refresh_user
+from utils import (RESERVATION_HOST, ConfigWrite, read_config_dict,
+                   write_config, write_string)
 
 log = logging.getLogger("court")
 
@@ -65,33 +66,14 @@ def _capture_issued_token(flow) -> None:  # type: ignore[no-untyped-def]
 
         if _current_token() == token:
             return
-        # 写入 [order].token；与会话刷新并行时每次写入都是独立的原子读改写。
-        _write(lambda: refresh_user(token, _user_values()))
+        write_string("order", "token", token, preserve_mtime=False)
         print(f"[{stamp}] [TOKEN] 签发成功 {token[:8]}... {path}")
     except Exception as e:
         print(f"[TOKEN] 写入失败: {e}", file=sys.stderr)
 
 
-def _user_values() -> dict:
-    """用户资料：只读配置里的现有值（Token 刷新时不覆盖其余字段）。"""
-    user = read_config_dict().get("user") or {}
-    return {key: str(user.get(key) or "") for key in ("id", "customer_id", "name", "tel")}
-
-
 def _current_token() -> str:
     return str(read_config_dict().get("order", {}).get("token", "") or "")
-
-
-def _write(action) -> None:
-    """把文件写入完整重试一遍：写入失败时重新读取，不会覆盖其它线程的修改。"""
-    for attempt in range(5):
-        try:
-            action()
-            return
-        except PermissionError:
-            if attempt == 4:
-                raise RuntimeError("config.toml 正被其他程序占用，请关闭正在编辑它的程序后重试")
-            time.sleep(0.1)
 
 
 def _capture_profile(flow) -> None:  # type: ignore[no-untyped-def]
@@ -110,25 +92,24 @@ def _capture_profile(flow) -> None:  # type: ignore[no-untyped-def]
         if not isinstance(data, dict):
             return
 
-        values = {
-            ("user", "id"): data.get("code"),
-            ("user", "customer_id"): data.get("id"),
-            ("user", "name"): data.get("name"),
-            ("user", "tel"): data.get("tel"),
+        profile = {
+            "id": data.get("code"),
+            "customer_id": data.get("id"),
+            "name": data.get("name"),
+            "tel": data.get("tel"),
         }
-        missing = [f"{s}.{k}" for (s, k), v in values.items() if v in (None, "")]
+        missing = [key for key, value in profile.items() if value in (None, "")]
         if missing:
             raise RuntimeError("用户资料缺少字段: " + ", ".join(missing))
 
-        profile = {key: str(value) for (_, key), value in values.items()}
-        # getUserInfoByUserid 不签发 Token：只更新用户资料，保留现有 [order].token。
-        token = str(data.get("token") or "") or _current_token()
-        _write(lambda: refresh_user(token, profile))
+        # getUserInfoByUserid 不签发 Token：只更新用户资料，绝不触碰 [order].token。
+        write_config(*(ConfigWrite("user", key, str(value))
+                       for key, value in profile.items()),
+                     preserve_mtime=False)
 
-        preview = f"{str(token)[:8]}..." if token else "none"
         print(
             f"[{time.strftime('%H:%M:%S')}] [PROFILE] "
-            f"自动配置成功 id={data['code']} token={preview}"
+            f"自动配置成功 id={data['code']}"
         )
     except Exception as e:
         print(f"[PROFILE] 自动配置失败: {e}", file=sys.stderr)

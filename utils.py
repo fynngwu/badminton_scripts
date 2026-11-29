@@ -148,10 +148,12 @@ def _quote(value: str) -> str:
 # ══════════════════════════════════════════════════════
 # 配置文件读写（读改写，原子替换）
 #
-#   热重载读的是文件本身，所以写入必须走"读 → 改 → 校验 → 原子替换 + 保留 mtime"，
-#   否则两次写会互相覆盖，且会触发一次多余的"用户改了配置"重载。
+#   热重载读的是文件本身，所以写入必须走"读 → 改 → 校验 → 原子替换"。
+#   本进程自己的写入保留 mtime（随后显式重载）；mitm 等外部写入更新
+#   mtime，让配置监听看到凭证/资料变化。
 # ══════════════════════════════════════════════════════
-def _update_config(apply, path: Path | None = None) -> None:
+def _update_config(apply, path: Path | None = None, *,
+                   preserve_mtime: bool = True) -> None:
     """apply(lines) -> lines：对文件内容的全部修改一次性执行。"""
     from state import LEGACY_MIGRATION_ERROR
 
@@ -167,7 +169,8 @@ def _update_config(apply, path: Path | None = None) -> None:
         raise RuntimeError(LEGACY_MIGRATION_ERROR)
     new_text = "\n".join(apply(text.splitlines())) + "\n"
     if new_text != text:
-        replace_config_file(path, new_text, previous)
+        replace_config_file(path, new_text, previous,
+                            preserve_mtime=preserve_mtime)
 
 
 def replace_config_file(path: Path, text: str, previous, *,
@@ -225,18 +228,22 @@ class ConfigWrite:
         return lines
 
 
-def write_string(section: str, key: str, value: str, path: Path | None = None) -> None:
-    _update_config(ConfigWrite(section, key, value).apply, path)
+def write_string(section: str, key: str, value: str,
+                 path: Path | None = None, *,
+                 preserve_mtime: bool = True) -> None:
+    _update_config(ConfigWrite(section, key, value).apply, path,
+                   preserve_mtime=preserve_mtime)
 
 
-def write_config(*writes: ConfigWrite, path: Path | None = None) -> None:
+def write_config(*writes: ConfigWrite, path: Path | None = None,
+                 preserve_mtime: bool = True) -> None:
     """一次读改写写入多处修改：全部生效，或者文件完全不变。"""
     def apply(lines: list[str]) -> list[str]:
         for write in writes:
             lines = write.apply(lines)
         return lines
 
-    _update_config(apply, path)
+    _update_config(apply, path, preserve_mtime=preserve_mtime)
 
 
 def write_int(section: str, key: str, value: int, path: Path | None = None) -> None:
@@ -245,30 +252,6 @@ def write_int(section: str, key: str, value: int, path: Path | None = None) -> N
 
 def write_bool(section: str, key: str, value: bool, path: Path | None = None) -> None:
     _update_config(ConfigWrite(section, key, bool(value)).apply, path)
-
-
-def refresh_user(token: str, profile: dict, path: Path | None = None) -> None:
-    """用户资料 + Token 的一次原子写入：字段值没变就不碰文件。
-
-    旧版此处在顶层写入任何名字叫 token 的字段；新版只写 [order].token，
-    且在其它字段都没变化时完全不写文件，mtime 不变，不会触发一次配置重载。
-    """
-    try:
-        data = read_config_dict(path)
-        same = str(data.get("order", {}).get("token", "") or "") == token
-        if same and all(str((data.get("user") or {}).get(k) or "") == v
-                        for k, v in profile.items()):
-            return
-    except (OSError, tomllib.TOMLDecodeError, ValueError):
-        pass
-
-    def mutate(lines: list[str]) -> list[str]:
-        for section, key in (("user", "id"), ("user", "customer_id"),
-                             ("user", "name"), ("user", "tel")):
-            lines = ConfigWrite(section, key, profile[key]).apply(lines)
-        return ConfigWrite("order", "token", token).apply(lines)
-
-    _update_config(mutate, path)
 
 
 # ══════════════════════════════════════════════════════
