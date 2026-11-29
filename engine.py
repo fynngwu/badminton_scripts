@@ -28,7 +28,7 @@ import utils
 from utils import (
     Court, BookingRules,
     MITM_HOST, MITM_PORT, MITM_UPSTREAM,
-    read_config_dict, write_string, write_int, write_config, ConfigWrite,
+    write_string, write_int, write_config, ConfigWrite,
     get_vid_once, get_order_once, save_order_once,
     fetch_token_via_window,
     classify_order_reply, format_stamp, hm_minutes, hhmm,
@@ -144,7 +144,6 @@ class Engine:
         self._orders_error = "尚未查询"
         self._orders_lock = asyncio.Lock()
         self.current_order: CurrentOrder | None = None
-        self._legacy_warned = False
 
         self._vid_queue: asyncio.Queue = asyncio.Queue(maxsize=6)
         self._vid_stats: deque = deque(maxlen=30)
@@ -188,6 +187,16 @@ class Engine:
         """还没查到这块场馆的场地，界面上的时段只是占位。"""
         return self.state(venue).rules is None
 
+    def _migrate_legacy_config(self) -> bool:
+        """旧版结构在启动与热重载时自动迁移，复用一键脚本的备份、校验与写回。"""
+        import migrate_config
+
+        try:
+            return migrate_config.migrate(utils.CONFIG_PATH) == 0
+        except Exception as e:
+            log.warning("旧版 config.toml 自动迁移异常: %s", e)
+            return False
+
     def reload_config(self, force: bool = False) -> bool:
         try:
             mtime = utils.CONFIG_PATH.stat().st_mtime
@@ -197,27 +206,40 @@ class Engine:
             return False
 
         try:
-            data = read_config_dict()
+            text = utils.read_config_dict_text()
         except Exception as e:
             self.config_error = f"config.toml 读取失败: {e}"
             log.warning("config.toml 读取失败: %s", e)
             return False
 
+        legacy = utils.is_legacy_config(text)
+        migrated = legacy and self._migrate_legacy_config()
+        if migrated:
+            try:
+                text = utils.read_config_dict_text()
+                mtime = utils.CONFIG_PATH.stat().st_mtime
+            except Exception as e:
+                self.config_error = f"config.toml 迁移后读取失败: {e}"
+                log.warning("config.toml 迁移后读取失败: %s", e)
+                return False
+            legacy = utils.is_legacy_config(text)
+        elif legacy:
+            log.warning("%s", LEGACY_MIGRATION_ERROR)
+
         try:
+            data = utils.tomllib_loads(text)
             config = cfgmod.parse_config(data)
         except (ValueError, TypeError, AttributeError) as e:
             self.config_error = f"配置无效: {e}"
             log.warning("配置无效: %s", e)
             return False
 
-        legacy = utils.is_legacy_config(utils.read_config_dict_text())
-        if legacy and not self._legacy_warned:
-            self._legacy_warned = True
-            log.warning("%s", LEGACY_MIGRATION_ERROR)
         self.config_error = LEGACY_MIGRATION_ERROR if legacy else ""
         self.config = config
         self.session = Session(str((data.get("order") or {}).get("token", "") or ""))
         self.config_mtime = mtime
+        if migrated:
+            log.info("旧版 config.toml 已自动迁移为多场馆结构")
         return True
 
     def public_config(self) -> dict:

@@ -69,3 +69,15 @@ def test_unparseable_file_is_refused(tmp_path):
     path.write_text("[courts\n1 = ", encoding="utf-8")
     assert migrate_config.main(["--config", str(path)]) == 1
     assert path.read_text(encoding="utf-8") == "[courts\n1 = "
+
+
+def test_write_failure_keeps_original(legacy_config, monkeypatch):
+    import utils
+
+    def boom(*_args, **_kwargs):
+        raise PermissionError("locked by editor")
+
+    monkeypatch.setattr(utils.os, "replace", boom)
+    assert migrate_config.main(["--config", str(legacy_config)]) == 1
+    assert legacy_config.read_text(encoding="utf-8") == LEGACY
+    assert not list(legacy_config.parent.glob("config.toml.tmp-*"))

@@ -16,20 +16,7 @@ $LogDir  = Join-Path $Root 'logs'
 $Url     = 'http://127.0.0.1:8000/'
 
 function Test-AppReady {
-    # Unlike Get-NetTCPConnection, this call has a strict 400 ms timeout.
-    $Response = $null
-    try {
-        $Request = [System.Net.HttpWebRequest]::Create($Url + 'api/state')
-        $Request.Proxy = $null
-        $Request.Timeout = 400
-        $Request.ReadWriteTimeout = 400
-        $Response = $Request.GetResponse()
-        return ([int]$Response.StatusCode -eq 200)
-    } catch {
-        return $false
-    } finally {
-        if ($null -ne $Response) { $Response.Close() }
-    }
+    return ($null -ne (Get-AppState))
 }
 
 function Test-Port8000 {
@@ -54,6 +41,63 @@ function Open-Browser {
     }
 }
 
+function Get-AppState {
+    $Response = $null
+    $Reader = $null
+    try {
+        $Request = [System.Net.HttpWebRequest]::Create($Url + 'api/state')
+        $Request.Proxy = $null
+        $Request.Timeout = 400
+        $Request.ReadWriteTimeout = 400
+        $Response = $Request.GetResponse()
+        if ([int]$Response.StatusCode -ne 200) { return $null }
+        $Reader = New-Object System.IO.StreamReader($Response.GetResponseStream())
+        return ($Reader.ReadToEnd() | ConvertFrom-Json)
+    } catch {
+        return $null
+    } finally {
+        if ($null -ne $Reader) { $Reader.Dispose() }
+        if ($null -ne $Response) { $Response.Close() }
+    }
+}
+
+function Test-CurrentApi($State) {
+    # Multi-venue API always exposes config.venues and jobs.venues.
+    return ($null -ne $State -and $null -ne $State.config -and
+            $null -ne $State.jobs -and $null -ne $State.config.venues -and
+            $null -ne $State.jobs.venues)
+}
+
+function Get-NewestSourceTime {
+    $Newest = [datetime]::MinValue
+    $Files = @(Get-ChildItem -LiteralPath $Root -File -Filter '*.py')
+    $Index = Get-Item -LiteralPath (Join-Path $Root 'index.html') -ErrorAction SilentlyContinue
+    if ($null -ne $Index) { $Files += $Index }
+    foreach ($File in $Files) {
+        if ($File.LastWriteTimeUtc -gt $Newest) { $Newest = $File.LastWriteTimeUtc }
+    }
+    return $Newest
+}
+
+function Test-SourceNewerThanTrackedProcess {
+    if (-not (Test-Path -LiteralPath $PidFile)) { return $false }
+    try {
+        $Existing = Get-Content -LiteralPath $PidFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $OldPid = [int]$Existing.pid
+        $OldProc = Get-CimInstance Win32_Process -Filter "ProcessId=$OldPid" -ErrorAction SilentlyContinue
+        if (-not $OldProc -or
+            -not ([string]::Equals([string]$OldProc.ExecutablePath, [string]$Python,
+                [System.StringComparison]::OrdinalIgnoreCase)) -or
+            -not ([string]$OldProc.CommandLine -match '(?i)\bapp\.py\b')) {
+            return $false
+        }
+        $StartedUtc = [datetime]::Parse([string]$Existing.started_utc).ToUniversalTime()
+        return ((Get-NewestSourceTime) -gt $StartedUtc.AddSeconds(1))
+    } catch {
+        return $false
+    }
+}
+
 if (-not (Test-Path -LiteralPath $Python)) {
     Write-Host '[start] Missing .venv\Scripts\python.exe. Run setup.ps1 first.' -ForegroundColor Red
     exit 1
@@ -69,16 +113,43 @@ if ($Txt -match 'YOUR_USER_ID|YOUR_CUSTOMER_ID|YOUR_NAME|YOUR_PHONE') {
     exit 1
 }
 
-# Idempotent start: opening the existing service must not spawn another copy.
-if (Test-AppReady) {
-    Write-Host '[start] Server is already running.' -ForegroundColor Yellow
-    Open-Browser
-    return
-}
-if (Test-Port8000) {
+# Idempotent start: reuse only a running server that matches this code.
+$Api = Get-AppState
+if (Test-CurrentApi $Api) {
+    if (-not (Test-SourceNewerThanTrackedProcess)) {
+        Write-Host '[start] Server is already running.' -ForegroundColor Yellow
+        Open-Browser
+        return
+    }
+    Write-Host '[start] Source files are newer than the running server. Restarting...' -ForegroundColor Yellow
+} elseif ($null -ne $Api) {
+    Write-Host '[start] The running server uses the old API. Restarting...' -ForegroundColor Yellow
+} elseif (Test-Port8000) {
     Write-Host '[start] Port 8000 is busy, but the expected API does not respond.' -ForegroundColor Red
     Write-Host '[start] Not starting another server; check the existing process first.' -ForegroundColor Red
     exit 1
+}
+
+# A server that does not match this checkout must be stopped before starting the new code.
+if ($null -ne $Api) {
+    if (-not (Test-Path -LiteralPath $PidFile)) {
+        Write-Host '[start] Cannot identify the running server: .run\app-process.json is missing.' -ForegroundColor Red
+        Write-Host '[start] Stop it manually (or run .\stop.ps1) and start again.' -ForegroundColor Red
+        exit 1
+    }
+    & (Join-Path $Root 'stop.ps1')
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host '[start] Failed to stop the previous server.' -ForegroundColor Red
+        exit 1
+    }
+    $Timer = [System.Diagnostics.Stopwatch]::StartNew()
+    while ((Test-Port8000) -and $Timer.Elapsed.TotalSeconds -lt 5) {
+        Start-Sleep -Milliseconds 100
+    }
+    if (Test-Port8000) {
+        Write-Host '[start] Port 8000 is still busy after stopping the tracked server.' -ForegroundColor Red
+        exit 1
+    }
 }
 
 if ($Dev) {

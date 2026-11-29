@@ -167,10 +167,11 @@ def _update_config(apply, path: Path | None = None) -> None:
         raise RuntimeError(LEGACY_MIGRATION_ERROR)
     new_text = "\n".join(apply(text.splitlines())) + "\n"
     if new_text != text:
-        _replace_config_file(path, new_text, previous)
+        replace_config_file(path, new_text, previous)
 
 
-def _replace_config_file(path: Path, text: str, previous) -> None:
+def replace_config_file(path: Path, text: str, previous, *,
+                        preserve_mtime: bool = True) -> None:
     probe = tomllib_loads(text)
     if not probe:
         raise RuntimeError("config.toml 写入内容无法解析，已放弃写入")
@@ -186,7 +187,8 @@ def _replace_config_file(path: Path, text: str, previous) -> None:
                     raise RuntimeError(
                         "config.toml 正被其他程序占用，请关闭正在编辑它的程序后重试")
                 time.sleep(0.1)
-        os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        if preserve_mtime:
+            os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
     finally:
         tmp.unlink(missing_ok=True)
 

@@ -39,6 +39,7 @@
 
 - **配置结构**：`[order].token` + `[venues.<key>]`（`id`/`name`/`offset_days`）+ `[venues.<key>.auto]`（`slot_start`/`slot_end`/`save_order_at`/`court_no`/`daily_restart`）+ `[venues.<key>.courts]`。`[tuning]` 不变。场地编号与 UUID 全部为字符串。
 - **解析模块**（`config_model.py`）：`parse_config(dict) -> Config` 与纯函数 `migrate_text(text)`。场地显示名称在解析时确定（网球 A/B 为 `练习场A场`），从不再用 `court_no + "号场"` 生成。
+- **配置迁移**：`Engine.reload_config()` 检测旧结构时调用 `migrate_config.migrate()` 自动备份、逐项校验、原子写回；失败时保持原文件并把错误写入 `config.error`。
 - **领域类型**（`state.py`）：`VenueConfig`（场馆配置）、`AutoPlan`（冻结的预约计划）、`CurrentOrder`（带 `venue`）、`VenueState`（每场馆的自动/刷新/检漏/规则状态）、`Jobs` 支持 `(venue, name)` 元组任务名。
 - **预约规则**（`utils.BookingRules`）：从 `getOrderTimeConfigList` 的 `blockMinTime`、`maxOrderTime`、`blockColumnList` 得到 30 分钟网格、120 分钟上限与 08:00–23:00 运营时段；未查询之前用场馆默认时段。
 - **一个引擎**：`Engine` 的所有入口显式接收 `venue`；没有第二份 Engine、没有并行 API。`/api/jobs/{name}`、`/api/reserve`、`/api/config` 都通过请求体带上 `venue`，服务端不保存「当前场馆」。
@@ -63,10 +64,9 @@
 - 网球场的检漏。
 - 真实的预约/取消与高并发压测（只能在 Windows 实机上由用户授权执行）。
 - 用接口自动发现场馆与场地（ID 仍来自配置文件）。
-- 服务启动时静默重写用户配置；迁移由 `python migrate_config.py` 显式触发（见 ADR-0003）。
 - 多用户、多账号或多机部署。
 
 ## Further Notes
 
 - HAR 复核结论：`saveOrder` 的 `groundType` 为字符串 `"0"`，`groundName` 传服务端名称；`getOrderTimeConfigList` 返回的 30 个半小时块到 23:00；场地详情接口的 `groundType` 是数值 `1`，不能直接当作下单参数。
-- 迁移由一条命令完成、而非启动时静默改写的原因见 ADR-0003。
+- 迁移在启动/热重载时自动完成，复用 `migrate_config.py` 的备份、校验与写回逻辑；原因见 ADR-0003。

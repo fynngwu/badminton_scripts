@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 import config_model
-from utils import CONFIG_PATH, read_config_dict, tomllib_loads
+from utils import CONFIG_PATH, read_config_dict, replace_config_file, tomllib_loads
 
 BACKUP_SUFFIX = "bak-migrate-"
 
@@ -121,7 +121,11 @@ def migrate(path: Path = CONFIG_PATH, *, dry_run: bool = False) -> int:
 
     backup = _backup(path)
     print(f"\n已备份：{backup.name}")
-    path.write_text(migrated, encoding="utf-8")
+    try:
+        previous = path.stat()
+        replace_config_file(path, migrated, previous, preserve_mtime=False)
+    except Exception as exc:
+        return _fail(f"写回失败，原文件未改动：{exc}")
     try:
         read_config_dict(path)          # 落盘后再读一次，确认文件可用
     except Exception as exc:

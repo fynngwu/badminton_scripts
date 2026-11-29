@@ -423,28 +423,41 @@ def _record_reserve(engine_obj):
 
 
 # ══════════════════════════════════════════════════════
-# 旧结构配置：服务端进入迁移窗口后不再自动改写
+# 旧结构配置：服务启动/重载时自动迁移
 # ══════════════════════════════════════════════════════
 @pytest.mark.asyncio
-async def test_legacy_config_is_not_rewritten_in_place(engine_obj, workdir):
-    from state import LEGACY_MIGRATION_ERROR
-
+async def test_legacy_config_is_migrated_on_load(engine_obj, workdir):
     legacy = workdir / "config.toml"
     legacy.write_text(LEGACY, encoding="utf-8")
     engine_obj.reload_config(force=True)
-    assert LEGACY_MIGRATION_ERROR in engine_obj.public_config()["error"]
 
-    # 只读仍可用：旧羽毛球配置照常解析
+    migrated = tomllib.loads(legacy.read_text(encoding="utf-8"))
+    assert migrated["venues"]["badminton"]["auto"]["court_no"] == "9"
+    assert migrated["venues"]["tennis"]["auto"]["daily_restart"] is False
+    assert "tuning" not in migrated
     assert engine_obj.gym("badminton").auto.court_no == "9"
+    assert engine_obj.public_config()["error"] == ""
+    assert len(list(workdir.glob("config.toml.bak-migrate-*"))) == 1
 
-    # 写入被拒绝，且文件保持原样（没有被改坏）
+    # 迁移后按场馆写入，不再因旧结构被拒绝
+    engine_obj.update_offset_days("badminton", 0)
+    assert tomllib.loads(legacy.read_text(encoding="utf-8"))[
+        "venues"]["badminton"]["offset_days"] == 0
+
+
+@pytest.mark.asyncio
+async def test_unmigratable_legacy_config_reports_error(engine_obj, workdir):
+    from state import LEGACY_MIGRATION_ERROR
+
+    legacy = workdir / "config.toml"
+    text = LEGACY.replace("1297443858304540673", "9999999999999999999")
+    legacy.write_text(text, encoding="utf-8")
+    engine_obj.reload_config(force=True)
+
+    assert LEGACY_MIGRATION_ERROR in engine_obj.public_config()["error"]
+    assert legacy.read_text(encoding="utf-8") == text
     with pytest.raises(RuntimeError):
         engine_obj.update_offset_days("badminton", 2)
-    with pytest.raises(RuntimeError):
-        await engine_obj.update_auto_config("badminton", "19:00", "20:00", "20:00:06", "9")
-    assert legacy.read_text(encoding="utf-8") == LEGACY
-
-    assert (await engine_obj.fetch_token())["ok"] is False
 
 
 @pytest.mark.asyncio

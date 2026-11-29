@@ -16,9 +16,8 @@ from utils import Court, BookingRules
 # 旧版单场馆配置在服务端进入迁移窗口后无法再扩展（[courts] 已存在于旧文件里，
 # 直接追加 [venues.*] 会被解析为旧表的子表）。
 LEGACY_MIGRATION_ERROR = (
-    "config.toml 仍是旧版单场馆结构，新版不再自动迁移"
-    "（服务端已进入预约系统迁移窗口，改错配置的代价过高）。"
-    "请先按 README 的「配置迁移」手工改成多场馆结构，或从 config.example.toml 重新开始。")
+    "config.toml 仍是旧版单场馆结构，自动迁移未成功，原文件未被改动。"
+    "请运行 python migrate_config.py 查看原因并完成迁移，然后重启服务。")
 
 
 @dataclass(frozen=True)

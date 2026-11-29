@@ -199,6 +199,9 @@ button:disabled {
 
 <h1>场馆预约助手</h1>
 
+<div class="card" id="app-error" role="alert"
+     style="display:none;border-color:#6b2e2e;color:#ffa6a6;"></div>
+
 <div class="card row" id="venue-switch" style="gap:8px;">
   <label style="font-weight:700;">场馆</label>
   <div class="row" id="venue-tabs" style="gap:6px;"></div>
@@ -356,6 +359,26 @@ function toast(msg, kind="ok", ms=3200) {
   el.textContent = msg;
   box.appendChild(el);
   setTimeout(() => { el.style.opacity = "0"; setTimeout(() => el.remove(), 250); }, ms);
+}
+
+// 持续性错误（配置异常、前后端版本不一致）固定显示，不随 toast 消失。
+function showAppError(msg) {
+  const el = $("app-error");
+  el.textContent = msg || "";
+  el.style.display = msg ? "" : "none";
+}
+
+const VERSION_ERROR = "后端仍是旧版接口（缺少场馆数据）。"
+  + "请运行 stop.ps1 后重新 start.ps1（或 start.cmd），再刷新页面。";
+
+// 新版接口必须带按场馆分组的数据；旧版后端只返回平铺的 config/jobs。
+function assertState(d) {
+  const ok = d && d.config && d.config.venues && typeof d.config.venues === "object"
+    && Array.isArray(d.config.venue_order)
+    && d.jobs && d.jobs.venues && typeof d.jobs.venues === "object"
+    && Array.isArray(d.courts) && Array.isArray(d.logs);
+  if (!ok) throw new Error(VERSION_ERROR);
+  return d;
 }
 
 const escHtml = s => String(s).replace(/[&<>"']/g, c =>
@@ -784,21 +807,25 @@ function renderCourtPicker() {
 async function readState() {
   const r = await fetch("/api/state", {cache: "no-store"});
   if (!r.ok) throw new Error(`状态读取失败：HTTP ${r.status}`);
-  const d = await r.json();
-  if (!d.config || !d.jobs || !Array.isArray(d.courts) || !Array.isArray(d.logs)) {
-    throw new Error("状态接口格式不正确，请检查前后端版本");
-  }
-  return d;
+  return assertState(await r.json());
 }
 
 // 从 config 派生的视图同步到 UI
 function applyConfig(cfg) {
-  const v = cfg.venues || {};
+  if (!cfg?.venues || !Array.isArray(cfg.venue_order)) {
+    showAppError(VERSION_ERROR);
+    return;
+  }
+  const v = cfg.venues;
+  if (!Object.keys(v).length) {
+    showAppError(cfg.error || "config.toml 中没有可用场馆，请检查配置后重启服务。");
+    return;
+  }
   if (!v[state.current] || state.current === "") {
     state.current = v[cfg.default_venue] ? cfg.default_venue : (cfg.venue_order || [])[0] || "";
   }
   state.config = cfg;
-  if (cfg.error) toast(cfg.error, "err", 9000);
+  showAppError(cfg.error || "");
   renderVenueTabs();
   applyVenueView();
 
@@ -810,7 +837,10 @@ function applyConfig(cfg) {
 
 async function loadConfig() {
   try { applyConfig((await readState()).config); }
-  catch (e) { toast(e.message, "err"); }
+  catch (e) {
+    showAppError(e.message);
+    toast(e.message, "err");
+  }
 }
 
 // ══════════════════════════════════════════════════════
@@ -1042,6 +1072,7 @@ $("btn-diag-create").onclick = async () => {
 };
 
 function applySnapshot(d) {
+  assertState(d);
   applyConfig(d.config);
   state.courts = new Map(d.courts.map(r => [`${r.venue}/${r.date}/${r.court}`, r]));
   state.leakFound = d.leak_found || {};
@@ -1078,6 +1109,7 @@ function connectSSE() {
       $("sse-dot").classList.remove("on");
       $("sse-status").textContent = "SSE 状态解析失败";
       renderControls();
+      showAppError(e.message);
       toast("状态解析失败：" + e.message, "err");
       console.error(e);
     }
@@ -1327,6 +1359,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     const d = await readState();
     if (!streamReady) applySnapshot(d);
   } catch (e) {
+    showAppError(e.message);
     if (!snapshotReady) toast(e.message + "，请确认已启动新版 app.py", "err", 6000);
   }
 });
