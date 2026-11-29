@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import tomllib
 from datetime import datetime, timedelta
 
@@ -476,23 +477,20 @@ async def test_config_write_failure_leaves_file_intact(engine_obj, workdir, monk
 
 
 # ══════════════════════════════════════════════════════
-# 两个场馆的自动模式在同一分钟内触发：只提交一笔
+# 实机回归：另一场馆等待自己的触发时刻，不阻止本场馆下单
 # ══════════════════════════════════════════════════════
 @pytest.mark.asyncio
-async def test_conflicting_auto_plans_do_not_double_submit(engine_obj, server):
-    await engine_obj.update_auto_config("tennis", "13:00", "14:30", "20:00:06", "1")
-    engine_obj.reload_config(force=True)
-
-    # 模拟网球自动模式已到触发时刻
+@pytest.mark.parametrize("phase", ["waiting", "ordering"])
+async def test_other_venue_auto_phase_does_not_block_order(engine_obj, phase):
+    """网球等待 20:00:10 触发时，羽毛球 20:00:04 的订单仍可提交。"""
     engine_obj.state("tennis").auto.plan = engine_obj_gym_plan(engine_obj, "tennis")
-    engine_obj.state("tennis").auto.phase = "ordering"
+    engine_obj.state("tennis").auto.phase = phase
     engine_obj.jobs.tasks[("tennis", "auto")] = asyncio.create_task(asyncio.sleep(30))
 
     order = engine_obj._begin_order("auto", "badminton", engine_obj.gym("badminton").court("8"),
                                     iso(1), "19:30", "21:30")
-    assert order is None
-    assert "冲突" in engine_obj.state("badminton").auto.msg
-    assert server.saved_orders == []
+    assert order is not None
+    engine_obj._release_order(order)
     for task in engine_obj.jobs.tasks.values():
         task.cancel()
 
@@ -538,24 +536,32 @@ async def test_target_court_can_be_cleared(engine_obj):
 
 
 @pytest.mark.asyncio
-async def test_badminton_leak_waits_only_for_its_own_refresh(engine_obj, monkeypatch):
-    """网球刷新不影响羽毛球检漏（ADR-0002 只要求自动模式触发阶段互斥）。"""
-    rules = engine_obj.rules("badminton")
-    now = datetime.now()
-    tuesday = next(d for d in range(1, 8) if (now + timedelta(days=d)).weekday() in (1, 3))
-    date = iso(tuesday)
-    engine_obj.state("badminton").rules = rules
-    engine_obj.state("tennis").refresh_started_at = "00:00:00"
+async def test_badminton_leak_runs_while_tennis_waits_for_trigger(
+        engine_obj, monkeypatch, with_token):
+    """网球只是等待 20:00:10 的触发时刻，不能暂停羽毛球检漏。"""
+    engine_obj.state("tennis").auto.plan = engine_obj_gym_plan(engine_obj, "tennis")
+    engine_obj.state("tennis").auto.phase = "waiting"
+    engine_obj.jobs.tasks[("tennis", "auto")] = asyncio.create_task(asyncio.sleep(30))
 
-    # 网球刷新在跑、羽毛球没有：检漏不应因此暂停
-    engine_obj.jobs.tasks[("tennis", "refresh")] = asyncio.create_task(asyncio.sleep(5))
-    auto_busy = engine_obj._auto_busy()
-    own_running = engine_obj.refresh_state("badminton")["running"]
-    assert auto_busy is False and own_running is False
-    assert engine_obj.refresh_state("tennis")["running"] is True
-    for task in engine_obj.jobs.tasks.values():
+    monkeypatch.setattr(engine_obj, "_leak_dates", lambda now=None: [iso(1)])
+    monkeypatch.setattr(engine_obj, "_leak_paused", lambda now=None: False)
+    monkeypatch.setattr(engine_obj, "_leak_query_budget", lambda now: 10.0)
+    queried = asyncio.Event()
+
+    async def fake_refresh_one(*_args, **_kwargs):
+        queried.set()
+        return None, {"ok": True, "avail": {}}
+
+    monkeypatch.setattr(engine_obj, "_refresh_one", fake_refresh_one)
+    task = asyncio.create_task(engine_obj._leak_loop("badminton"))
+    try:
+        await asyncio.wait_for(queried.wait(), timeout=5)
+    finally:
         task.cancel()
-    assert date
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        for job in engine_obj.jobs.tasks.values():
+            job.cancel()
 
 
 @pytest.mark.asyncio

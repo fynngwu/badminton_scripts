@@ -955,43 +955,10 @@ class Engine:
         """
         if self.current_order is not None:
             return None
-        blocking = self._auto_blocking(venue)
-        if blocking is not None:
-            self._note_conflict(venue, blocking, date, court, start, end)
-            return None
         order = CurrentOrder(scope=scope, venue=venue, date=date, court=court,
                              start=start, end=end, record=record)
         self.current_order = order
         return order
-
-    # 自动模式的两个阶段：已到触发时刻（等待下单）与正在下单。
-    # 只有这两个阶段需要独占订单通道；等待 Token / VID 时不影响其它任务。
-    AUTO_TRIGGER_PHASES = ("waiting", "ordering")
-
-    def _auto_blocking(self, venue: str) -> str | None:
-        """另一个场馆的自动模式是否正处在触发阶段；是则返回它的类别。"""
-        for key, st in self._states.items():
-            if key == venue or key not in self.config.venues:
-                continue
-            if (st.auto.plan is not None and st.auto.phase in self.AUTO_TRIGGER_PHASES
-                    and self.jobs.running(job_key(key, "auto"))):
-                return key
-        return None
-
-    def _auto_busy(self) -> bool:
-        """任一仍存在的场馆的自动模式正处在触发阶段。"""
-        return any(
-            st.auto.plan is not None and st.auto.phase in self.AUTO_TRIGGER_PHASES
-            and self.jobs.running(job_key(key, "auto"))
-            for key, st in self._states.items() if key in self.config.venues)
-
-    def _note_conflict(self, venue: str, other: str, date: str, court: Court,
-                       start: str, end: str) -> None:
-        msg = (f"预约冲突：{self._venue_name(other)} 的自动模式正在下单，"
-               f"{self._venue_name(venue)} {date} {court.name} {start}-{end} 未执行")
-        log.warning("[系统] %s", msg)
-        st = self.state(venue)
-        st.auto.msg = msg
 
     def _release_order(self, order: CurrentOrder) -> None:
         if self.current_order is order:
@@ -1275,13 +1242,10 @@ class Engine:
             record(entry)
             if order is None:
                 kind = "error"
-                if self.current_order is not None and self.current_order.phase == "unconfirmed":
+                if self.current_order.phase == "unconfirmed":
                     self._start_verify(self.current_order)
-                if self.current_order is not None:
-                    msg = (f"{self._venue_name(self.current_order.venue)} 已有下单任务在提交，"
-                           f"本次未执行")
-                else:
-                    msg = st.auto.msg or "预约冲突，本次未执行"
+                msg = (f"{self._venue_name(self.current_order.venue)} 已有下单任务在提交，"
+                       f"本次未执行")
                 entry.update(result=kind, msg=msg)
                 await self._publish_order_result(venue, court, date, kind, msg)
             else:
@@ -1646,8 +1610,7 @@ class Engine:
 
                 dates = [d for d in self._leak_dates(now)
                          if datetime.fromisoformat(d + "T20:00") > now]
-                auto_busy = self._auto_busy()
-                if (not dates or auto_busy or self.reserve_inflight
+                if (not dates or self.reserve_inflight
                         or self.refresh_state(venue)["running"]):
                     st.leak_msg = "等待目标日期或其他任务结束"
                     await asyncio.sleep(self.tuning.leak_interval)
@@ -1677,7 +1640,7 @@ class Engine:
                 delay = self.tuning.leak_interval
                 try:
                     for court in list(gym.courts)[:10]:
-                        if self._auto_busy() or self.reserve_inflight:
+                        if self.reserve_inflight:
                             break
                         now = datetime.now()
                         budget = self._leak_query_budget(now)
