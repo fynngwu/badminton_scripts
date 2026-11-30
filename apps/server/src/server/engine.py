@@ -1,4 +1,4 @@
-"""运行态装配：配置重载、凭证来源、日志与任务编排。"""
+"""运行态装配：配置、凭证、日志、周期调度器与任务入口。"""
 from __future__ import annotations
 
 import asyncio
@@ -14,20 +14,20 @@ from datetime import datetime
 from logging.handlers import TimedRotatingFileHandler
 
 from server.structures import settings as config
-from server.automation import Automation
 from server.booking import Booking
 from protocol.messages import Credential
 
 from server.device import CollectorLink, CredentialStore
 from server.utils.http import close_cffi_session, get_vid_once
 from server.structures.state import Runtime
-from server.tasks.scheduler import TaskName, TaskRegistry, job_key
+from server.tasks.leak import TaskManager
+from server.tasks.refresh import RefreshTaskManager
+from server.tasks.orders import OrdersTaskManager
 from server.utils.timefmt import hm_minutes
 
 
 log = logging.getLogger("court")
 ROOT = config.ROOT
-RESERVATION_HOST = "reservation.sustech.edu.cn"
 
 
 @dataclass
@@ -40,6 +40,7 @@ class Tuning:
     leak_interval: float = 10.0
     leak_pause_start: str = "19:55"
     leak_pause_end: str = "20:05"
+    auto_critical_window: float = 300.0
 
     vid_timeout: float = 2.0
     vid_max_age: float = 7.9
@@ -107,10 +108,11 @@ class VidPool:
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=6)
         self.stats: deque = deque(maxlen=30)
         self._solve_sem = asyncio.Semaphore(3)
+        self._worker_task: asyncio.Task | None = None
 
     @property
     def running(self) -> bool:
-        return self.runtime.jobs.running(TaskName.VID)
+        return self.runtime.jobs.vid_running
 
     def count(self) -> int:
         return self.queue.qsize()
@@ -131,8 +133,9 @@ class VidPool:
                 self.queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
-        self.runtime.jobs.start(
-            TaskName.VID, self._run(size, stagger, interval_min, interval_max))
+        self.runtime.jobs.vid_running = True
+        self._worker_task = asyncio.create_task(
+            self._run(size, stagger, interval_min, interval_max), name="vid-pool")
         log.info(
             "VID 池启动: %d workers / 错峰 %.2fs / 间隔 %.1f-%.1fs / 有效期 %.1fs / 队列上限 %d",
             size, stagger, interval_min, interval_max,
@@ -140,7 +143,13 @@ class VidPool:
         return {"ok": True, "started": True, "count": self.count()}
 
     async def stop(self):
-        await self.runtime.jobs.stop(TaskName.VID)
+        if not self.running:
+            return
+        self.runtime.jobs.vid_running = False
+        if self._worker_task is not None:
+            self._worker_task.cancel()
+            await asyncio.gather(self._worker_task, return_exceptions=True)
+            self._worker_task = None
         log.info("VID 池已停止")
 
     async def _run(self, size, stagger, interval_min, interval_max):
@@ -244,21 +253,19 @@ class Engine:
         self.vids = VidPool(self.runtime, self.tuning)
         self.booking = Booking(
             self.runtime, self.vids, self.tuning, self.fetch_token)
-        self.automation = Automation(
+        self.tasks = TaskManager(
             self.runtime, self.booking, self.tuning, self.fetch_token,
-            self.vids.start, self.vids.stop)
+            self.vids.start)
+        self.refresh = RefreshTaskManager(self.runtime, self.booking)
+        self.orders = OrdersTaskManager(self.runtime, self.booking)
         self._token_fetch_lock = asyncio.Lock()
         self.credentials = CredentialStore()
         self.link = CollectorLink(self.credentials,
                                   default_wait=float(self.tuning.token_refresh_wait_sec))
         self.credentials._listeners.append(self._publish_credential)
         self.reload_config(force=True)
-
-        self.tasks = TaskRegistry()
-        self.tasks.add_venue(TaskName.AUTO, self.automation.start_auto, self.automation.stop_auto)
-        self.tasks.add_venue(TaskName.LEAK, self.automation.start_leak, self.automation.stop_leak)
-        self.tasks.add_venue(TaskName.REFRESH, self.booking.start_refresh, self.booking.stop_refresh)
-        self.tasks.add_global(TaskName.VID, self.vids.start, self.vids.stop)
+        log.info("[P6] 手动获取 Token 页面入口与按需鉴权恢复原则冲突："
+                 "保留既有页面入口（性能相关行为不变），未保留两套独立恢复机制")
 
     # ── configuration ──────────────────────────────────────
     def reload_config(self, force: bool = False) -> bool:
@@ -323,15 +330,28 @@ class Engine:
                 "daily_restart": auto.daily_restart}
 
     def job_states(self):
-        return {"venues": {key: self.venue_jobs(key)
-                           for key in self.runtime.venues},
-                "vid": self.vids.state()}
+        jobs = self.runtime.jobs
+        return {
+            "venues": {key: self.venue_jobs(key) for key in self.runtime.venues},
+            "vid": self.vids.state(),
+            "scheduler": {
+                "registered": [
+                    {"id": task.id, "priority": task.priority,
+                     "selected": jobs.selected == task.id}
+                    for task in jobs.registered.values()
+                ],
+                "selected": jobs.selected,
+                "operation": {"owner": jobs.operation.owner,
+                              "label": jobs.operation.label},
+                "results": jobs.results,
+            },
+        }
 
     def venue_jobs(self, venue: str) -> dict:
-        jobs = {"auto": self.automation.auto_state(venue),
-                "refresh": self.booking.refresh_state(venue)}
+        jobs = {"auto": self.tasks.auto_state(venue),
+                "refresh": self.refresh.refresh_state(venue)}
         if self.runtime.venue(venue).supports_leak:
-            jobs["leak"] = self.automation.leak_state(venue)
+            jobs["leak"] = self.tasks.leak_state(venue)
         return jobs
 
     def snapshot(self):
@@ -400,17 +420,42 @@ class Engine:
         self.reload_config(force=True)
         await self.runtime.bus.publish("config.updated", self.public_config())
 
+    # ── task entry points (used by app.py) ─────────────────
+    def control_job(self, name: str, venue: str, running: bool, **options):
+        """兼容 /api/jobs 的统一入口：按名称分派到各任务管理器。"""
+        if name == "auto":
+            return self.tasks.start_auto(venue) if running else self.tasks.stop_auto(venue)
+        if name == "leak":
+            return self.tasks.start_leak(venue) if running else self.tasks.stop_leak(venue)
+        if name == "refresh":
+            return self.refresh.start_refresh(venue, **options) if running \
+                else self.refresh.stop_refresh(venue)
+        if name == "vid":
+            return self.vids.start() if running else self.vids.stop()
+        raise ValueError(f"未知任务 {name!r}")
+
     # ── lifecycle ──────────────────────────────────────────
     async def start(self):
         log.info("[系统] 服务已启动")
-        self.runtime.jobs.start(TaskName.WATCH, self._watch_config())
-        self.runtime.jobs.start(TaskName.STATE, self._publish_state_changes())
+        self._watch_task = asyncio.create_task(self._watch_config(), name="watch-config")
+        self._state_task = asyncio.create_task(self._publish_state_changes(), name="state-publisher")
+        await self.runtime.jobs.start()
 
     async def stop(self):
-        await self.runtime.jobs.stop(TaskName.WATCH)
-        for venue in list(self.runtime.venues):
-            await self.automation.stop_auto(venue)
-        await self.runtime.jobs.stop_all()
+        for task_id in list(self.runtime.jobs.registered):
+            task = self.runtime.jobs.registered[task_id]
+            retire = getattr(task, "retire", None)
+            if callable(retire):
+                await retire()
+            else:
+                await self.runtime.jobs.retire(task_id)
+        await self.runtime.jobs.stop()
+        for task in (self._watch_task, self._state_task):
+            if task is not None:
+                task.cancel()
+        await asyncio.gather(
+            *(task for task in (self._watch_task, self._state_task) if task is not None),
+            return_exceptions=True)
         await self.vids.stop()
         await close_cffi_session()
 
@@ -445,13 +490,13 @@ class Engine:
                 log.info("[系统] %s 跨天自动启动已关闭",
                          self.runtime.venue_label(venue))
                 continue
-            if self.runtime.jobs.running(job_key(venue, TaskName.AUTO)):
-                log.info("[系统] %s 自动模式仍在运行，跨天不重复启动",
+            if f"auto:{venue}" in self.runtime.jobs.registered:
+                log.info("[系统] %s 自动任务仍在运行，跨天不重复启动",
                          self.runtime.venue_label(venue))
                 continue
             log.info("[系统] %s 日期已更新，自动启动新一天的全自动模式",
                      self.runtime.venue_label(venue))
-            result = await self.automation.start_auto(venue)
+            result = await self.tasks.start_auto(venue)
             if not result.get("ok"):
                 log.warning("[系统] %s 每日全自动启动失败: %s",
                             self.runtime.venue_label(venue), result.get("msg", ""))

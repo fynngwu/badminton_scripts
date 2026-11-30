@@ -1,6 +1,6 @@
 """FastAPI shell: HTTP, SSE and static files only.
 
-    Booking, automation and platform details live in their own modules.
+    Booking, task scheduling and platform details live in their own modules.
 """
 from __future__ import annotations
 
@@ -129,21 +129,12 @@ class JobIn(BaseModel):
 
 @app.put("/api/jobs/{name}")
 async def control_job(name: str, d: JobIn):
-    entry = engine.tasks.get(name)
-    if entry is None:
-        raise HTTPException(404, "Unknown job")
-    start, stop, per_venue = entry
-    venue = _venue_or_404(d.venue) if per_venue else None
-    if not d.running:
-        if per_venue:
-            await stop(venue)
-        else:
-            await stop()
-        return {"ok": True}
-    if not per_venue:
-        return await start()
     options = {"date": d.date.isoformat()} if d.date else {}
-    return await start(venue, **options)
+    try:
+        return await engine.control_job(name, _venue_or_404(d.venue), d.running,
+                                        **options)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from None
 
 
 class ReserveIn(BaseModel):
@@ -174,12 +165,12 @@ async def token_fetch():
 
 @app.get("/api/orders")
 async def orders_ep():
-    return await engine.booking.refresh_orders()
+    return await engine.orders.submit("refresh")
 
 
 @app.delete("/api/orders/{order_id}")
 async def cancel_order_ep(order_id: str):
-    return await engine.booking.cancel_order(order_id)
+    return await engine.orders.submit("cancel", order_id=order_id)
 
 
 @app.get("/api/stream")

@@ -1,9 +1,8 @@
-"""Court refresh, manual booking, order coordination and order history."""
+"""Court query, manual booking coordination and order history."""
 from __future__ import annotations
 
 import asyncio
 import logging
-import random
 import time
 from datetime import datetime
 from typing import Callable
@@ -13,11 +12,10 @@ from server.utils.http import (
     is_auth_fail, limited_get, save_order_once,
 )
 from server.structures.common import ReservationTarget
-from server.structures.job import AutoPlan
+from server.structures.job import AutoPlan, ManualPlan
 from server.structures.order import Order, OrderAttempt
 from server.structures.state import Runtime
 from server.structures.venue import Court, Venue
-from server.tasks.scheduler import TaskName, job_key
 from server.utils.timefmt import format_stamp
 
 
@@ -61,44 +59,6 @@ class Booking:
         self._orders_lock = asyncio.Lock()
 
     # ── refresh ──────────────────────────────────────────────
-    def refresh_state(self, venue: str) -> dict:
-        return {"running": self.runtime.jobs.running(job_key(venue, TaskName.REFRESH)),
-                "date": self.runtime.state(venue).refresh.date}
-
-    async def start_refresh(self, venue: str, date: str | None = None) -> dict:
-        gym = self.runtime.venue(venue)
-        date = date or self.runtime.target_date(venue)
-        if self.runtime.state(venue).leak.scanning:
-            return {"ok": False, "msg": f"{gym.label} 正在检漏查询，请稍后刷新"}
-        if not self.runtime.token:
-            return {"ok": False, "msg": "未配置 token"}
-        if self.runtime.jobs.running(job_key(venue, TaskName.REFRESH)):
-            return {"ok": True}
-        gym = self.runtime.venue(venue)
-        pool = list(gym.courts.values())
-        random.shuffle(pool)
-        if not pool:
-            return {"ok": False, "msg": f"config.toml 未配置 {gym.name} 的场地"}
-        gym.clear_availability(date)
-        await self.runtime.bus.publish("refresh.reset", {"venue": venue, "date": date})
-        state = self.runtime.state(venue).refresh
-        state.date = date
-        state.pool = [court.no for court in pool]
-        self.runtime.jobs.start(
-            job_key(venue, TaskName.REFRESH), self._refresh_task(venue, date))
-        return {"ok": True, "total": len(pool)}
-
-    async def stop_refresh(self, venue: str):
-        await self.runtime.jobs.stop(job_key(venue, TaskName.REFRESH))
-
-    async def _refresh_task(self, venue: str, date: str):
-        try:
-            await self.probe_then_refresh(venue, date)
-        finally:
-            await self.runtime.bus.publish("refresh.done", {
-                "venue": venue, "date": date,
-                "ts": datetime.now().strftime("%H:%M:%S")})
-
     async def refresh_one(self, venue: str, court: Court, date: str,
                           timeout: float | None = None, *, publish: bool = True,
                           quiet: bool = False):
@@ -201,10 +161,6 @@ class Booking:
         log.warning("%s 刷新 %s：查询失败（%s）", gym.label, court.name, error)
 
     # ── manual booking ───────────────────────────────────────
-    @property
-    def reserve_inflight(self) -> bool:
-        return self.current_order is not None
-
     def order_state(self) -> dict:
         order = self.current_order
         if order is None:
@@ -214,39 +170,10 @@ class Booking:
                 "date": order.date, "start": order.target.start,
                 "end": order.target.end, "phase": order.phase}
 
-    def _blocked_by_previous_order(self) -> dict | None:
-        order = self.current_order
-        if order is not None and order.phase == "unconfirmed":
-            self.start_verify(order)
-            return {"accepted": False, "kind": "warn",
-                    "label": "⚠ 订单结果未确认",
-                    "msg": (f"{self.runtime.venue_label(order.venue)} 上一笔订单结果未确认，"
-                            f"正在核对；确认前不会提交新订单")}
-        if order is not None:
-            return {"accepted": False, "kind": "warn",
-                    "label": "⏳ 已有下单任务",
-                    "msg": f"{self.runtime.venue_label(order.venue)} 正在提交订单，请稍后"}
-        return None
-
-    def start_verify(self, order: OrderAttempt) -> None:
-        try:
-            self.runtime.jobs.start(
-                job_key(order.venue, TaskName.VERIFY), self._verify_previous(order))
-        except RuntimeError:
-            pass
-
-    async def _verify_previous(self, order: OrderAttempt) -> None:
-        try:
-            await self.refresh_and_status(order)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            log.warning(
-                "%s 核对未确认订单失败: %s",
-                self.runtime.venue_label(order.venue), exc)
-
     async def reserve(self, venue: str, court_no: str, start: str, end: str,
                       date: str | None = None) -> dict:
+        from server.tasks.manual import ManualTask, manual_task_id
+
         gym = self.runtime.venue(venue)
         date = date or self.runtime.target_date(venue)
         if not self.runtime.token:
@@ -260,22 +187,21 @@ class Booking:
         if court is None:
             return {"accepted": False, "kind": "err",
                     "label": "❌ 无法预约", "msg": f"{gym.label} 没有场地 {court_no!r}"}
-        slot_key = job_key(venue, TaskName.RESERVE, f"{date} {court.no} {start}-{end}")
-        if self.runtime.jobs.running(slot_key):
+        plan = ManualPlan(venue, court.no, court.name, date, start, end)
+        task_id = manual_task_id(plan)
+        if task_id in self.runtime.jobs.registered:
             return {"accepted": False, "kind": "warn",
                     "label": "⏳ 该时段已在提交", "msg": "同一时段已有请求在飞"}
-        blocked = self._blocked_by_previous_order()
-        if blocked:
-            return blocked
-        order = self.begin_order("manual", venue, court, date, start, end)
-        if order is None:
+        order = self.current_order
+        if order is not None:
+            if order.phase == "unconfirmed":
+                return {"accepted": False, "kind": "warn",
+                        "label": "⚠ 订单结果未确认",
+                        "msg": (f"{self.runtime.venue_label(order.venue)} 上一笔订单结果未确认，"
+                                f"请先核对订单；确认前不会提交新订单")}
             return {"accepted": False, "kind": "warn",
                     "label": "⏳ 已有下单任务", "msg": "已有下单任务正在提交，请稍后"}
-        try:
-            self.runtime.jobs.start(slot_key, self._reserve_worker(order))
-        except Exception:
-            self.release_order(order)
-            raise
+        self.runtime.jobs.register(ManualTask(self.runtime, self, plan))
         return {"accepted": True, "venue": venue, "gym": gym.name,
                 "court": court.no, "name": court.name,
                 "start": start, "end": end, "date": date}
@@ -417,21 +343,6 @@ class Booking:
             if kind == "ok":
                 state.leak.msg = (f"预约成功：{order.date} {order.court_name} "
                                   f"{order.target.start}-{order.target.end}，检漏已停止")
-
-    async def _reserve_worker(self, order: OrderAttempt):
-        try:
-            kind, msg, result = await self.try_order(order)
-            self.record_outcome(order, kind, msg, result)
-            await self.publish_order_result(
-                order.venue, order.court_no, order.court_name,
-                order.date, kind, msg, result)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            log.exception("reserve worker 异常: %s", exc)
-            await self.publish_order_result(
-                order.venue, order.court_no, order.court_name,
-                order.date, "error", str(exc))
 
     async def _save_order(self, vid: str, order: OrderAttempt,
                           token: str) -> dict:

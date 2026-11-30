@@ -71,9 +71,21 @@ export type VenueJobs = {
   leak?: LeakState
 }
 
+export type RegisteredTask = {
+  id: string
+  priority: number
+  selected: boolean
+}
+
 export type Jobs = {
   venues: Record<string, VenueJobs>
   vid: { running: boolean; count: number; stats: Array<Record<string, unknown>> }
+  scheduler: {
+    registered: RegisteredTask[]
+    selected: string | null
+    operation: { owner: string | null; label: string }
+    results: Record<string, unknown>
+  }
 }
 
 export type RefreshResult = {

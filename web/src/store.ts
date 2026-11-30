@@ -20,7 +20,10 @@ export type AppStore = Store & { notice: Notice | null }
 
 const initial: AppStore = {
   config: null,
-  jobs: { venues: {}, vid: { running: false, count: 0, stats: [] } },
+  jobs: {
+    venues: {}, vid: { running: false, count: 0, stats: [] },
+    scheduler: { registered: [], selected: null, operation: { owner: null, label: '' }, results: {} },
+  },
   courts: {},
   logs: [],
   leakFound: {},
