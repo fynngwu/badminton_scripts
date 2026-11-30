@@ -71,8 +71,10 @@ function Test-CurrentApi($State) {
 function Get-NewestSourceTime {
     $Newest = [datetime]::MinValue
     $Files = @(Get-ChildItem -LiteralPath $Root -File -Filter '*.py')
-    $Index = Get-Item -LiteralPath (Join-Path $Root 'index.html') -ErrorAction SilentlyContinue
-    if ($null -ne $Index) { $Files += $Index }
+    $WebDist = Join-Path $Root 'web\dist'
+    if (Test-Path -LiteralPath $WebDist) {
+        $Files += @(Get-ChildItem -LiteralPath $WebDist -Recurse -File)
+    }
     foreach ($File in $Files) {
         if ($File.LastWriteTimeUtc -gt $Newest) { $Newest = $File.LastWriteTimeUtc }
     }
@@ -104,6 +106,10 @@ if (-not (Test-Path -LiteralPath $Python)) {
 }
 if (-not (Test-Path -LiteralPath $Config)) {
     Write-Host '[start] Missing config.toml. Run setup.ps1 first.' -ForegroundColor Red
+    exit 1
+}
+if (-not (Test-Path -LiteralPath (Join-Path $Root 'web\dist\index.html'))) {
+    Write-Host '[start] Missing web\dist\index.html. Run npm run build in web/ and commit the result.' -ForegroundColor Red
     exit 1
 }
 

@@ -12,11 +12,14 @@ from contextlib import asynccontextmanager
 from datetime import date as Date
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import config
 from engine import engine
+
+WEB_DIST = config.ROOT / "web" / "dist"
 
 
 # ══════════════════════════════════════════════════════
@@ -35,13 +38,26 @@ async def lifespan(app):
 
 app = FastAPI(title="Court Reserver", lifespan=lifespan)
 
+if (WEB_DIST / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")
+
 
 # ══════════════════════════════════════════════════════
 # 静态页面
 # ══════════════════════════════════════════════════════
 @app.get("/")
 def index():
-    return FileResponse(config.ROOT / "index.html", headers={"Cache-Control": "no-store"})
+    page = WEB_DIST / "index.html"
+    if not page.is_file():
+        return PlainTextResponse(
+            "前端未构建：请在 web/ 目录执行 npm ci && npm run build，然后重启服务。",
+            status_code=503)
+    return FileResponse(page, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/favicon.svg")
+def favicon():
+    return FileResponse(WEB_DIST / "favicon.svg", media_type="image/svg+xml")
 
 
 # ══════════════════════════════════════════════════════

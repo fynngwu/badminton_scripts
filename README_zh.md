@@ -83,13 +83,13 @@ config.py
 state.py
 reservation_api.py
 mitm_addon.py
-index.html
+web/dist/index.html
 fast_db.npz
 requirements.txt
 config.example.toml
 ```
 
-不要只复制 `app.py`。
+不要只复制 `app.py`。前端构建产物已随仓库提交，Windows 运行不需要安装 Node。
 
 ---
 

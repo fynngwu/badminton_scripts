@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Root
@@ -315,7 +315,7 @@ Write-Host ""
 # 1. 检查仓库文件
 $requiredFiles = @(
     "app.py", "engine.py", "booking.py", "automation.py", "config.py",
-    "state.py", "reservation_api.py", "mitm_addon.py", "index.html",
+    "state.py", "reservation_api.py", "mitm_addon.py", "web/dist/index.html",
     "fast_db.npz", "requirements.txt", "config.example.toml"
 )
 foreach ($f in $requiredFiles) {

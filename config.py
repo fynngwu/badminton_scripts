@@ -226,8 +226,3 @@ def write_config(*writes: ConfigWrite, path: Path | None = None,
         return lines
 
     _update_config(apply, path, preserve_mtime=preserve_mtime)
-
-
-def write_int(section: str, key: str, value: int,
-              path: Path | None = None) -> None:
-    _update_config(ConfigWrite(section, key, int(value)).apply, path)

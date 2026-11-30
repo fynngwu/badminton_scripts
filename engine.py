@@ -14,6 +14,7 @@ from collections import deque
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from logging.handlers import TimedRotatingFileHandler
+from pathlib import Path
 import config
 from automation import Automation
 from booking import Booking
@@ -330,7 +331,7 @@ class Engine:
 
     def update_offset_days(self, venue: str, offset: int) -> None:
         offset = max(0, min(2, int(offset)))
-        config.write_int(f"venues.{venue}", "offset_days", offset)
+        config.write_config(config.ConfigWrite(f"venues.{venue}", "offset_days", offset))
 
     def update_token(self, token: str) -> None:
         token = token.strip()
@@ -551,7 +552,12 @@ def _port_listening() -> bool:
         return False
 
 
-def _mitm_cmd() -> list[str]:
+def _mitm_cmd() -> list[str] | None:
+    exe = Path(sys.executable).with_name(
+        "mitmdump.exe" if sys.platform == "win32" else "mitmdump")
+    if not exe.is_file():
+        log.error("[mitm] 未找到 %s；请重新安装 requirements.txt", exe)
+        return None
     args = [
         "--listen-host", MITM_HOST,
         "--listen-port", str(MITM_PORT),
@@ -559,7 +565,7 @@ def _mitm_cmd() -> list[str]:
     ]
     if MITM_UPSTREAM:
         args += ["--mode", f"upstream:{MITM_UPSTREAM}"]
-    return [sys.executable, "-m", "mitmproxy.tools.main", "dump", *args]
+    return [str(exe), *args]
 
 
 def _decode_mitm(raw: bytes) -> str:
@@ -592,6 +598,8 @@ def _mitm_reader(pipe) -> None:
 
 def spawn_mitmdump() -> subprocess.Popen | None:
     cmd = _mitm_cmd()
+    if cmd is None:
+        return None
     log.info("[mitm] 启动命令: %s", cmd[0])
     log.info("[mitm] 参数: %s", " ".join(cmd[1:]))
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0

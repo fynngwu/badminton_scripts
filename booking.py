@@ -172,14 +172,6 @@ class Booking:
                 "date": order.date, "start": order.start, "end": order.end,
                 "phase": order.phase}
 
-    def _orphan_orders(self) -> list[dict]:
-        order = self.current_order
-        if order is None or order.venue in self.runtime.config.venues:
-            return []
-        return [{"venue": order.venue, "scope": order.scope, "phase": order.phase,
-                 "date": order.date, "court": order.court.no,
-                 "msg": "场馆已从配置中移除，订单核对完成后自动释放"}]
-
     def _blocked_by_previous_order(self) -> dict | None:
         order = self.current_order
         if order is not None and order.phase == "unconfirmed":
@@ -571,9 +563,9 @@ class Booking:
         return order.result or "unknown"
 
     async def publish_order_state(self):
-        if self._orphan_orders():
-            log.warning(
-                "[系统] 在途订单所属场馆已不在配置中，订单核对完成后释放")
+        order = self.current_order
+        if order is not None and order.venue not in self.runtime.config.venues:
+            log.warning("[系统] 在途订单所属场馆已不在配置中，订单核对完成后释放")
         await self.runtime.bus.publish("order.state", self.order_state())
 
     async def refresh_orders(self):
