@@ -814,17 +814,219 @@ async def save_order_once(
 
 # ══════════════════════════════════════════════════════
 # Windows 窗口操作（refresh reservation 窗口）
+#
+# 唯一的跨调用缓存：预约窗口 HWND。每次使用前校验句柄与标题，
+# 失效后重新枚举；其余状态只存在于单次调用内。
 # ══════════════════════════════════════════════════════
-def refresh_window() -> bool:
-    """进入场馆列表并刷新，随后最小化；True 表示已发送 Ctrl+R。
+_REFRESH_TITLE_PREFIXES = (RESERVATION_HOST, f"https://{RESERVATION_HOST}")
+_NAV_TITLE = "场地预约"
+_SEARCH_TITLE = "请输入搜索的场馆"
+_REFRESH_INPUT_TIMEOUT = 5.0
+_refresh_hwnd: int | None = None
 
-    每个阶段都以 "[refresh] 阶段耗时 Nms" 记入日志，实机验证时据此定位卡在哪一步。
+_MOUSEEVENTF_MOVE = 0x0001
+_MOUSEEVENTF_LEFTDOWN = 0x0002
+_MOUSEEVENTF_LEFTUP = 0x0004
+_MOUSEEVENTF_VIRTUALDESK = 0x4000
+_MOUSEEVENTF_ABSOLUTE = 0x8000
+_KEYEVENTF_KEYUP = 0x0002
+_VK_CONTROL = 0x11
+_VK_R = 0x52
+
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    class _MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", wintypes.LONG), ("dy", wintypes.LONG),
+            ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class _KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+            ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class _HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [
+            ("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD),
+            ("wParamH", wintypes.WORD),
+        ]
+
+    class _INPUTUNION(ctypes.Union):
+        _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT), ("hi", _HARDWAREINPUT)]
+
+    class _INPUT(ctypes.Structure):
+        _anonymous_ = ("u",)
+        _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+    class _GUITHREADINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
+            ("hwndActive", wintypes.HWND), ("hwndFocus", wintypes.HWND),
+            ("hwndCapture", wintypes.HWND), ("hwndMenuOwner", wintypes.HWND),
+            ("hwndMoveSize", wintypes.HWND), ("hwndCaret", wintypes.HWND),
+            ("rcCaret", wintypes.RECT),
+        ]
+
+
+_user32 = None
+
+
+def _user32_api():
+    global _user32
+    import ctypes
+    if _user32 is None:
+        _user32 = ctypes.WinDLL("user32", use_last_error=True)
+        _user32.SendInput.argtypes = [ctypes.c_uint, ctypes.POINTER(_INPUT), ctypes.c_int]
+        _user32.SendInput.restype = ctypes.c_uint
+        _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        _user32.GetSystemMetrics.restype = ctypes.c_int
+        _user32.GetGUIThreadInfo.argtypes = [ctypes.c_uint, ctypes.POINTER(_GUITHREADINFO)]
+        _user32.GetGUIThreadInfo.restype = ctypes.c_int
+    return _user32
+
+
+def _mouse_input(flags: int, dx: int = 0, dy: int = 0):
+    event = _INPUT()
+    event.type = 0
+    event.mi = _MOUSEINPUT(dx=dx, dy=dy, dwFlags=flags)
+    return event
+
+
+def _key_input(vk: int, flags: int = 0):
+    event = _INPUT()
+    event.type = 1
+    event.ki = _KEYBDINPUT(wVk=vk, dwFlags=flags)
+    return event
+
+
+def _send_inputs(*events) -> bool:
+    import ctypes
+    user32 = _user32_api()
+    array = (_INPUT * len(events))(*events)
+    return user32.SendInput(len(events), array, ctypes.sizeof(_INPUT)) == len(events)
+
+
+def _absolute_point(x: int, y: int) -> tuple[int, int]:
+    user32 = _user32_api()
+    left = user32.GetSystemMetrics(76)
+    top = user32.GetSystemMetrics(77)
+    width = max(1, user32.GetSystemMetrics(78))
+    height = max(1, user32.GetSystemMetrics(79))
+    return (int((x - left) * 65535 / max(1, width - 1)),
+            int((y - top) * 65535 / max(1, height - 1)))
+
+
+def _send_mouse_move(x: int, y: int) -> bool:
+    ax, ay = _absolute_point(x, y)
+    return _send_inputs(_mouse_input(
+        _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK, ax, ay))
+
+
+def _send_click(x: int, y: int) -> bool:
+    ax, ay = _absolute_point(x, y)
+    moved = _send_inputs(
+        _mouse_input(_MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK, ax, ay))
+    if not moved:
+        return False
+    # 先让输入队列处理移动，避免按下事件先于命中测试。
+    time.sleep(0.01)
+    ok = _send_inputs(_mouse_input(_MOUSEEVENTF_LEFTDOWN),
+                      _mouse_input(_MOUSEEVENTF_LEFTUP))
+    if not ok:
+        _send_inputs(_mouse_input(_MOUSEEVENTF_LEFTUP))
+    return ok
+
+
+def _send_ctrl_r() -> bool:
+    ok = _send_inputs(
+        _key_input(_VK_CONTROL), _key_input(_VK_R),
+        _key_input(_VK_R, _KEYEVENTF_KEYUP),
+        _key_input(_VK_CONTROL, _KEYEVENTF_KEYUP),
+    )
+    if not ok:
+        _send_inputs(_key_input(_VK_R, _KEYEVENTF_KEYUP),
+                     _key_input(_VK_CONTROL, _KEYEVENTF_KEYUP))
+    return ok
+
+
+def _block_input(block: bool) -> tuple[bool, int]:
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.BlockInput.argtypes = [wintypes.BOOL]
+    user32.BlockInput.restype = wintypes.BOOL
+    ok = bool(user32.BlockInput(block))
+    return ok, (0 if ok else ctypes.get_last_error())
+
+
+def _keyboard_focus(hwnd: int) -> tuple[int, bool]:
+    import ctypes
+    import win32gui
+    import win32process
+
+    user32 = _user32_api()
+    tids = {win32process.GetWindowThreadProcessId(hwnd)[0]}
+    foreground = win32gui.GetForegroundWindow()
+    if foreground:
+        tids.add(win32process.GetWindowThreadProcessId(foreground)[0])
+    last = 0
+    for tid in tids:
+        if not tid:
+            continue
+        info = _GUITHREADINFO()
+        info.cbSize = ctypes.sizeof(info)
+        if not user32.GetGUIThreadInfo(tid, ctypes.byref(info)):
+            continue
+        focus = int(info.hwndFocus or 0)
+        if not focus:
+            continue
+        last = focus
+        if win32gui.IsChild(hwnd, focus):
+            return focus, True
+    return last, False
+
+
+def _process_name(pid: int) -> str:
+    try:
+        import win32api
+        import win32con
+        import win32process
+
+        handle = win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        try:
+            return os.path.basename(win32process.GetModuleFileNameEx(handle, 0))
+        finally:
+            win32api.CloseHandle(handle)
+    except Exception:
+        return "?"
+
+
+def refresh_window() -> bool:
+    """进入场馆列表并刷新，随后最小化；True 表示 Ctrl+R 已由 SendInput 发出。
+
+    输入独占默认 5s 预算，所有轮询与阶段操作都以该预算为上限；返回前在
+    finally 中由加锁线程释放。单次阻塞的 UIA/COM 调用无法从其他线程安全
+    中断，依赖 Windows 在线程/进程退出时自动恢复输入，Ctrl+Alt+Del 始终
+    是原生紧急解锁。Token 等待在调用方进行，不占用输入独占。
     """
+    global _refresh_hwnd
     com_initialized = False
-    native = None
+    hwnd = 0
+    locked = False
+    sent = False
+    original_fg = 0
+    cursor = None
     stage = "初始化"
     started = time.monotonic()
     stage_started = started
+    deadline = started + _REFRESH_INPUT_TIMEOUT
 
     def mark(name: str) -> None:
         nonlocal stage_started
@@ -834,139 +1036,385 @@ def refresh_window() -> bool:
         stage_started = now
 
     def stop(reason: str) -> bool:
-        """结束本次刷新，把失败原因作为独立日志行，供实机诊断与报告筛选。"""
         log.warning("[refresh] 中止于「%s」：%s（累计 %.0fms）",
                     stage, reason, (time.monotonic() - started) * 1000)
-        return False
+        return sent
+
+    def time_left() -> float:
+        return max(0.0, deadline - time.monotonic())
+
+    def expired() -> bool:
+        if time.monotonic() < deadline:
+            return False
+        stop("独占输入 5s 硬超时" if locked else "窗口操作 5s 超时")
+        return True
 
     try:
-        from pywinauto import Desktop, keyboard
-        from pywinauto.uia_defines import NoPatternInterfaceError
+        stage = "导入依赖"
         import comtypes
+        import win32api
+        import win32con
         import win32gui
+        import win32process
+        from pywinauto.uia_defines import (IUIA, NoPatternInterfaceError,
+                                           get_elem_interface)
+        from pywinauto.uia_element_info import UIAElementInfo
 
         comtypes.CoInitializeEx()
         com_initialized = True
+        mark("依赖导入")
 
-        stage = "枚举原生窗口"
-        windows = [w for w in Desktop(backend="win32").windows(visible_only=False)
-                   if w.window_text().startswith((RESERVATION_HOST, f"https://{RESERVATION_HOST}"))]
-        if len(windows) != 1:
-            return stop(f"Win32 匹配预约窗口数量={len(windows)}，需要唯一窗口")
+        def foreground_details() -> str:
+            fg = win32gui.GetForegroundWindow()
+            if not fg:
+                return "前台 HWND=0"
+            try:
+                title = win32gui.GetWindowText(fg)
+            except Exception:
+                title = ""
+            try:
+                pid = win32process.GetWindowThreadProcessId(fg)[0]
+            except Exception:
+                pid = 0
+            return f"前台 HWND={fg} 标题={title!r} PID={pid} 进程={_process_name(pid)}"
+
+        def activate(target: int, action: str, timeout: float) -> bool:
+            if win32gui.GetForegroundWindow() == target:
+                return True
+            log.info("[refresh] %s时窗口失焦: 目标 HWND=%d；%s",
+                     action, target, foreground_details())
+            if win32gui.IsIconic(target):
+                win32gui.ShowWindow(target, win32con.SW_RESTORE)
+            else:
+                win32gui.ShowWindow(target, win32con.SW_SHOW)
+            # 前台锁定只认最近一次输入事件；注入 1px 鼠标移动解除锁定。
+            if cursor is not None:
+                _send_mouse_move(*cursor)
+            try:
+                win32gui.BringWindowToTop(target)
+                win32gui.SetForegroundWindow(target)
+            except Exception as exc:
+                log.debug("[refresh] SetForegroundWindow 失败: %r", exc)
+            fg = win32gui.GetForegroundWindow()
+            if fg != target and fg:
+                fg_tid = win32process.GetWindowThreadProcessId(fg)[0]
+                my_tid = win32api.GetCurrentThreadId()
+                if fg_tid and fg_tid != my_tid:
+                    try:
+                        win32process.AttachThreadInput(fg_tid, my_tid, True)
+                        try:
+                            win32gui.BringWindowToTop(target)
+                            win32gui.SetForegroundWindow(target)
+                        finally:
+                            win32process.AttachThreadInput(fg_tid, my_tid, False)
+                    except Exception as exc:
+                        log.debug("[refresh] AttachThreadInput 置前失败: %r", exc)
+            end = time.monotonic() + max(0.0, timeout)
+            while win32gui.GetForegroundWindow() != target:
+                if time.monotonic() >= end:
+                    log.warning("[refresh] %s时置前失败: 目标 HWND=%d；%s",
+                                action, target, foreground_details())
+                    return False
+                time.sleep(0.005)
+            return True
+
+        stage = "保存现场"
+        try:
+            cursor = win32api.GetCursorPos()
+            original_fg = win32gui.GetForegroundWindow()
+        except Exception as exc:
+            log.warning("[refresh] 保存鼠标/前台窗口失败: %r", exc)
+        log.info("[refresh] 现场: 前台 HWND=%d, 鼠标位置=%s", original_fg, cursor)
+
+        stage = "窗口查找"
+
+        def titled(window: int) -> bool:
+            try:
+                return win32gui.GetWindowText(window).startswith(_REFRESH_TITLE_PREFIXES)
+            except Exception:
+                return False
+
+        if _refresh_hwnd and win32gui.IsWindow(_refresh_hwnd) and titled(_refresh_hwnd):
+            hwnd = _refresh_hwnd
+            log.info("[refresh] 窗口缓存命中 HWND=%d", hwnd)
+        else:
+            if _refresh_hwnd:
+                log.info("[refresh] 窗口缓存失效 HWND=%d，重新枚举", _refresh_hwnd)
+            else:
+                log.info("[refresh] 无窗口缓存，枚举桌面窗口")
+            found: list[int] = []
+
+            def collect(window: int, _param) -> bool:
+                if titled(window):
+                    found.append(window)
+                return True
+
+            win32gui.EnumWindows(collect, None)
+            if len(found) != 1:
+                _refresh_hwnd = None
+                return stop(f"Win32 匹配预约窗口数量={len(found)}，需要唯一窗口")
+            hwnd = _refresh_hwnd = found[0]
+            log.info("[refresh] 枚举到预约窗口 HWND=%d", hwnd)
         mark("窗口查找")
 
-        native = windows[0]
-        hwnd = native.handle
-        log.info("[refresh] Win32 找到预约窗口: HWND=%d, 最小化=%s", hwnd, native.is_minimized())
+        # BlockInput 只能由加锁线程解锁；线程异常退出时 Windows 自动恢复输入。
+        stage = "独占输入"
+        lock_started = time.monotonic()
+        try:
+            locked, lock_error = _block_input(True)
+        except Exception as exc:
+            locked, lock_error = False, -1
+            log.warning("[refresh] BlockInput 调用异常: %r", exc)
+        if locked:
+            log.info("[refresh] 输入独占成功（耗时 %.0fms）",
+                     (time.monotonic() - lock_started) * 1000)
+        else:
+            log.warning("[refresh] 输入独占失败（耗时 %.0fms，GetLastError=%d），继续原有刷新方式",
+                        (time.monotonic() - lock_started) * 1000, lock_error)
+        mark("独占输入")
+
         stage = "恢复窗口"
-        if native.is_minimized():
-            native.restore()
-            deadline = time.monotonic() + 3.0
-            while native.is_minimized():
-                if time.monotonic() >= deadline:
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            end = time.monotonic() + min(1.0, time_left())
+            while win32gui.IsIconic(hwnd):
+                if time.monotonic() >= end:
                     return stop("窗口恢复超时")
-                time.sleep(0.05)
+                time.sleep(0.01)
             log.info("[refresh] 最小化窗口已恢复")
         mark("窗口恢复")
 
-        desktop = Desktop(backend="uia")
-
-        def controls():
-            return desktop.window(handle=hwnd).wrapper_object().descendants()
-
-        def on_gym_page(items):
-            return (any(c.element_info.control_type == "Edit"
-                        and c.element_info.name == "请输入搜索的场馆" for c in items)
-                    and any(c.element_info.control_type == "Text"
-                            and c.element_info.name == "场地预约" for c in items))
-
-        def navigation(items):
-            targets = []
-            for ctrl in items:
-                if (ctrl.element_info.control_type != "Text"
-                        or ctrl.element_info.name != "场地预约"
-                        or not ctrl.is_enabled() or not ctrl.is_visible()):
-                    continue
-                try:
-                    if ctrl.iface_invoke is not None:
-                        targets.append(ctrl)
-                except NoPatternInterfaceError:
-                    continue
-            return targets
-
-        def ensure_foreground(action: str) -> bool:
-            if win32gui.GetForegroundWindow() == hwnd:
-                return True
-            log.info("[refresh] %s前窗口失焦: 目标 HWND=%d, 前台 HWND=%d，尝试置前",
-                     action, hwnd, win32gui.GetForegroundWindow())
-            deadline = time.monotonic() + 2.0
-            while True:
-                try:
-                    native.set_focus()
-                except Exception as exc:
-                    log.debug("[refresh] 置前尝试失败: %r", exc)
-                if win32gui.GetForegroundWindow() == hwnd:
-                    return True
-                if time.monotonic() >= deadline:
-                    return stop(f"{action}前置前失败: 目标 HWND={hwnd}, "
-                                f"前台 HWND={win32gui.GetForegroundWindow()}")
-                time.sleep(0.05)
-
         stage = "置前窗口"
-        if not ensure_foreground("点击"):
+        if expired():
             return False
+        if not activate(hwnd, "点击", min(0.8, time_left())):
+            return stop("预约窗口无法置前")
+        log.info("[refresh] 窗口已置前: 前台 HWND=%d，目标 HWND=%d",
+                 win32gui.GetForegroundWindow(), hwnd)
         mark("窗口聚焦")
 
-        # 即使已在场馆列表，也点击导航，让网页获得键盘焦点。
-        stage = "点击场地预约"
-        deadline = time.monotonic() + 5.0
+        stage = "定位控件"
+        if expired():
+            return False
+        window_el = UIAElementInfo(hwnd)
+        iuia = IUIA()
+        scope = iuia.tree_scope["descendants"]
+        search_cond = iuia.build_condition(name=_SEARCH_TITLE, control_type="Edit")
+        nav_cond = iuia.build_condition(name=_NAV_TITLE, control_type="Text")
+
+        def find_first(condition):
+            try:
+                raw = window_el.element.FindFirst(scope, condition)
+                return UIAElementInfo(raw) if raw else None
+            except (comtypes.COMError, ValueError):
+                return None
+
+        def navigation():
+            try:
+                elements = window_el.descendants(name=_NAV_TITLE, control_type="Text")
+                targets = []
+                for el in elements:
+                    if not el.enabled or not el.visible:
+                        continue
+                    try:
+                        get_elem_interface(el.element, "Invoke")
+                    except NoPatternInterfaceError:
+                        continue
+                    targets.append(el)
+                return targets
+            except (comtypes.COMError, ValueError):
+                return []
+
+        end = time.monotonic() + min(2.0, time_left())
         while True:
-            targets = navigation(controls())
+            targets = navigation()
             if len(targets) == 1:
+                target = targets[0]
                 break
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= end:
                 return stop(f"导航控件数量={len(targets)}，无法唯一定位")
-            time.sleep(0.05)
+            time.sleep(0.02)
+        rect = target.rectangle
+        if rect.right <= rect.left or rect.bottom <= rect.top:
+            return stop(f"导航控件坐标无效: ({rect.left},{rect.top})-({rect.right},{rect.bottom})")
+        click_x = (rect.left + rect.right) // 2
+        click_y = (rect.top + rect.bottom) // 2
+        mark("控件定位")
+
+        stage = "点击场地预约"
+        if expired():
+            return False
         if win32gui.GetForegroundWindow() != hwnd:
-            return stop("点击前预约窗口失焦，取消点击")
-        targets[0].click_input()
-        log.info("[refresh] 已点击「场地预约」导航控件")
+            if not activate(hwnd, "点击", min(0.8, time_left())):
+                return stop("点击前预约窗口失焦，且无法重新置前")
+        if not _send_click(click_x, click_y):
+            return stop("SendInput 发送鼠标点击失败")
+        log.info("[refresh] 已点击「场地预约」导航控件 (%d,%d)", click_x, click_y)
+        if win32gui.GetForegroundWindow() != hwnd:
+            log.warning("[refresh] 点击后前台被抢占: %s", foreground_details())
         mark("点击")
 
         stage = "确认场馆列表"
-        deadline = time.monotonic() + 5.0
-        while not on_gym_page(controls()):
-            if time.monotonic() >= deadline:
+        box = None
+        end = time.monotonic() + min(3.0, time_left())
+        while True:
+            box = find_first(search_cond)
+            if box is not None and find_first(nav_cond) is not None:
+                break
+            if time.monotonic() >= end:
                 return stop("点击后未返回场馆列表")
-            time.sleep(0.05)
+            time.sleep(0.02)
         mark("页面确认")
 
-        stage = "发送 Ctrl+R"
-        # 只有发生失焦、需要重新激活时，才重新读取网页控件。
-        if win32gui.GetForegroundWindow() != hwnd:
-            if not ensure_foreground("刷新"):
+        stage = "确认输入焦点"
+        if expired():
+            return False
+
+        def runtime_id(element) -> tuple | None:
+            if element is None:
+                return None
+            try:
+                value = element.runtime_id
+                return tuple(value) if value else None
+            except Exception:
+                return None
+
+        def uia_focus_text() -> str:
+            try:
+                el = iuia.iuia.GetFocusedElement()
+                ctype = iuia.known_control_type_ids.get(
+                    int(el.CurrentControlType), str(int(el.CurrentControlType)))
+                return f"UIA 焦点={ctype} 名称={el.CurrentName!r}"
+            except Exception as exc:
+                return f"UIA 焦点=读取失败({type(exc).__name__})"
+
+        def restore_webview_focus() -> bool:
+            nonlocal box
+            focus, inside = _keyboard_focus(hwnd)
+            if win32gui.GetForegroundWindow() == hwnd and inside:
+                log.info("[refresh] 网页键盘焦点已确认 HWND=%d", focus)
+                return True
+            log.info("[refresh] 网页焦点未就绪: %s；原生键盘焦点 HWND=%d（属于目标=%s）",
+                     foreground_details(), focus, inside)
+            log.info("[refresh] %s", uia_focus_text())
+            if win32gui.GetForegroundWindow() != hwnd:
+                if not activate(hwnd, "刷新", min(0.8, time_left())):
+                    return False
+                focus, inside = _keyboard_focus(hwnd)
+                if inside:
+                    log.info("[refresh] 重新置前后网页键盘焦点已恢复 HWND=%d", focus)
+                    return True
+            box = find_first(search_cond)
+            try:
+                rect = box.rectangle if box is not None else None
+            except Exception:
+                rect = None
+            if rect is None or rect.right <= rect.left or rect.bottom <= rect.top:
+                log.warning("[refresh] 搜索框坐标无效，无法重建网页焦点")
                 return False
-            if not on_gym_page(controls()):
-                return stop("刷新前场馆列表已变化")
+            if not _send_click((rect.left + rect.right) // 2,
+                               (rect.top + rect.bottom) // 2):
+                log.warning("[refresh] SendInput 发送搜索框点击失败")
+                return False
+            log.info("[refresh] 已点击场馆搜索框，重新建立网页键盘焦点")
+            end = time.monotonic() + min(0.6, time_left())
+            while True:
+                focus, inside = _keyboard_focus(hwnd)
+                if win32gui.GetForegroundWindow() == hwnd and inside:
+                    log.info("[refresh] 网页键盘焦点已确认 HWND=%d", focus)
+                    return True
+                if time.monotonic() >= end:
+                    break
+                time.sleep(0.02)
+            log.warning("[refresh] 网页未获得键盘输入焦点: %s；原生键盘焦点 HWND=%d（属于目标=%s）；%s",
+                        foreground_details(), focus, inside, uia_focus_text())
+            return False
+
+        if not restore_webview_focus():
+            return stop("网页未获得键盘输入焦点，取消发送 Ctrl+R")
+        mark("输入焦点")
+
+        stage = "发送 Ctrl+R"
+        if expired():
+            return False
+        before_id = runtime_id(box)
         if win32gui.GetForegroundWindow() != hwnd:
-            return stop("发送 Ctrl+R 前再次失焦，取消发送")
-        keyboard.send_keys("^r", pause=0.02, turn_off_numlock=False, vk_packet=False)
-        log.info("[refresh] 已发送 Ctrl+R")
+            return stop("发送 Ctrl+R 前预约窗口失焦，取消发送")
+        focus, inside = _keyboard_focus(hwnd)
+        if not inside:
+            return stop(f"发送 Ctrl+R 前网页键盘焦点丢失（原生焦点 HWND={focus}），取消发送")
+        if not _send_ctrl_r():
+            return stop("SendInput 发送 Ctrl+R 失败")
+        sent = True
+        log.info("[refresh] 已发送 Ctrl+R（前台 HWND=%d，键盘焦点 HWND=%d）",
+                 win32gui.GetForegroundWindow(), focus)
+        if win32gui.GetForegroundWindow() != hwnd:
+            log.warning("[refresh] 发送 Ctrl+R 后前台被抢占: %s", foreground_details())
         mark("发送快捷键")
+
+        stage = "确认页面刷新"
+        if before_id is None:
+            log.info("[refresh] 未取得刷新前页面标识，跳过刷新确认")
+        else:
+            confirmed = False
+            end = time.monotonic() + min(0.2, time_left())
+            while True:
+                current_id = runtime_id(find_first(search_cond))
+                if current_id != before_id:
+                    confirmed = True
+                    break
+                if time.monotonic() >= end:
+                    break
+                time.sleep(0.02)
+            if confirmed:
+                log.info("[refresh] 检测到页面刷新（搜索框标识已变化）")
+            else:
+                log.info("[refresh] 已发送 Ctrl+R，200ms 内未观察到页面刷新标识变化（不影响 Token 等待）")
+        mark("刷新确认")
         return True
     except Exception as exc:
         log.exception("[refresh] 中止于「%s」：%s: %r", stage, type(exc).__name__, exc)
-        return False
+        return sent
     finally:
-        if native is not None:
+        if hwnd:
             try:
-                if not native.is_minimized():
-                    native.minimize()
+                if win32gui.IsWindow(hwnd) and not win32gui.IsIconic(hwnd):
+                    win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
                     log.info("[refresh] 预约窗口已最小化")
             except Exception as exc:
                 log.warning("[refresh] 预约窗口最小化失败: %r", exc)
-        log.info("[refresh] 窗口操作总耗时 %.0fms（最后阶段=%s）",
-                 (time.monotonic() - started) * 1000, stage)
+
+        try:
+            if original_fg and original_fg != hwnd and win32gui.IsWindow(original_fg):
+                if not activate(original_fg, "恢复原前台", 0.2):
+                    log.warning("[refresh] 原前台窗口未能恢复: HWND=%d", original_fg)
+        except Exception as exc:
+            log.warning("[refresh] 恢复原前台失败: %r", exc)
+        try:
+            if cursor is not None:
+                win32api.SetCursorPos(cursor)
+        except Exception as exc:
+            log.warning("[refresh] 恢复鼠标位置失败: %r", exc)
+
+        if locked:
+            try:
+                released, release_error = _block_input(False)
+            except Exception as exc:
+                released, release_error = False, -1
+                log.warning("[refresh] BlockInput(False) 异常: %r", exc)
+            if released:
+                log.info("[refresh] 输入独占已释放（持续 %.0fms）",
+                         (time.monotonic() - lock_started) * 1000)
+            else:
+                log.critical("[refresh] 输入独占释放失败（GetLastError=%d）；"
+                             "线程/进程退出时 Windows 会自动释放，或按 Ctrl+Alt+Del 紧急解锁",
+                             release_error)
+        else:
+            log.info("[refresh] 未占用输入独占")
+
+        log.info("[refresh] 窗口操作总耗时 %.0fms（结果=%s，最后阶段=%s）",
+                 (time.monotonic() - started) * 1000,
+                 "已发送 Ctrl+R" if sent else "未发送 Ctrl+R", stage)
         if com_initialized:
             comtypes.CoUninitialize()
 
