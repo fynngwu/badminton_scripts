@@ -5,7 +5,8 @@ import asyncio
 import logging
 from datetime import datetime, timedelta
 
-from server.structures.state import AutoPlan, Runtime, job_key
+from server.structures.state import AutoPlan, Runtime
+from server.tasks.scheduler import TaskName, job_key
 from server.utils.timefmt import format_stamp
 
 
@@ -26,7 +27,7 @@ class Automation:
     def auto_state(self, venue: str) -> dict:
         state = self.runtime.state(venue).auto
         return {
-            "running": self.runtime.jobs.running(job_key(venue, "auto")),
+            "running": self.runtime.jobs.running(job_key(venue, TaskName.AUTO)),
             "phase": state.phase, "msg": state.msg, "applied": state.applied,
         }
 
@@ -34,7 +35,7 @@ class Automation:
         gym = self.runtime.gym(venue)
         if not self.runtime.token:
             return {"ok": False, "msg": "未配置 token"}
-        if self.runtime.jobs.running(job_key(venue, "auto")):
+        if self.runtime.jobs.running(job_key(venue, TaskName.AUTO)):
             return {"ok": False, "msg": f"{gym.label} 自动模式已在运行"}
         court = gym.court(gym.auto.court_no) if gym.auto.court_no else None
         if court is None:
@@ -47,13 +48,13 @@ class Automation:
         state.auto.plan = AutoPlan(
             venue=venue, gym=gym, date=self.runtime.target_date(venue),
             court=court, config=gym.auto)
-        self.runtime.jobs.start(job_key(venue, "auto"), self._auto_loop(venue))
+        self.runtime.jobs.start(job_key(venue, TaskName.AUTO), self._auto_loop(venue))
         return {"ok": True}
 
     async def stop_auto(self, venue: str):
-        if not self.runtime.jobs.running(job_key(venue, "auto")):
+        if not self.runtime.jobs.running(job_key(venue, TaskName.AUTO)):
             return
-        await self.runtime.jobs.stop(job_key(venue, "auto"))
+        await self.runtime.jobs.stop(job_key(venue, TaskName.AUTO))
         state = self.runtime.state(venue)
         state.auto.phase = "stopped"
         state.auto.msg = "已手动停止"
@@ -154,7 +155,7 @@ class Automation:
             log.exception("%s 自动模式异常: %s", tag, exc)
         finally:
             if self.vid_running and not any(
-                    self.runtime.jobs.running(job_key(v, "auto")) and v != venue
+                    self.runtime.jobs.running(job_key(v, TaskName.AUTO)) and v != venue
                     for v in self.runtime.config.venues):
                 log.info("%s 自动模式: 结束，停止 VID 池", tag)
                 await self.stop_vid_pool()
@@ -165,7 +166,7 @@ class Automation:
 
     @property
     def vid_running(self) -> bool:
-        return self.runtime.jobs.running("vid")
+        return self.runtime.jobs.running(TaskName.VID)
 
     # ── leak mode ──────────────────────────────────────────
     @staticmethod
@@ -204,7 +205,7 @@ class Automation:
 
     def leak_state(self, venue: str) -> dict:
         state = self.runtime.state(venue)
-        return {"running": self.runtime.jobs.running(job_key(venue, "leak")),
+        return {"running": self.runtime.jobs.running(job_key(venue, TaskName.LEAK)),
                 "msg": state.leak_msg, "dates": self._leak_dates(),
                 "paused": self._leak_paused()}
 
@@ -212,17 +213,17 @@ class Automation:
         gym = self.runtime.gym(venue)
         if not gym.supports_leak:
             return {"ok": False, "msg": f"{gym.label} 不支持检漏模式"}
-        if self.runtime.jobs.running(job_key(venue, "leak")):
+        if self.runtime.jobs.running(job_key(venue, TaskName.LEAK)):
             return {"ok": True}
         if not gym.courts:
             return {"ok": False, "msg": f"请先配置 {gym.name} 的场地"}
         self.runtime.state(venue).leak_msg = "等待检查"
         log.info("%s 检漏模式已启动", gym.label)
-        self.runtime.jobs.start(job_key(venue, "leak"), self._leak_loop(venue))
+        self.runtime.jobs.start(job_key(venue, TaskName.LEAK), self._leak_loop(venue))
         return {"ok": True}
 
     async def stop_leak(self, venue: str):
-        await self.runtime.jobs.stop(job_key(venue, "leak"))
+        await self.runtime.jobs.stop(job_key(venue, TaskName.LEAK))
         state = self.runtime.state(venue)
         state.leak_msg = "已停止"
         if state.leak_found and state.leak_found.get("result") == "pending":

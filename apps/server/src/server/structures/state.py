@@ -12,57 +12,12 @@ from typing import Any
 
 from server.structures.court import BookingRules, Court
 from server.structures.config import DEFAULT_SLOTS, Config, VenueConfig
+from server.tasks.scheduler import JobKey, Jobs
 from server.utils.timefmt import hm_minutes
 
 
 
 from server.utils.timefmt import _positive, hhmm, hm_minutes, norm_hm
-
-
-class Jobs:
-    def __init__(self):
-        self.tasks: dict[Any, asyncio.Task] = {}
-
-    def running(self, name) -> bool:
-        task = self.tasks.get(name)
-        return task is not None and not task.done()
-
-    def start(self, name, coroutine):
-        if self.running(name):
-            coroutine.close()
-            raise RuntimeError(f"Job already running: {name}")
-        task = asyncio.create_task(coroutine)
-        self.tasks[name] = task
-
-        def finished(t):
-            if self.tasks.get(name) is t:
-                self.tasks.pop(name, None)
-            if not t.cancelled() and (exc := t.exception()) is not None:
-                logging.getLogger("court").error(
-                    "后台任务 %s 异常: %s", name, exc,
-                    exc_info=(type(exc), exc, exc.__traceback__))
-
-        task.add_done_callback(finished)
-        return task
-
-    async def stop(self, name):
-        task = self.tasks.get(name)
-        if task is not None and task is not asyncio.current_task():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-    async def stop_all(self):
-        tasks = [t for t in self.tasks.values() if t is not asyncio.current_task()]
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-
-
-JobKey = tuple[str, str]
-
-
-def job_key(venue: str | None, name: str) -> JobKey | str:
-    return name if venue is None else (venue, name)
 
 
 @dataclass(frozen=True)

@@ -12,7 +12,8 @@ from server.utils.http import (
     BASE_URL, classify_order_reply, get_cffi_session, get_order_once,
     is_auth_fail, limited_get, save_order_once,
 )
-from server.structures.state import CurrentOrder, Runtime, job_key
+from server.structures.state import CurrentOrder, Runtime
+from server.tasks.scheduler import TaskName, job_key
 from server.structures.court import Court
 from server.utils.timefmt import format_stamp, hhmm, hm_minutes
 
@@ -37,7 +38,7 @@ class Booking:
     # ── refresh ──────────────────────────────────────────────
     def refresh_state(self, venue: str) -> dict:
         state = self.runtime.state(venue)
-        return {"running": self.runtime.jobs.running(job_key(venue, "refresh")),
+        return {"running": self.runtime.jobs.running(job_key(venue, TaskName.REFRESH)),
                 "date": state.refresh_date}
 
     async def start_refresh(self, venue: str, date: str | None = None) -> dict:
@@ -47,7 +48,7 @@ class Booking:
             return {"ok": False, "msg": f"{gym.label} 正在检漏查询，请稍后刷新"}
         if not self.runtime.token:
             return {"ok": False, "msg": "未配置 token"}
-        if self.runtime.jobs.running(job_key(venue, "refresh")):
+        if self.runtime.jobs.running(job_key(venue, TaskName.REFRESH)):
             return {"ok": True}
         pool = list(gym.courts)
         random.shuffle(pool)
@@ -60,11 +61,11 @@ class Booking:
         state = self.runtime.state(venue)
         state.refresh_date = date
         self.runtime.jobs.start(
-            job_key(venue, "refresh"), self._refresh_task(venue, pool, date))
+            job_key(venue, TaskName.REFRESH), self._refresh_task(venue, pool, date))
         return {"ok": True, "total": len(pool)}
 
     async def stop_refresh(self, venue: str):
-        await self.runtime.jobs.stop(job_key(venue, "refresh"))
+        await self.runtime.jobs.stop(job_key(venue, TaskName.REFRESH))
 
     async def _refresh_task(self, venue: str, pool: list[Court], date: str):
         try:
@@ -189,7 +190,7 @@ class Booking:
     def start_verify(self, order: CurrentOrder) -> None:
         try:
             self.runtime.jobs.start(
-                job_key(order.venue, "verify"), self._verify_previous(order))
+                job_key(order.venue, TaskName.VERIFY), self._verify_previous(order))
         except RuntimeError:
             pass
 
@@ -215,7 +216,7 @@ class Booking:
             return {"accepted": False, "kind": "err",
                     "label": "❌ 无法预约", "msg": invalid}
         court = gym.court(court_no)
-        slot_key = job_key(venue, ("reserve", date, court.no, start, end))
+        slot_key = job_key(venue, TaskName.RESERVE, f"{date} {court.no} {start}-{end}")
         if self.runtime.jobs.running(slot_key):
             return {"accepted": False, "kind": "warn",
                     "label": "⏳ 该时段已在提交", "msg": "同一时段已有请求在飞"}

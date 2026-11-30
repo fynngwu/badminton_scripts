@@ -126,32 +126,23 @@ class JobIn(BaseModel):
     date: Date | None = None
 
 
-# 任务归属：auto/refresh/leak 属于某个场馆；vid 是全局共享资源。
-VENUE_JOBS = {"auto": (engine.automation.start_auto, engine.automation.stop_auto),
-              "leak": (engine.automation.start_leak, engine.automation.stop_leak),
-              "refresh": (engine.booking.start_refresh, engine.booking.stop_refresh)}
-GLOBAL_JOBS = {"vid": (engine.vids.start, engine.vids.stop)}
-
-
 @app.put("/api/jobs/{name}")
 async def control_job(name: str, d: JobIn):
-    if name in GLOBAL_JOBS:
-        start, stop = GLOBAL_JOBS[name]
-        if not d.running:
-            await stop()
-            return {"ok": True}
-        return await start()
-
-    if name not in VENUE_JOBS:
+    entry = engine.tasks.get(name)
+    if entry is None:
         raise HTTPException(404, "Unknown job")
-    venue = _venue_or_404(d.venue)
-    start, stop = VENUE_JOBS[name]
+    start, stop, per_venue = entry
+    venue = _venue_or_404(d.venue) if per_venue else None
     if not d.running:
-        await stop(venue)
+        if per_venue:
+            await stop(venue)
+        else:
+            await stop()
         return {"ok": True}
-    if name == "refresh":
-        return await start(venue, d.date.isoformat() if d.date else None)
-    return await start(venue)
+    if not per_venue:
+        return await start()
+    options = {"date": d.date.isoformat()} if d.date else {}
+    return await start(venue, **options)
 
 
 class ReserveIn(BaseModel):

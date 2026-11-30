@@ -21,7 +21,8 @@ from server.booking import Booking
 from server.utils.http import (
     close_cffi_session, fetch_token_via_window, get_vid_once,
 )
-from server.structures.state import Runtime, job_key
+from server.structures.state import Runtime
+from server.tasks.scheduler import TaskName, TaskRegistry, job_key
 from server.utils.timefmt import hm_minutes
 
 
@@ -118,7 +119,7 @@ class VidPool:
 
     @property
     def running(self) -> bool:
-        return self.runtime.jobs.running("vid")
+        return self.runtime.jobs.running(TaskName.VID)
 
     def count(self) -> int:
         return self.queue.qsize()
@@ -140,7 +141,7 @@ class VidPool:
             except asyncio.QueueEmpty:
                 break
         self.runtime.jobs.start(
-            "vid", self._run(size, stagger, interval_min, interval_max))
+            TaskName.VID, self._run(size, stagger, interval_min, interval_max))
         log.info(
             "VID 池启动: %d workers / 错峰 %.2fs / 间隔 %.1f-%.1fs / 有效期 %.1fs / 队列上限 %d",
             size, stagger, interval_min, interval_max,
@@ -148,7 +149,7 @@ class VidPool:
         return {"ok": True, "started": True, "count": self.count()}
 
     async def stop(self):
-        await self.runtime.jobs.stop("vid")
+        await self.runtime.jobs.stop(TaskName.VID)
         log.info("VID 池已停止")
 
     async def _run(self, size, stagger, interval_min, interval_max):
@@ -259,6 +260,12 @@ class Engine:
         self._mitm_lock: asyncio.Lock | None = None
         self._token_fetch_lock = asyncio.Lock()
         self.reload_config(force=True)
+
+        self.tasks = TaskRegistry()
+        self.tasks.add_venue(TaskName.AUTO, self.automation.start_auto, self.automation.stop_auto)
+        self.tasks.add_venue(TaskName.LEAK, self.automation.start_leak, self.automation.stop_leak)
+        self.tasks.add_venue(TaskName.REFRESH, self.booking.start_refresh, self.booking.stop_refresh)
+        self.tasks.add_global(TaskName.VID, self.vids.start, self.vids.stop)
 
     # ── configuration ──────────────────────────────────────
     def reload_config(self, force: bool = False) -> bool:
@@ -378,12 +385,12 @@ class Engine:
     # ── lifecycle ──────────────────────────────────────────
     async def start(self):
         log.info("[系统] 服务已启动")
-        self.runtime.jobs.start("boot", self._boot_mitm())
-        self.runtime.jobs.start("watch", self._watch_config())
-        self.runtime.jobs.start("state", self._publish_state_changes())
+        self.runtime.jobs.start(TaskName.BOOT, self._boot_mitm())
+        self.runtime.jobs.start(TaskName.WATCH, self._watch_config())
+        self.runtime.jobs.start(TaskName.STATE, self._publish_state_changes())
 
     async def stop(self):
-        await self.runtime.jobs.stop("watch")
+        await self.runtime.jobs.stop(TaskName.WATCH)
         for venue in list(self.runtime.config.venues):
             await self.automation.stop_auto(venue)
         await self.runtime.jobs.stop_all()
@@ -420,7 +427,7 @@ class Engine:
             if not gym.auto.daily_restart:
                 log.info("[系统] %s 跨天自动启动已关闭", gym.label)
                 continue
-            if self.runtime.jobs.running(job_key(venue, "auto")):
+            if self.runtime.jobs.running(job_key(venue, TaskName.AUTO)):
                 log.info("[系统] %s 自动模式仍在运行，跨天不重复启动", gym.label)
                 continue
             log.info("[系统] %s 日期已更新，自动启动新一天的全自动模式", gym.label)
