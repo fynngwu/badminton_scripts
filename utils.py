@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-import json
 import logging
 import os
 import re
@@ -815,110 +814,72 @@ async def save_order_once(
 
 # ══════════════════════════════════════════════════════
 # Windows 窗口操作（refresh reservation 窗口）
-#
-# 窗口与输入操作放在短生命周期子进程中；父进程只监督超时并转发日志。
-# 子进程被终止时，Windows 在阻塞线程/进程退出后自动恢复 BlockInput。
 # ══════════════════════════════════════════════════════
 _NAV_TITLE = "场地预约"
 _SEARCH_TITLE = "请输入搜索的场馆"
-_REFRESH_INPUT_TIMEOUT = 5.0
-_REFRESH_PROCESS_TIMEOUT = _REFRESH_INPUT_TIMEOUT + 2.0
-_REFRESH_WORKER = Path(__file__).with_name("refresh_worker.py")
-_REFRESH_LOG_LEVELS = {
-    "DEBUG": logging.DEBUG,
-    "INFO": logging.INFO,
-    "WARNING": logging.WARNING,
-    "CRITICAL": logging.CRITICAL,
-}
+_REFRESH_OPERATION_BUDGET = 5.0
+_REFRESH_PROCESS_TIMEOUT = 7.0
+_REFRESH_WORKER = Path(__file__).with_name("refresh_window.py")
 
 
-def _worker_result(out: str) -> dict:
-    for line in reversed((out or "").splitlines()):
-        try:
-            result = json.loads(line)
-        except (json.JSONDecodeError, TypeError):
-            continue
-        if isinstance(result, dict):
-            return result
-    return {}
+def _forward_worker_log(stream) -> None:
+    for line in stream:
+        level, sep, message = line.partition("\t")
+        if sep and level in {"DEBUG", "INFO", "WARNING", "CRITICAL"}:
+            log.log(getattr(logging, level), message.rstrip("\r\n"))
+        elif line.strip():
+            log.info("[refresh-worker] %s", line.rstrip("\r\n"))
 
 
-def _start_worker():
-    cmd = [
-        sys.executable, "-u", str(_REFRESH_WORKER),
-        RESERVATION_HOST, _NAV_TITLE, _SEARCH_TITLE,
-        f"{_REFRESH_INPUT_TIMEOUT:g}",
-    ]
-    env = os.environ.copy()
-    env["PYTHONIOENCODING"] = "utf-8"
+def refresh_window() -> bool:
+    """触发一次窗口刷新；True 表示子进程确认已发送 Ctrl+R。"""
+    cmd = [sys.executable, "-u", str(_REFRESH_WORKER), RESERVATION_HOST,
+           _NAV_TITLE, _SEARCH_TITLE, f"{_REFRESH_OPERATION_BUDGET:g}"]
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
     try:
-        return subprocess.Popen(
+        proc = subprocess.Popen(
             cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except Exception:
         log.exception("[refresh] 启动窗口刷新子进程失败")
-        return None
-
-
-def _forward_worker_logs(err: str) -> None:
-    for line in (err or "").splitlines():
-        level, sep, message = line.partition("\t")
-        if sep and level in _REFRESH_LOG_LEVELS:
-            log.log(_REFRESH_LOG_LEVELS[level], message)
-        elif line.strip():
-            log.info("[refresh-worker] %s", line)
-
-
-def _kill_worker(proc) -> tuple[str, str]:
+        return False
+    reader = threading.Thread(target=_forward_worker_log, args=(proc.stderr,), daemon=True)
+    timed_out = False
     try:
-        proc.kill()
+        reader.start()
+        proc.wait(timeout=_REFRESH_PROCESS_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        timed_out = True
     except Exception:
-        pass
-    try:
-        return proc.communicate(timeout=2.0)
-    except subprocess.TimeoutExpired:
-        return "", ""
-
-
-def _supervise_worker() -> bool:
-    if not _REFRESH_WORKER.exists():
-        log.critical("[refresh] 缺少窗口刷新子进程脚本: %s", _REFRESH_WORKER)
+        log.exception("[refresh] 监督窗口刷新子进程异常")
         return False
-    proc = _start_worker()
-    if proc is None:
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                log.critical("[refresh] 子进程 PID=%d 终止后 5s 仍未退出", proc.pid)
+            except Exception:
+                log.exception("[refresh] 终止窗口刷新子进程失败")
+        if reader.is_alive():
+            reader.join(timeout=2.0)
+        try:
+            proc.stderr.close()
+        except Exception:
+            pass
+    if timed_out:
+        log.critical("[refresh] 子进程超过 %.1fs 进程超时保护未退出（worker 内窗口操作预算 %.1fs），"
+                     "已请求终止；仍无响应按 Ctrl+Alt+Del",
+                     _REFRESH_PROCESS_TIMEOUT, _REFRESH_OPERATION_BUDGET)
         return False
-    started = time.monotonic()
-    try:
-        out, err = proc.communicate(timeout=_REFRESH_PROCESS_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        out, err = _kill_worker(proc)
-        _forward_worker_logs(err)
-        log.critical("[refresh] 子进程超过 %.1fs 未退出（exit=%s）；若已独占输入，"
-                     "进程退出后 Windows 恢复；如仍无响应按 Ctrl+Alt+Del",
-                     _REFRESH_PROCESS_TIMEOUT, proc.poll())
-        return False
-    _forward_worker_logs(err)
     if proc.returncode != 0:
-        log.warning("[refresh] 子进程退出码=%d，耗时 %.0fms",
-                    proc.returncode, (time.monotonic() - started) * 1000)
+        log.warning("[refresh] 子进程未确认发送 Ctrl+R（exit=%s）", proc.returncode)
         return False
-    result = _worker_result(out)
-    if not result:
-        log.warning("[refresh] 子进程未返回结果，耗时 %.0fms", (time.monotonic() - started) * 1000)
-        return False
-    return bool(result.get("sent"))
-
-
-def refresh_window() -> bool:
-    """父进程监督子进程，True 表示子进程确认已发送 Ctrl+R。"""
-    try:
-        return _supervise_worker()
-    except Exception:
-        log.exception("[refresh] 子进程监督异常")
-        return False
+    return True
 
 
 def kill_port_holder(host: str, port: int) -> list[int]:
