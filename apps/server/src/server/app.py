@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from server.structures import config
+from server.structures import settings as config
 from server.engine import engine
 
 WEB_DIST = config.ROOT / "web" / "dist"
@@ -68,7 +68,7 @@ def favicon():
 # ══════════════════════════════════════════════════════
 def _venue_or_404(venue: str | None) -> str:
     try:
-        return engine.runtime.gym(venue).category
+        return engine.runtime.venue(venue).category
     except KeyError as exc:
         raise HTTPException(404, str(exc.args[0] if exc.args else exc)) from None
 
@@ -104,7 +104,7 @@ async def set_config(d: ConfigIn):
         if any(v is not None for v in (d.slot_start, d.slot_end, d.save_order_at,
                                        d.court_no, d.daily_restart)):
             venue = _venue_or_404(d.venue)
-            auto = engine.runtime.gym(venue).auto
+            auto = engine.runtime.config.auto(venue)
             await engine.update_auto_config(
                 venue, d.slot_start or auto.target.start,
                 d.slot_end or auto.target.end,
@@ -113,7 +113,7 @@ async def set_config(d: ConfigIn):
                 d.daily_restart)
         await engine.apply_config_change()
         return {"ok": True, "venues": {key: engine.runtime.target_date(key)
-                                       for key in engine.runtime.config.venues}}
+                                       for key in engine.runtime.venues}}
     except HTTPException:
         raise
     except Exception as exc:

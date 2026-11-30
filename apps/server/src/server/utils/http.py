@@ -23,8 +23,7 @@ import numpy as np
 from PIL import Image
 from curl_cffi import requests as curl_requests
 
-from server.structures import config
-from server.structures.court import BookingRules, Court
+from server.structures.venue import BookingRules, Court
 from server.utils.timefmt import format_stamp, norm_hm
 
 
@@ -138,14 +137,14 @@ def classify_order_reply(reply: dict) -> tuple[str, str]:
     return "error", "❌ 下单失败"
 
 
-async def get_order_once(venue_id: str, venue_name: str, court: Court, date: str,
-                         token: str, user_id: str, timeout: float = 4.0, *,
-                         quiet: bool = False) -> dict:
+async def get_order_once(venue_id: str, venue_name: str, court_id: str,
+                         court_name: str, date: str, token: str, user_id: str,
+                         timeout: float = 4.0, *, quiet: bool = False) -> dict:
     """Query one court's time blocks and the venue booking rules."""
     try:
         response = await limited_get(
-            URL_QUERY, court_name=f"[{venue_name}] {court.name}", quiet=quiet,
-            params={"groundId": court.id, "startDate": date, "endDate": date,
+            URL_QUERY, court_name=f"[{venue_name}] {court_name}", quiet=quiet,
+            params={"groundId": court_id, "startDate": date, "endDate": date,
                     "userid": user_id, "token": token},
             timeout=timeout)
     except Exception as exc:
@@ -182,8 +181,8 @@ async def get_order_once(venue_id: str, venue_name: str, court: Court, date: str
 
 
 async def save_order_once(
-    *, vid: str, venue_id: str, venue_name: str, court: Court, date: str,
-    start: str, end: str, token: str,
+    *, vid: str, venue_id: str, venue_name: str, court_id: str,
+    court_name: str, date: str, start: str, end: str, token: str,
     user_id: str, customer_id: str, customer_name: str, customer_tel: str,
 ) -> dict:
     """One POST saveOrder. Return the raw response dict; no events, no retry."""
@@ -196,16 +195,16 @@ async def save_order_once(
     payload = {
         "customerEmail": "", "customerId": customer_id,
         "customerName": customer_name, "customerTel": customer_tel,
-        "endTime": end_at, "groundId": court.id, "groundName": court.name,
+        "endTime": end_at, "groundId": court_id, "groundName": court_name,
         "groundType": "0", "gymId": venue_id, "gymName": venue_name,
         "id": vid, "isIllegal": "0", "messagePushType": "0",
         "orderDate": order_time, "startTime": start_at,
         "tmpEndTime": end_at, "tmpOrderDate": order_time, "tmpStartTime": start_at,
         "userNum": "1",
     }
+    tag = f"[{venue_name}] {court_name}"
     sent_at = format_stamp()
     started = time.monotonic()
-    tag = f"[{venue_name}] {court.name}"
     log.info("→ 下单 %s 发送 @ %s (vid=%s…)", tag, sent_at[11:], vid[:8])
     try:
         response = await get_cffi_session().post(

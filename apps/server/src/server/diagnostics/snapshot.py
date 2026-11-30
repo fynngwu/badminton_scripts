@@ -12,7 +12,7 @@ import logging
 import sys
 from datetime import datetime, timedelta
 
-from server.structures.config import ROOT
+from server.structures.settings import ROOT
 from server.engine import engine
 
 LOG_FILE = ROOT / "logs" / "debug.log"
@@ -72,7 +72,7 @@ def _runtime() -> dict:
         "vid": int((jobs.get("vid") or {}).get("count") or 0),
         "orders": f"{len((snapshot.get('orders') or {}).get('orders') or [])} 条"
                   f"（{(snapshot.get('orders') or {}).get('msg') or '正常'}）",
-        "order": (f"{names.get(order.venue, order.venue)} {order.court.name}"
+        "order": (f"{names.get(order.venue, order.venue)} {order.court_name}"
                   if order is not None else "-"),
         "unconfirmed": getattr(order, "phase", "") == "unconfirmed",
         "token_set": bool((config.get("order") or {}).get("token_set")),

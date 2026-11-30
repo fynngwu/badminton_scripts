@@ -12,8 +12,8 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from logging.handlers import TimedRotatingFileHandler
-from pathlib import Path
-from server.structures import config
+
+from server.structures import settings as config
 from server.automation import Automation
 from server.booking import Booking
 from protocol.messages import Credential
@@ -48,7 +48,6 @@ class Tuning:
     vid_pool_interval_min: float = 9.0
     vid_pool_interval_max: float = 11.0
     vid_pool_lead_sec: int = 30
-
 
 
 _log_buf: deque = deque(maxlen=800)
@@ -272,13 +271,12 @@ class Engine:
         try:
             text = config.read_config_dict_text()
             data = config.tomllib.loads(text)
-            parsed = config.parse_config(data)
+            parsed_config, parsed_venues = config.parse_config(data)
         except Exception as exc:
             self.config_error = f"config.toml 读取/解析失败: {exc}"
             log.warning("config.toml 读取/解析失败: %s", exc)
             return False
-        config.carry_availability(self.runtime.config, parsed)
-        self.runtime.config = parsed
+        config.assign_runtime(self.runtime, parsed_config, parsed_venues)
         file_token = str((data.get("order") or {}).get("token", "") or "")
         if file_token and file_token != self.credentials.token:
             self.credentials.update(Credential(file_token, ""), "配置文件")
@@ -289,14 +287,16 @@ class Engine:
 
     def public_config(self) -> dict:
         venues = {}
-        for key, gym in self.runtime.config.venues.items():
+        runtime = self.runtime
+        for key, gym in runtime.venues.items():
+            auto = runtime.config.auto(key)
             venues[key] = {
                 "category": key, "id": gym.id, "name": gym.name, "icon": gym.icon,
-                "offset_days": gym.offset_days,
-                "target_date": gym.target_date(),
+                "offset_days": runtime.config.offset(key),
+                "target_date": runtime.target_date(key),
                 "supports_leak": gym.supports_leak,
                 "courts": {no: court.name for no, court in gym.courts.items()},
-                "auto": self._auto_json(gym),
+                "auto": self._auto_json(gym, auto),
                 "rules": gym.booking_rules().to_dict(),
                 "rules_known": gym.rules is not None,
             }
@@ -305,32 +305,32 @@ class Engine:
             "venues": venues,
             "venue_order": [key for key in ("badminton", "tennis") if key in venues]
                            + [key for key in venues if key not in ("badminton", "tennis")],
-            "default_venue": self.runtime.config.primary,
+            "default_venue": runtime.config.primary,
             "error": self.config_error,
         }
 
     @staticmethod
-    def _auto_json(venue) -> dict:
-        if venue.auto is None:
-            return {"slot_start": "", "slot_end": "", "save_order_at": "",
-                    "court_no": "", "daily_restart": False}
-        court_no = next((no for no, court in venue.courts.items()
-                         if court.id == venue.auto.target.court_id), "")
-        return {"slot_start": venue.auto.target.start,
-                "slot_end": venue.auto.target.end,
-                "save_order_at": venue.auto.trigger_at,
+    def _auto_json(gym, auto) -> dict:
+        if not auto.target.selected:
+            return {"slot_start": auto.target.start, "slot_end": auto.target.end,
+                    "save_order_at": auto.trigger_at, "court_no": "",
+                    "daily_restart": auto.daily_restart}
+        court_no = gym.no_by_id(auto.target.court_id)
+        return {"slot_start": auto.target.start,
+                "slot_end": auto.target.end,
+                "save_order_at": auto.trigger_at,
                 "court_no": court_no,
-                "daily_restart": venue.auto.daily_restart}
+                "daily_restart": auto.daily_restart}
 
     def job_states(self):
         return {"venues": {key: self.venue_jobs(key)
-                           for key in self.runtime.config.venues},
+                           for key in self.runtime.venues},
                 "vid": self.vids.state()}
 
     def venue_jobs(self, venue: str) -> dict:
         jobs = {"auto": self.automation.auto_state(venue),
                 "refresh": self.booking.refresh_state(venue)}
-        if self.runtime.gym(venue).supports_leak:
+        if self.runtime.venue(venue).supports_leak:
             jobs["leak"] = self.automation.leak_state(venue)
         return jobs
 
@@ -340,16 +340,16 @@ class Engine:
             "jobs": self.job_states(),
             "courts": self.court_events(),
             "logs": get_logs(),
-            "leak_found": {key: state.leak_found
+            "leak_found": {key: state.leak.found
                            for key, state in self.runtime.states.items()
-                           if state.leak_found},
+                           if state.leak.found},
             "orders": self.booking.orders_state(),
             "order": self.booking.order_state(),
         }
 
     def court_events(self) -> list[dict]:
         events = []
-        for key, gym in self.runtime.config.venues.items():
+        for key, gym in self.runtime.venues.items():
             for court in gym.courts.values():
                 for date in court.availability:
                     events.append(court.to_event(key, gym.name, date))
@@ -376,7 +376,7 @@ class Engine:
                                  save_order_at: str,
                                  court_no: str | None = None,
                                  daily_restart: bool | None = None) -> None:
-        gym = self.runtime.gym(venue)
+        gym = self.runtime.venue(venue)
         if not self._check_hms(save_order_at.strip()):
             raise ValueError("触发时刻格式应为 HH:MM:SS")
         if court_no and court_no not in gym.courts:
@@ -408,7 +408,7 @@ class Engine:
 
     async def stop(self):
         await self.runtime.jobs.stop(TaskName.WATCH)
-        for venue in list(self.runtime.config.venues):
+        for venue in list(self.runtime.venues):
             await self.automation.stop_auto(venue)
         await self.runtime.jobs.stop_all()
         await self.vids.stop()
@@ -426,8 +426,8 @@ class Engine:
                     log.info(
                         "[系统] 本地日期跨天: %s → %s | %s", last_today, today,
                         " / ".join(
-                            f"{self.runtime.gym(key).name} {self.runtime.target_date(key)}"
-                            for key in self.runtime.config.venues))
+                            f"{self.runtime.venue(key).name} {self.runtime.target_date(key)}"
+                            for key in self.runtime.venues))
                 if changed or day_changed:
                     await self.runtime.bus.publish(
                         "config.updated", self.public_config())
@@ -439,18 +439,22 @@ class Engine:
             await asyncio.sleep(poll)
 
     async def _daily_restart(self):
-        for venue, gym in self.runtime.config.venues.items():
-            if not gym.auto.daily_restart:
-                log.info("[系统] %s 跨天自动启动已关闭", gym.label)
+        for venue in self.runtime.venues:
+            auto = self.runtime.config.auto(venue)
+            if not auto.daily_restart:
+                log.info("[系统] %s 跨天自动启动已关闭",
+                         self.runtime.venue_label(venue))
                 continue
             if self.runtime.jobs.running(job_key(venue, TaskName.AUTO)):
-                log.info("[系统] %s 自动模式仍在运行，跨天不重复启动", gym.label)
+                log.info("[系统] %s 自动模式仍在运行，跨天不重复启动",
+                         self.runtime.venue_label(venue))
                 continue
-            log.info("[系统] %s 日期已更新，自动启动新一天的全自动模式", gym.label)
+            log.info("[系统] %s 日期已更新，自动启动新一天的全自动模式",
+                     self.runtime.venue_label(venue))
             result = await self.automation.start_auto(venue)
             if not result.get("ok"):
                 log.warning("[系统] %s 每日全自动启动失败: %s",
-                            gym.label, result.get("msg", ""))
+                            self.runtime.venue_label(venue), result.get("msg", ""))
 
     async def _publish_state_changes(self):
         previous = None
