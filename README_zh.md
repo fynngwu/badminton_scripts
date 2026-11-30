@@ -77,7 +77,11 @@ cd badminton_scripts
 ```text
 app.py
 engine.py
-utils.py
+booking.py
+automation.py
+config.py
+state.py
+reservation_api.py
 mitm_addon.py
 index.html
 fast_db.npz
@@ -151,29 +155,9 @@ token = ""
 `config.example.toml` 已包含两个场馆：`[venues.badminton]`（润杨羽毛球馆）与 `[venues.tennis]`（欣园网球场）。
 只要还是这两个场馆，场馆 ID 与场地 ID 都可以保留示例值；网球 `court_no` 留空，进页面后再选。
 
-### 从旧版（单场馆）config.toml 迁移：启动时自动完成
+### 旧版配置
 
-旧版把 `[gym]`、`[auto]`、`[courts]` 平铺在文件里。新版在服务启动或热重载检测到旧结构时，自动调用同一个迁移脚本完成迁移：先备份成 `config.toml.bak-migrate-<时间戳>`，再把旧结构搬成多场馆结构（用户信息、Token、场地映射与注释原样保留，整数场地编号改成字符串，并补上网球三段），写回前逐项校验，写回后再读一次；任何一步失败都保持原文件不动，并在页面顶部显示错误。
-
-升级后直接运行 `.\start.cmd`（或先 `.\stop.ps1` 再 `.\start.ps1`）即可。想先看迁移结果，仍可手动执行：
-
-```powershell
-.\.venv\Scripts\Activate.ps1
-python migrate_config.py --dry-run   # 先看迁移结果，不写任何文件
-python migrate_config.py             # 备份 + 迁移 + 校验 + 原子写回
-```
-
-旧的 `[tuning]` 段会在迁移时整段删除：代码从不读取它（参数已内置为默认值），留着只会让人以为改了有用。
-
-迁移失败时原文件保持不动。想回退：
-
-```powershell
-python migrate_config.py --rollback  # 用最近一次备份还原
-```
-
-迁移完成后打开页面，羽毛球的目标场地、时段、触发时刻应与迁移前完全一致。若是无法迁移的旧配置（比如场馆不是润杨羽毛球馆），页面会显示失败原因，此时请参照 `config.example.toml` 手工处理。
-
----
+只支持多场馆结构（`[venues.badminton]` / `[venues.tennis]`）。旧版单场馆 `config.toml` 不再自动迁移；如仍在旧结构，请按 `config.example.toml` 手工整理后启动。
 
 ## 5. 生成并安装 mitmproxy CA 证书
 
@@ -381,7 +365,7 @@ python app.py
 ```powershell
 cd <项目目录>
 git pull
-.\start.cmd   # 先停止旧进程，再用新代码启动；旧版 config.toml 会自动迁移
+.\start.cmd   # 先停止旧进程，再用新代码启动
 ```
 
 如果依赖有变化：
@@ -402,7 +386,6 @@ uv pip install pywin32
 [ ] uv 已安装，Python 3.11 已由 uv 安装
 [ ] .venv 已创建，依赖安装成功
 [ ] config.toml 已创建（多场馆结构），个人字段已修改，token 留空
-[ ] 若是从旧版升级：已执行 .\start.cmd，页面顶部无配置错误
 [ ] fast_db.npz 存在
 [ ] mitmproxy CA 已加入 Windows Root
 [ ] 安装 CA 后企业微信已完全重启

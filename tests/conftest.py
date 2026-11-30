@@ -1,10 +1,4 @@
-"""离线验证底座：假服务端 + 独立工作目录。
-
-    HAR 里的真实响应被改写成了 fixtures/venue_api.json（只保留结构与字段，
-    人员姓名/手机号等已替换为占位值），服务端按这份结构返回。
-    所有测试都在 tmp_path 里的 config.toml 上运行，不触碰用户的真实配置，
-    也不发出任何真实请求。
-"""
+"""Offline test fixtures: fake reservation server and isolated config file."""
 from __future__ import annotations
 
 import json
@@ -33,7 +27,7 @@ class FakeResponse:
 
 
 class FakeServer:
-    """记录每一个经过 cffi session 的请求，并按接口返回预设响应。"""
+    """Record every cffi request and return fixture-shaped responses."""
 
     def __init__(self):
         self.calls: list[dict] = []
@@ -43,9 +37,8 @@ class FakeServer:
         self.save_reply: dict | None = None
         self.unavailable: set[str] = set()
 
-    # ── 记录 ──
     def of(self, endpoint: str) -> list[dict]:
-        return [c for c in self.calls if c["url"].endswith("/" + endpoint)]
+        return [call for call in self.calls if call["url"].endswith("/" + endpoint)]
 
     async def get(self, url, *, params=None, **kwargs):
         self.calls.append({"method": "GET", "url": url, "params": params})
@@ -85,7 +78,6 @@ def iso(days: int = 0) -> str:
 
 @pytest.fixture()
 def with_token(workdir):
-    """写入一个占位 Token：下单流程只在已登录时才走。"""
     text = (workdir / "config.toml").read_text(encoding="utf-8")
     (workdir / "config.toml").write_text(
         text.replace('token = ""', SERVICE_CONFIG), encoding="utf-8")
@@ -93,12 +85,11 @@ def with_token(workdir):
 
 @pytest.fixture()
 def workdir(tmp_path, monkeypatch):
-    """每个测试一个独立目录：CONFIG_PATH 与日志都落在 tmp_path。"""
-    import utils
+    import config
 
-    config = tmp_path / "config.toml"
-    shutil.copy(ROOT / "config.example.toml", config)
-    monkeypatch.setattr(utils, "CONFIG_PATH", config)
+    config_path = tmp_path / "config.toml"
+    shutil.copy(ROOT / "config.example.toml", config_path)
+    monkeypatch.setattr(config, "CONFIG_PATH", config_path)
     (tmp_path / "logs").mkdir(exist_ok=True)
     return tmp_path
 
@@ -106,17 +97,18 @@ def workdir(tmp_path, monkeypatch):
 @pytest.fixture()
 def server(monkeypatch):
     import engine
-    import utils
+    import reservation_api
 
     fake = FakeServer()
-    monkeypatch.setattr(utils, "limited_get", fake.get)
-    monkeypatch.setattr(utils, "get_cffi_session", lambda: fake)
-    # 验证码离线求解：固定 VID，不访问网络
-    async def vid_once(timeout=2.0, impersonate="chrome"):
-        return "vid-offline", {}
-
-    monkeypatch.setattr(engine, "get_vid_once", vid_once)
+    monkeypatch.setattr(reservation_api, "limited_get", fake.get)
+    monkeypatch.setattr(reservation_api, "get_cffi_session", lambda: fake)
+    monkeypatch.setattr(engine, "get_vid_once",
+                        lambda timeout=2.0, impersonate="chrome": _vid())
     return fake
+
+
+async def _vid():
+    return "vid-offline", {}
 
 
 SERVICE_CONFIG = 'token = "tok-test-0001"'
@@ -124,28 +116,22 @@ SERVICE_CONFIG = 'token = "tok-test-0001"'
 
 @pytest.fixture()
 def engine_obj(workdir, server, monkeypatch, request):
+    import app as app_module
     import engine
 
-    # 测试里不启动 lifespan：只替换引擎，避免真实 mitmdump / 配置监听。
     if "with_token" in request.fixturenames:
         request.getfixturevalue("with_token")
     monkeypatch.setattr(engine, "spawn_mitmdump", lambda: None)
-    monkeypatch.setattr(engine, "port_listening", lambda host, port, timeout=0.4: False)
-    engine.bus = engine.EventBus()
+    monkeypatch.setattr(engine, "_port_listening", lambda: False)
     eng = engine.Engine()
     eng.reload_config(force=True)
-    # app.py 在导入时绑定 engine 单例：直接把它替换为测试实例（共享同一模块对象），
-    # 并按新实例重建任务表，避免持有模块导入期的旧绑定。
-    import app as app_module
-
     monkeypatch.setattr(app_module, "engine", eng)
     monkeypatch.setattr(app_module, "VENUE_JOBS", {
-        "auto": (eng.start_auto, eng.stop_auto),
-        "leak": (eng.start_leak, eng.stop_leak),
-        "refresh": (eng.start_refresh, eng.stop_refresh),
+        "auto": (eng.automation.start_auto, eng.automation.stop_auto),
+        "leak": (eng.automation.start_leak, eng.automation.stop_leak),
+        "refresh": (eng.booking.start_refresh, eng.booking.stop_refresh),
     })
-    monkeypatch.setattr(app_module, "GLOBAL_JOBS",
-                        {"vid": (eng.start_vid_pool, eng.stop_vid_pool)})
+    monkeypatch.setattr(app_module, "GLOBAL_JOBS", {"vid": (eng.vids.start, eng.vids.stop)})
     return eng
 
 

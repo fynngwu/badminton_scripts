@@ -6,12 +6,11 @@ import tomllib
 from types import SimpleNamespace
 
 import mitm_addon
-import utils
 
 
 def _flow(path: str, payload: dict):
     return SimpleNamespace(
-        request=SimpleNamespace(pretty_host=utils.RESERVATION_HOST, path=path, query={}),
+        request=SimpleNamespace(pretty_host=mitm_addon.RESERVATION_HOST, path=path, query={}),
         response=SimpleNamespace(status_code=200, json=lambda: payload),
     )
 

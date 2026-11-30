@@ -14,8 +14,8 @@ import logging
 import sys
 import time
 
-from utils import (RESERVATION_HOST, ConfigWrite, read_config_dict,
-                   write_config, write_string)
+from config import ROOT, ConfigWrite, read_config_dict, write_config, write_string
+from reservation_api import RESERVATION_HOST, refresh_window
 
 log = logging.getLogger("court")
 
@@ -125,8 +125,6 @@ def _self_check() -> int:
 
     「已发出 Ctrl+R」不代表页面真的刷新了，只有拿到不同的新 Token 才算成功。
     """
-    from utils import ROOT, refresh_window
-
     (ROOT / "logs").mkdir(exist_ok=True)
     handler = logging.FileHandler(ROOT / "logs" / "debug.log", encoding="utf-8")
     handler.setFormatter(logging.Formatter(

@@ -314,7 +314,8 @@ Write-Host ""
 
 # 1. 检查仓库文件
 $requiredFiles = @(
-    "app.py", "engine.py", "utils.py", "mitm_addon.py", "index.html",
+    "app.py", "engine.py", "booking.py", "automation.py", "config.py",
+    "state.py", "reservation_api.py", "mitm_addon.py", "index.html",
     "fast_db.npz", "requirements.txt", "config.example.toml"
 )
 foreach ($f in $requiredFiles) {
@@ -552,7 +553,7 @@ while ((Get-Date) -lt $deadline) {
     if ((Get-Date) -ge $nextRefresh) {
         Info "尝试自动刷新预约窗口..."
         & $Python -c @"
-from utils import refresh_window
+from reservation_api import refresh_window
 refresh_window()
 "@
         $nextRefresh = (Get-Date).AddSeconds(5)

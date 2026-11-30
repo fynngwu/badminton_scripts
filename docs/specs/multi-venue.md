@@ -1,6 +1,6 @@
 # 多场馆预约：欣园网球场
 
-状态：已实现，待 Windows 实机验收
+状态：已实现；旧配置迁移已于 2026-11-30 移除（ADR-0004），待 Windows 实机验收
 来源：用户需求（两轮 `grill-with-docs` 审查）+ HAR 抓包复核
 基线：`main@8c5621a`
 
@@ -30,7 +30,7 @@
 12. 作为用户，我希望跨天自动启动按场馆开关，羽毛球照旧、网球默认关闭，以便网球不会在我没选场地时自动启动。
 13. 作为用户，我希望自动模式启动后，切换页面或修改另一个场馆的配置都不会改变这次计划，以便它按启动时的目标执行。
 14. 作为用户，我希望订单列表统一展示所有场馆的订单并写明场馆名，以便一眼区分两个场馆的预约。
-15. 作为用户，我希望旧版 config.toml 在迁移时保留我的信息、Token、场地映射与调优参数，以便升级后羽毛球行为完全不变。
+15. （历史需求，已由 ADR-0004 取消）旧版 config.toml 的迁移。
 16. 作为用户，我希望配置写入失败时原文件保持完好，以便不会因为一次写失败丢掉配置。
 17. 作为用户，我希望 Token 抓取与用户资料写入仍然可用，并且两个场馆共用同一个 Token。
 18. 作为运维者，我希望诊断报告能区分两个场馆的运行状态，以便定位只在一个场馆出现的问题。
@@ -38,8 +38,8 @@
 ## Implementation Decisions
 
 - **配置结构**：`[order].token` + `[venues.<key>]`（`id`/`name`/`offset_days`）+ `[venues.<key>.auto]`（`slot_start`/`slot_end`/`save_order_at`/`court_no`/`daily_restart`）+ `[venues.<key>.courts]`。`[tuning]` 不变。场地编号与 UUID 全部为字符串。
-- **解析模块**（`config_model.py`）：`parse_config(dict) -> Config` 与纯函数 `migrate_text(text)`。场地显示名称在解析时确定（网球 A/B 为 `练习场A场`），从不再用 `court_no + "号场"` 生成。
-- **配置迁移**：`Engine.reload_config()` 检测旧结构时调用 `migrate_config.migrate()` 自动备份、逐项校验、原子写回；失败时保持原文件并把错误写入 `config.error`。
+- **解析模块**（`config.py`）：`parse_config(dict) -> Config`。场地显示名称在解析时确定（网球 A/B 为 `练习场A场`），从不再用 `court_no + "号场"` 生成。
+- **配置结构**：只接受 `[venues.*]` 多场馆结构；旧版单场馆配置不再自动迁移。
 - **领域类型**（`state.py`）：`VenueConfig`（场馆配置）、`AutoPlan`（冻结的预约计划）、`CurrentOrder`（带 `venue`）、`VenueState`（每场馆的自动/刷新/检漏/规则状态）、`Jobs` 支持 `(venue, name)` 元组任务名。
 - **预约规则**（`utils.BookingRules`）：从 `getOrderTimeConfigList` 的 `blockMinTime`、`maxOrderTime`、`blockColumnList` 得到 30 分钟网格、120 分钟上限与 08:00–23:00 运营时段；未查询之前用场馆默认时段。
 - **一个引擎**：`Engine` 的所有入口显式接收 `venue`；没有第二份 Engine、没有并行 API。`/api/jobs/{name}`、`/api/reserve`、`/api/config` 都通过请求体带上 `venue`，服务端不保存「当前场馆」。
@@ -53,7 +53,7 @@
 
 覆盖的接缝：
 
-- `config_model.parse_config` / `migrate_text`：迁移后羽毛球参数完全保留、幂等、拒绝迁移非羽毛球旧配置。
+- `config.parse_config`：解析当前多场馆结构，拒绝缺少 `[venues.*]` 的配置。
 - `Engine`：同编号场地不冲突、A/B 身份透传、22:30–23:00 合法与 23:30 被拒、按场馆写预约偏好、已启动计划不被配置修改影响、按场馆刷新、网球拒绝检漏、未确认订单归属与全局阻塞、跨天规则、网球未选场不启动。
 - `app` HTTP：`/api/state` 分场馆、网球拒检漏、未知场馆 404、非法场地被拒、两个页面分别设置不同场馆。
 
@@ -69,4 +69,4 @@
 ## Further Notes
 
 - HAR 复核结论：`saveOrder` 的 `groundType` 为字符串 `"0"`，`groundName` 传服务端名称；`getOrderTimeConfigList` 返回的 30 个半小时块到 23:00；场地详情接口的 `groundType` 是数值 `1`，不能直接当作下单参数。
-- 迁移在启动/热重载时自动完成，复用 `migrate_config.py` 的备份、校验与写回逻辑；原因见 ADR-0003。
+- 旧配置迁移已移除，原因见 ADR-0004；git 历史保留旧实现。

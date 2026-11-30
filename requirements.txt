@@ -1,13 +1,10 @@
 fastapi
 uvicorn[standard]
-jinja2
-requests
 numpy
 pillow
 opencv-python
 httpx
 curl_cffi
-tomli; python_version < "3.11"
 
 # 仅 Windows（窗口操作 + token 抓取）
 pywinauto; sys_platform == "win32"

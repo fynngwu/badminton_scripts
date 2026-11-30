@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted（修订：原为「由显式命令完成，不在服务启动时自动改写」）
+Superseded by ADR-0004（已于 2026-11-30 移除迁移代码）
 
 ## Context
 
