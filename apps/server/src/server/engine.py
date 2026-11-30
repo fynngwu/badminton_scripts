@@ -21,7 +21,8 @@ from server.booking import Booking
 from server.utils.http import (
     close_cffi_session, fetch_token_via_window, get_vid_once,
 )
-from server.structures.state import Runtime, hm_minutes, job_key
+from server.structures.state import Runtime, job_key
+from server.utils.timefmt import hm_minutes
 
 
 log = logging.getLogger("court")

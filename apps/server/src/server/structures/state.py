@@ -1,8 +1,6 @@
-"""Domain types and runtime state shared by the booking workflows.
+"""运行期共享状态：任务表、自动/检漏计划、当前订单、场地视图与事件总线。
 
-    Config is the typed view of config.toml. Each venue owns a VenueConfig and a
-    VenueState; the login token, current order, schedules and task table are
-    shared. This module performs no file or network I/O.
+    本模块只描述运行期事实，不做文件或网络 I/O；配置类型在 structures.layout。
 """
 from __future__ import annotations
 
@@ -12,151 +10,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
-
-DEFAULT_SLOTS = {"badminton": ("19:30", "21:30"), "tennis": ("13:00", "14:30")}
-
-
-@dataclass(frozen=True)
-class Court:
-    """A court in one venue. The number is a string; the display name is stored."""
-
-    no: str
-    id: str
-    name: str
+from server.structures.court import BookingRules, Court
+from server.structures.config import DEFAULT_SLOTS, Config, VenueConfig
+from server.utils.timefmt import hm_minutes
 
 
-@dataclass(frozen=True)
-class BookingRules:
-    """Rules returned by the venue API: grid, minimum unit, maximum duration."""
 
-    block: int = 30
-    max_minutes: int = 120
-    grid: tuple[int, ...] = tuple(range(8 * 60, 23 * 60 + 1, 30))
-    closed: frozenset[int] = frozenset()
-
-    @classmethod
-    def from_query(cls, data) -> "BookingRules":
-        data = data if isinstance(data, dict) else {}
-        block = _positive(data.get("blockMinTime"), 30)
-        longest = _positive(data.get("maxOrderTime"), 120)
-        columns = data.get("blockColumnList")
-        grid: list[int] = []
-        for col in columns if isinstance(columns, list) else []:
-            minute = hm_minutes(str(col))
-            if minute is not None and (not grid or minute > grid[-1]):
-                grid.append(minute)
-        if len(grid) < 2:
-            return cls(block=block, max_minutes=longest)
-
-        seen: dict[str, set] = {}
-        for cfg in data.get("configList") or []:
-            for blk in (cfg or {}).get("timeBlockList") or []:
-                start = hm_minutes(norm_hm(blk.get("time", "")))
-                if start is not None:
-                    seen.setdefault(str(blk.get("status")), set()).add(start)
-        closed = {t for t in seen.get("3", set())
-                  if not any(t in v for k, v in seen.items() if k != "3")}
-        return cls(block=block, max_minutes=longest,
-                   grid=tuple(grid), closed=frozenset(closed))
-
-    def to_dict(self) -> dict:
-        return {"block": self.block, "max_minutes": self.max_minutes,
-                "open": self.open_hhmm()}
-
-    def open_minutes(self) -> tuple[int, int]:
-        points = [t for t in self.grid if t not in self.closed]
-        return (points[0], points[-1]) if len(points) >= 2 else (0, 0)
-
-    def open_hhmm(self) -> tuple[str, str]:
-        return tuple(hhmm(m) for m in self.open_minutes())
-
-
-def _positive(value, default: int) -> int:
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return default
-    return number if number > 0 else default
-
-
-def norm_hm(text: str) -> str:
-    if not text or ":" not in text:
-        return text
-    hour, minute = text.split(":", 1)
-    return f"{hour.zfill(2)}:{minute}" if hour.isdigit() else text
-
-
-def hm_minutes(text: str) -> int | None:
-    text = norm_hm(text.strip()) if text else ""
-    if ":" not in text:
-        return None
-    hour, _, minute = text.partition(":")
-    if not (hour.isdigit() and minute.isdigit()):
-        return None
-    return int(hour) * 60 + int(minute)
-
-
-def hhmm(minutes: int) -> str:
-    return f"{minutes // 60:02d}:{minutes % 60:02d}"
-
-
-def format_stamp(dt: datetime | None = None) -> str:
-    return (dt or datetime.now()).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-
-
-@dataclass(frozen=True)
-class AutoConfig:
-    slot_start: str = "19:30"
-    slot_end: str = "21:30"
-    save_order_at: str = "20:00:04"
-    court_no: str = ""
-    daily_restart: bool = True
-
-
-@dataclass(frozen=True)
-class VenueConfig:
-    category: str = ""
-    id: str = ""
-    name: str = ""
-    icon: str = ""
-    offset_days: int = 1
-    courts: tuple[Court, ...] = ()
-    auto: AutoConfig = field(default_factory=AutoConfig)
-
-    @property
-    def label(self) -> str:
-        return f"[{self.name}]" if self.name else f"[{self.category}]"
-
-    def court(self, no: str) -> Court | None:
-        no = str(no)
-        return next((c for c in self.courts if c.no == no), None)
-
-    @property
-    def supports_leak(self) -> bool:
-        return self.category == "badminton"
-
-
-@dataclass(frozen=True)
-class Config:
-    user_id: str = ""
-    customer_id: str = ""
-    customer_name: str = ""
-    customer_tel: str = ""
-    venues: dict[str, VenueConfig] = field(default_factory=dict)
-
-    def gym(self, key: str) -> VenueConfig:
-        key = str(key or "")
-        try:
-            return self.venues[key]
-        except KeyError:
-            raise KeyError(f"未知场馆 {key!r}") from None
-
-    @property
-    def primary(self) -> str:
-        for key in ("badminton", "tennis"):
-            if key in self.venues:
-                return key
-        return next(iter(self.venues), "")
+from server.utils.timefmt import _positive, hhmm, hm_minutes, norm_hm
 
 
 class Jobs:

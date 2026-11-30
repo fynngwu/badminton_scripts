@@ -12,9 +12,9 @@ from server.utils.http import (
     BASE_URL, classify_order_reply, get_cffi_session, get_order_once,
     is_auth_fail, limited_get, save_order_once,
 )
-from server.structures.state import (
-    CurrentOrder, Court, Runtime, format_stamp, hm_minutes, hhmm, job_key,
-)
+from server.structures.state import CurrentOrder, Runtime, job_key
+from server.structures.court import Court
+from server.utils.timefmt import format_stamp, hhmm, hm_minutes
 
 log = logging.getLogger("court")
 

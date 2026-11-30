@@ -1,17 +1,74 @@
-"""config.toml parsing and atomic writes.
+"""config.toml 的类型化视图与原子写入。
 
-    The file is the single source of truth. Parsing is pure; writes use
-    read -> modify -> parse -> replace, so a failed write leaves the old file
-    intact. There is no legacy single-venue migration.
+    文件是配置的唯一权威。解析是纯函数；写入按 读 -> 改 -> 解析校验 -> 原子替换，
+    失败时旧文件保持不变。
 """
 from __future__ import annotations
 
 import os
 import re
 import tomllib
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from server.structures.state import AutoConfig, Config, Court, VenueConfig, DEFAULT_SLOTS
+from server.structures.court import Court
+
+
+DEFAULT_SLOTS = {"badminton": ("19:30", "21:30"), "tennis": ("13:00", "14:30")}
+@dataclass(frozen=True)
+class AutoConfig:
+    slot_start: str = "19:30"
+    slot_end: str = "21:30"
+    save_order_at: str = "20:00:04"
+    court_no: str = ""
+    daily_restart: bool = True
+
+
+@dataclass(frozen=True)
+class VenueConfig:
+    category: str = ""
+    id: str = ""
+    name: str = ""
+    icon: str = ""
+    offset_days: int = 1
+    courts: tuple[Court, ...] = ()
+    auto: AutoConfig = field(default_factory=AutoConfig)
+
+    @property
+    def label(self) -> str:
+        return f"[{self.name}]" if self.name else f"[{self.category}]"
+
+    def court(self, no: str) -> Court | None:
+        no = str(no)
+        return next((c for c in self.courts if c.no == no), None)
+
+    @property
+    def supports_leak(self) -> bool:
+        return self.category == "badminton"
+
+
+@dataclass(frozen=True)
+class Config:
+    user_id: str = ""
+    customer_id: str = ""
+    customer_name: str = ""
+    customer_tel: str = ""
+    venues: dict[str, VenueConfig] = field(default_factory=dict)
+
+    def gym(self, key: str) -> VenueConfig:
+        key = str(key or "")
+        try:
+            return self.venues[key]
+        except KeyError:
+            raise KeyError(f"未知场馆 {key!r}") from None
+
+    @property
+    def primary(self) -> str:
+        for key in ("badminton", "tennis"):
+            if key in self.venues:
+                return key
+        return next(iter(self.venues), "")
+
 
 
 ROOT = Path(__file__).resolve().parents[5]
