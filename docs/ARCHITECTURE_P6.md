@@ -23,16 +23,16 @@ apps/server/src/server/
 ├── structures/
 │   ├── common.py          # ReservationTarget
 │   ├── config.py          # 用户配置
-│   ├── job.py             # Task / Jobs / Operation / AutoPlan / 状态
+│   ├── job.py             # Task / Operation / 计划快照 / 场馆任务状态
 │   ├── order.py           # Order / OrderAttempt
 │   ├── settings.py        # 配置解析
 │   ├── state.py           # Runtime 根节点
 │   └── venue.py           # Venue / Court
 ├── tasks/
-│   ├── scheduler.py       # 薄接口（兼容导入）
+│   ├── scheduler.py       # Jobs：周期调度、任务注册、Operation 唯一回收
 │   ├── auto.py            # AutoTask
 │   ├── manual.py          # ManualTask
-│   ├── leak.py            # LeakTask + TaskManager
+│   ├── leak.py            # LeakTask + 模块级 start/stop/state
 │   ├── refresh.py         # RefreshTask
 │   └── orders.py          # OrdersTask
 ├── utils/
@@ -45,14 +45,13 @@ apps/server/src/server/
 Runtime
 ├── Config           # 用户配置
 ├── Venues           # 客观场地
-├── Jobs             # registered / selected / results / operation / vid_running
-├── Orders           # Booking.orders / current_order
-└── states           # 各场馆任务阶段快照
+├── Jobs             # registered / selected / results / links / operation / vid_running / 场馆任务状态
+└── Orders           # Booking.orders / current_order
 ```
 
-- `Task`：`id`、`priority`、`update_priority()`、`run()`。
+- `Task`：`id`、`priority`、`update_priority()`（只计算优先级）、`run()`（非阻塞）、`stop_requested`、`on_result()`。
 - `Operation`：`owner`、`worker`、`label`；`occupied` 覆盖启动到结果交接完成。
-- `Jobs`：任务注册表为 `OrderedDict`，相同优先级按注册顺序选择；`selected` 是当前获得执行权的任务；`results` 是任务历史结果，与当前注册任务分离。
+- `Jobs`：任务注册表为 `OrderedDict`，相同优先级按注册顺序选择；`selected` 是当前获得执行权的任务；`results` 是任务历史结果；`links` 用 `link_id` 关联迟到的订单核对结果，不写回新任务。场馆任务状态由 `jobs.state(venue)` 持有，不再有独立 `Runtime.states`。
 - `AutoPlan`/`ManualPlan`/`RefreshPlan` 是任务启动时冻结的参数快照。
 
 ## 调度器核心
@@ -63,7 +62,7 @@ async def schedule():
         await sleep_until_next_tick()      # 单调时钟 20Hz，跳过已错过周期
         for task in jobs.registered.values():
             task.update_priority()
-        operation.collect_result()
+        jobs.collect_operation()   # 调度器独占回收点
         if operation.occupied:
             continue
         task = highest_priority_task()      # 优先级最高；相同优先级按注册顺序
@@ -86,18 +85,22 @@ async def schedule():
 
 ## 精确预约
 
-普通调度精度为 50ms，实际下单请求不受此限制。AutoTask 在剩余时间 ≤200ms 时启动完整 Operation，Operation 内用 `asyncio.sleep(min(remain, 0.5))` 精确等待到触发时刻后发出下单请求。触发后保留 1 秒宽限期，使被其他 Operation 阻塞的任务仍能启动并记录迟到。Operation 全程占用，事件循环、VID 池、网页服务与日志继续运行。
+普通调度精度为 50ms，实际下单请求不受此限制。AutoTask 在剩余时间 ≤200ms 时启动**唯一一个完整 Operation**：先启动 VID 池（如需要）、按既有性能行为主动获取 Token、获取 VID、准备订单参数，再精确等待到触发时刻后发出下单请求。Operation 全程占用，事件循环、VID 池、网页服务与日志继续运行。
 
-记录：计划触发时间、Operation 占用时间、实际下单时间（`record["sent_at"]`）、返回时间（`record["returned_at"]`）、触发偏差。因其他 Operation 占用错过时刻时记录迟到；是否继续下单沿用既有业务语义，不擅自修改。
+**迟到行为**：不设宽限期。若调度器直到触发时刻之后才获得执行机会，自动任务记录 `自动模式: 错过触发时刻，本次取消`，提交停止请求并注销，不发出下单请求。
+
+记录：计划触发时间、Operation 占用时间、VID 准备完成时间、实际下单时间（`sent_at`）、返回时间（`returned_at`）、触发偏差。异常由 `Task.on_result()` 产生明确终止状态并请求停止。
 
 ## Token 冲突记录
 
 P6 按需鉴权恢复原则与两项既有性能行为冲突，**本次不修改这些行为**：
 
-1. 自动模式在触发前 `token_refresh_lead_sec`（默认 120 秒）主动获取 Token：进入关键窗口时以 WARNING 记录冲突。
-2. 前端手动获取 Token 页面入口：Engine 初始化时以 WARNING 记录冲突。
+1. 自动模式在触发前 `token_refresh_lead_sec`（默认 120 秒）主动获取 Token：进入关键窗口时以 INFO 记录冲突。
+2. 前端手动获取 Token 页面入口：Engine 初始化时以 INFO 记录冲突。
 
-订单接口鉴权失败恢复统一走 `_order_api` → `fetch_token` → 重试；场地查询鉴权失败走 `probe_then_refresh` → `fetch_token`。未确认订单先核对真实订单状态，禁止盲目重复提交。
+需要在产品层面决定：是否取消自动模式触发前主动获取 Token 与手动页面入口。本次按用户既定边界保留行为，仅列明冲突。
+
+订单接口鉴权失败恢复统一走 `_order_api` → `fetch_token` → 重试；场地查询鉴权失败在当前 Operation 内走 `fetch_token`。所有鉴权恢复都在当前 Operation 内完成，不注册 Token 任务。未确认订单由 `reserve_target` 先核对真实订单状态，禁止盲目重复提交。
 
 ## VID 池
 
@@ -112,7 +115,9 @@ P6 按需鉴权恢复原则与两项既有性能行为冲突，**本次不修改
 - `TaskName` / `JobKey` / `job_key` / `TaskRegistry` 及每任务一个 `asyncio.Task` 的启动方式。
 - `automation.py` 与 Auto/Leak 的异步循环。
 - 任务间互斥：`reserve_inflight`、`start_verify`、`_blocked_by_previous_order`、检漏对刷新/自动任务的状态检查。
-- 旧的 `current_order` 与共享可变 `record` 混用结果；任务历史结果改由 `Jobs.results` 持有。
+- 旧的 `current_order` 与共享可变 `record` 混用结果；`OrderAttempt.record` 删除，任务历史结果由 `Jobs.results` 持有，迟到核对按 `link_id` 写回。
+- `Runtime.states` 与混合 `TaskManager`：场馆任务状态移入 `Jobs`，Auto/Leak 入口各自归入自身模块。
+- 检漏历史 availability 缓存直接下单、嵌套 Operation、自动任务 1 秒宽限期。
 
 ## 验收命令
 

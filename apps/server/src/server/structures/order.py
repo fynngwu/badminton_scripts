@@ -50,7 +50,8 @@ class OrderAttempt:
     court_name: str
     phase: str = "preparing"
     attempt_at: datetime = field(default_factory=datetime.now)
-    record: dict | None = None
+    vid: str = ""
+    link_id: str = ""
     sent_at: str = ""
     returned_at: str = ""
     first_empty_at: datetime | None = None

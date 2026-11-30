@@ -1,4 +1,4 @@
-"""订单刷新与取消任务；HTTP 调用方通过 manager 等待 Operation 结果。"""
+"""订单刷新与取消任务；HTTP 调用方等待调度器完成 Operation 后的结果。"""
 from __future__ import annotations
 
 import asyncio
@@ -20,9 +20,8 @@ class OrdersTask(Task):
         self.finished = asyncio.Event()
 
     def update_priority(self) -> None:
-        if self.done and self.id in self.runtime.jobs.registered:
+        if self.done:
             self.priority = 0
-            self.runtime.jobs.unregister(self.id)
 
     def run(self) -> None:
         if self.done:
@@ -31,24 +30,17 @@ class OrdersTask(Task):
         self.runtime.jobs.start_operation(self.id, self._work(), label)
 
     async def _work(self) -> dict:
-        try:
-            if self.action == "refresh":
-                result = await self.booking.refresh_orders()
-            else:
-                result = await self.booking.cancel_order(**self.kwargs)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            result = {"ok": False, "msg": str(exc)}
-        self.runtime.jobs.handoff(self.id, result)
+        if self.action == "refresh":
+            return await self.booking.refresh_orders()
+        return await self.booking.cancel_order(**self.kwargs)
+
+    def on_result(self, result: dict) -> None:
         self.done = True
+        self.priority = 0
         self.finished.set()
-        return result
 
 
 class OrdersTaskManager:
-    """提交订单操作并等待结果，供 engine 装配到 HTTP 路由。"""
-
     def __init__(self, runtime, booking):
         self.runtime = runtime
         self.booking = booking
@@ -60,8 +52,7 @@ class OrdersTaskManager:
             task_id = f"orders:refresh:{suffix}"
         else:
             task_id = f"orders:{action}:{kwargs.get('order_id', '')}:{suffix}"
-        task = OrdersTask(
-            self.runtime, self.booking, task_id, action, kwargs)
+        task = OrdersTask(self.runtime, self.booking, task_id, action, kwargs)
         self.runtime.jobs.register(task)
         await task.finished.wait()
         return self.runtime.jobs.results.get(task_id, {"ok": False, "msg": "无结果"})

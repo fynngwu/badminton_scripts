@@ -1,11 +1,11 @@
-"""运行期装配根：配置、场地数据、任务状态与凭证的持有者。"""
+"""运行期装配根：配置、场地数据、凭证的持有者；任务状态归属 Jobs。"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from server.structures.config import Config
-from server.structures.job import EventBus, VenueState
+from server.structures.job import EventBus
 from server.structures.venue import Venue
 from server.tasks.scheduler import Jobs
 
@@ -19,7 +19,6 @@ class Runtime:
     token: str = ""
     bus: EventBus = field(default_factory=EventBus)
     jobs: Jobs = field(default_factory=Jobs)
-    states: dict[str, VenueState] = field(default_factory=dict)
 
     def venue(self, key: str | None = None) -> Venue:
         key = key or self.config.primary
@@ -28,8 +27,8 @@ class Runtime:
         except KeyError:
             raise KeyError(f"未知场馆 {key!r}") from None
 
-    def state(self, venue: str) -> VenueState:
-        return self.states.setdefault(venue, VenueState())
+    def state(self, venue: str):
+        return self.jobs.state(venue)
 
     def target_date(self, key: str | None = None) -> str:
         key = key or self.config.primary

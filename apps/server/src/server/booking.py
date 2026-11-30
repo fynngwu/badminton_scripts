@@ -5,14 +5,12 @@ import asyncio
 import logging
 import time
 from datetime import datetime
-from typing import Callable
 
 from server.utils.http import (
     BASE_URL, classify_order_reply, get_cffi_session, get_order_once,
     is_auth_fail, limited_get, save_order_once,
 )
 from server.structures.common import ReservationTarget
-from server.structures.job import AutoPlan, ManualPlan
 from server.structures.order import Order, OrderAttempt
 from server.structures.state import Runtime
 from server.structures.venue import Court, Venue
@@ -48,7 +46,7 @@ class Booking:
 
     ORDER_CONFIRM_GRACE = 10.0
 
-    def __init__(self, runtime: Runtime, vids, tuning, fetch_token: Callable):
+    def __init__(self, runtime: Runtime, vids, tuning, fetch_token):
         self.runtime = runtime
         self.vids = vids
         self.tuning = tuning
@@ -98,47 +96,50 @@ class Booking:
             return {"ok": False, "error": str(exc),
                     "venue_id": gym.id, "court_id": court.id}
 
-    async def probe_then_refresh(self, venue: str, date: str) -> None:
+    async def probe(self, venue: str, date: str, proxy: str = "") -> dict:
+        """One probe against the first court in the RefreshTask pool snapshot."""
         gym = self.runtime.venue(venue)
-        pool = [gym.court(no) for no in self.runtime.state(venue).refresh.pool]
+        pool = [gym.court(no) for no in self.runtime.jobs.state(venue).refresh.pool]
         pool = [court for court in pool if court is not None]
         if not pool:
-            return
-        probe, rest = pool[0], pool[1:]
-        max_tries = max(1, int(self.tuning.probe_max_tries))
-        backoff = max(0.0, float(self.tuning.probe_backoff))
-        recovered = False
-        for attempt in range(1, max_tries + 1):
-            started = time.monotonic()
-            result = await get_order_once(
-                gym.id, gym.name, probe.id, probe.name, date,
-                self.runtime.token, self.runtime.config.user.id)
-            result["venue_id"] = gym.id
-            result["court_id"] = probe.id
-            if result.get("ok"):
-                live = apply_refresh(
-                    self.runtime, venue, probe.id, probe.no, result, date)
-                if live is not None:
-                    await self.publish_refresh(venue, live, date)
-                    await asyncio.gather(*(
-                        self.refresh_one(venue, court, date) for court in rest))
-                return
-            elapsed_ms = (time.monotonic() - started) * 1000
-            log.warning(
-                "%s 探测 %s 失败 (%d/%d, %.0fms): %s", gym.label, probe.name,
-                attempt, max_tries, elapsed_ms, result.get("error", ""))
-            if result.get("auth_fail") and not recovered:
-                recovered = True
-                token_result = await self.fetch_token()
-                log.info(
-                    "%s 探测恢复凭证: %s", gym.label, token_result["msg"])
-            if backoff > 0:
-                await asyncio.sleep(backoff)
-        log.warning(
-            "%s 探测 %s %d 次全部失败，放弃本次刷新",
-            gym.label, probe.name, max_tries)
-        await self.publish_refresh_error(venue, probe, date,
-                                         f"探测 {max_tries} 次全部失败")
+            return {"ok": False, "attempt": 1, "venue": venue, "date": date,
+                    "msg": "刷新池为空"}
+        court = pool[0]
+        result = await get_order_once(
+            gym.id, gym.name, court.id, court.name, date,
+            self.runtime.token, self.runtime.config.user.id)
+        result["venue_id"] = gym.id
+        result["court_id"] = court.id
+        if not result.get("ok") and result.get("auth_fail"):
+            token_result = await self.fetch_token()
+            log.info("%s 探测恢复凭证: %s", gym.label, token_result["msg"])
+        if result.get("ok"):
+            live = apply_refresh(
+                self.runtime, venue, court.id, court.no, result, date)
+            if live is not None:
+                await self.publish_refresh(venue, live, date)
+                return {"ok": True, "attempt": 1, "venue": venue, "date": date}
+            return {"ok": False, "attempt": 1, "venue": venue, "date": date,
+                    "msg": "场地配置已变化，探测结果已丢弃"}
+        return {"ok": False, "attempt": 1, "venue": venue, "date": date,
+                "error": result.get("error") or "探测失败"}
+
+    async def refresh_courts(self, venue: str, date: str,
+                             court_nos: list[str]) -> dict:
+        """Refresh the given courts concurrently within the caller's Operation."""
+        gym = self.runtime.venue(venue)
+        pool = [gym.court(no) for no in court_nos]
+        pool = [court for court in pool if court is not None]
+        if not pool:
+            return {"ok": False, "venue": venue, "date": date, "total": 0,
+                    "refreshed": 0, "msg": "刷新池为空"}
+        results = await asyncio.gather(*(
+            self.refresh_one(venue, court, date) for court in pool))
+        refreshed = sum(
+            1 for live, result in results
+            if result.get("ok") and live is not None)
+        return {"ok": True, "venue": venue, "date": date,
+                "total": len(pool), "refreshed": refreshed}
 
     async def publish_refresh(self, venue: str, court: Court, date: str) -> None:
         gym = self.runtime.venue(venue)
@@ -173,6 +174,7 @@ class Booking:
     async def reserve(self, venue: str, court_no: str, start: str, end: str,
                       date: str | None = None) -> dict:
         from server.tasks.manual import ManualTask, manual_task_id
+        from server.structures.job import ManualPlan
 
         gym = self.runtime.venue(venue)
         date = date or self.runtime.target_date(venue)
@@ -192,15 +194,6 @@ class Booking:
         if task_id in self.runtime.jobs.registered:
             return {"accepted": False, "kind": "warn",
                     "label": "⏳ 该时段已在提交", "msg": "同一时段已有请求在飞"}
-        order = self.current_order
-        if order is not None:
-            if order.phase == "unconfirmed":
-                return {"accepted": False, "kind": "warn",
-                        "label": "⚠ 订单结果未确认",
-                        "msg": (f"{self.runtime.venue_label(order.venue)} 上一笔订单结果未确认，"
-                                f"请先核对订单；确认前不会提交新订单")}
-            return {"accepted": False, "kind": "warn",
-                    "label": "⏳ 已有下单任务", "msg": "已有下单任务正在提交，请稍后"}
         self.runtime.jobs.register(ManualTask(self.runtime, self, plan))
         return {"accepted": True, "venue": venue, "gym": gym.name,
                 "court": court.no, "name": court.name,
@@ -218,9 +211,51 @@ class Booking:
             return "不能预约过去的日期"
         return None
 
-    def begin_order(self, scope: str, venue: str, court_no: str, date: str,
-                    start: str, end: str, record: dict | None = None, *,
-                    plan: AutoPlan | None = None) -> OrderAttempt | None:
+    async def reserve_target(
+        self, scope: str, venue: str, venue_name: str,
+        target: ReservationTarget, date: str, start: str, end: str,
+        court_no: str, court_name: str,
+        *, plan=None, vid: str | None = None, link_id: str = "",
+    ) -> dict:
+        current = self.current_order
+        if current is not None:
+            if current.phase == "unconfirmed":
+                status = await self.refresh_and_status(current)
+                if status not in ("created", "none"):
+                    return {"ok": False, "kind": "uncertain", "link_id": link_id,
+                            "msg": "上一笔订单结果未确认，无法提交新订单"}
+            elif current.phase == "sending":
+                return {"ok": False, "kind": "busy", "link_id": link_id,
+                        "msg": "已有下单任务正在提交，请稍后"}
+        order = self.begin_order(
+            scope, venue, court_no, date, start, end, plan=plan,
+            venue_name=venue_name, court_name=court_name, target=target,
+            vid=vid or "", link_id=link_id)
+        if order is None:
+            return {"ok": False, "kind": "busy", "link_id": link_id,
+                    "msg": "无法创建订单快照"}
+        try:
+            kind, msg, outcome = await self.place_order(order)
+            await self.publish_order_result(
+                venue, court_no, court_name, date, kind, msg, outcome)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            kind, msg, outcome = "error", str(exc), {}
+        return {"ok": kind == "ok", "kind": kind, "msg": msg,
+                "sent_at": outcome.get("sent_at") or "",
+                "returned_at": outcome.get("returned_at") or "",
+                "elapsed_ms": int(outcome.get("elapsed_ms") or
+                                  (datetime.now() - order.attempt_at).total_seconds() * 1000),
+                "order_id": vid, "link_id": link_id}
+
+    def begin_order(
+        self, scope: str, venue: str, court_no: str, date: str,
+        start: str, end: str, *, plan=None,
+        venue_name: str | None = None, court_name: str | None = None,
+        target: ReservationTarget | None = None,
+        vid: str = "", link_id: str = "",
+    ) -> OrderAttempt | None:
         """Create the single current order snapshot. Synchronous: no await.
 
         All parameters come from the caller's frozen snapshot; no live Venue or
@@ -232,7 +267,7 @@ class Booking:
             target = plan.target
             venue_name = plan.venue_name
             court_name = plan.court_name
-        else:
+        elif target is None:
             gym = self.runtime.venue(venue)
             court = gym.court(court_no)
             if court is None:
@@ -241,9 +276,9 @@ class Booking:
             venue_name = gym.name
             court_name = court.name
         order = OrderAttempt(
-            scope=scope, venue=venue, venue_name=venue_name,
+            scope=scope, venue=venue, venue_name=venue_name or "",
             target=target, date=date, court_no=court_no,
-            court_name=court_name, record=record)
+            court_name=court_name or "", vid=vid, link_id=link_id)
         self.current_order = order
         return order
 
@@ -254,29 +289,23 @@ class Booking:
     async def try_order(self, order: OrderAttempt) -> tuple[str, str, dict]:
         started = datetime.now()
         try:
-            vid = await self.vids.acquire()
+            if not order.vid:
+                order.vid = await self.vids.acquire()
             order.phase = "sending"
             order.sent_at = format_stamp()
             reply = await self._save_order(
-                vid, order, self.runtime.token)
+                order.vid, order, self.runtime.token)
             order.returned_at = str(reply.get("returned_at") or format_stamp())
             if reply.get("sent_at"):
                 order.sent_at = str(reply["sent_at"])
         except asyncio.CancelledError:
             if order.phase == "preparing":
                 self.release_order(order)
-                if order.record is not None:
-                    order.record.update(result="cancelled", msg="下单任务已取消",
-                                        confirmed_at="")
+                order.result = "cancelled"
             else:
                 order.phase = "unconfirmed"
                 order.returned_at = order.returned_at or format_stamp()
-                if order.record is not None:
-                    order.record.update(result="uncertain",
-                                        sent_at=order.sent_at,
-                                        returned_at=order.returned_at,
-                                        confirmed_at="",
-                                        msg="下单请求已取消，结果未确认")
+                order.result = "uncertain"
             raise
         except Exception as exc:
             tag = f"{self.runtime.venue_label(order.venue)} {order.court_name}"
@@ -328,21 +357,9 @@ class Booking:
 
     def record_outcome(self, order: OrderAttempt, kind: str,
                        msg: str, outcome: dict) -> None:
-        if order.record is None:
-            return
-        sent_at = str(outcome.get("sent_at") or "")
-        returned_at = str(outcome.get("returned_at") or "")
-        order.record.update(
-            sent_at=sent_at, returned_at=returned_at, result=kind, msg=msg,
-            confirmed_at=returned_at if kind != "uncertain" and returned_at else "",
-            elapsed_ms=int(outcome.get("elapsed_ms") or 0) if kind != "uncertain" else 0,
-        )
-        if order.scope == "leak":
-            state = self.runtime.state(order.venue)
-            state.leak.found = order.record
-            if kind == "ok":
-                state.leak.msg = (f"预约成功：{order.date} {order.court_name} "
-                                  f"{order.target.start}-{order.target.end}，检漏已停止")
+        order.result = kind
+        order.sent_at = str(outcome.get("sent_at") or "")
+        order.returned_at = str(outcome.get("returned_at") or "")
 
     async def _save_order(self, vid: str, order: OrderAttempt,
                           token: str) -> dict:
@@ -466,7 +483,7 @@ class Booking:
         self.orders = sorted(orders, key=lambda o: (o.date, o.target.start))
         self.orders_error = ""
 
-    def _settle_from_orders(self) -> OrderAttempt | None:
+    async def _settle_from_orders(self) -> OrderAttempt | None:
         order = self.current_order
         if order is None or order.phase != "unconfirmed":
             return None
@@ -480,7 +497,7 @@ class Booking:
             log.warning(
                 "[系统] %s 已被删除，订单核对%s后释放",
                 order.venue, "成功" if created else "未产生")
-            self._apply_order_result(order, status)
+            await self._apply_order_result(order, status)
             return order
         if any(row.matches(order.target, order.date, order.court_name)
                for row in self.orders):
@@ -494,29 +511,25 @@ class Booking:
             status = "none"
         order.result = status
         self.current_order = None
-        self._apply_order_result(order, status)
+        await self._apply_order_result(order, status)
         return order
 
-    def _apply_order_result(self, order: OrderAttempt, status: str) -> None:
+    async def _apply_order_result(self, order: OrderAttempt, status: str) -> None:
         created = status == "created"
         log.info(
             "%s 订单核对完成：%s",
             f"{self.runtime.venue_label(order.venue)} {order.court_name}",
             "已创建" if created else "未创建")
-        if order.record is not None:
-            order.record.update(
-                result="ok" if created else "error",
-                msg="订单已确认" if created else "确认未产生订单",
-                confirmed_at=format_stamp(),
-                elapsed_ms=int((datetime.now() - order.attempt_at).total_seconds() * 1000),
-            )
-        state = self.runtime.state(order.venue)
-        if order.scope == "auto":
-            state.auto.msg = (f"结束：{'✅ 成功' if created else '❌ 未成功'}"
-                              f"（目标 {order.court_name}）")
-        if order.scope == "leak" and created:
-            state.leak.msg = (f"预约成功：{order.date} {order.court_name} "
-                              f"{order.target.start}-{order.target.end}，检漏已停止")
+        order.result = status
+        await self.runtime.bus.publish("order.settled", {
+            "link_id": order.link_id,
+            "status": status,
+            "result": "ok" if created else "error",
+            "order_id": order.vid,
+            "venue": order.venue, "date": order.date,
+            "court": order.court_no, "name": order.court_name,
+            "msg": "订单已确认" if created else "确认未产生订单",
+        })
 
     async def refresh_and_status(self, order: OrderAttempt) -> str:
         await self.refresh_orders()
@@ -539,11 +552,9 @@ class Booking:
                 self.orders_error = str(exc)
                 log.warning("订单查询失败: %s", self.orders_error)
             else:
-                settled = self._settle_from_orders()
+                settled = await self._settle_from_orders()
             result = self.orders_state()
         await self.runtime.bus.publish("orders.updated", result)
-        if settled is not None and settled.scope == "leak" and settled.record is not None:
-            await self.runtime.bus.publish("leak.found", settled.record)
         await self.publish_order_state()
         return result
 
