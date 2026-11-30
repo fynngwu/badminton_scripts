@@ -16,8 +16,8 @@ from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-import config
-from engine import engine
+from server.structures import config
+from server.engine import engine
 
 WEB_DIST = config.ROOT / "web" / "dist"
 
@@ -215,7 +215,11 @@ async def stream_ep():
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-if __name__ == "__main__":
+def main() -> None:
     import uvicorn
 
     uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

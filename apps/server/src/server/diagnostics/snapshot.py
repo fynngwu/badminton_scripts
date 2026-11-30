@@ -12,8 +12,8 @@ import logging
 import sys
 from datetime import datetime, timedelta
 
-from config import ROOT
-from engine import engine
+from server.structures.config import ROOT
+from server.engine import engine
 
 LOG_FILE = ROOT / "logs" / "debug.log"
 LOG_WINDOW_MIN = 10

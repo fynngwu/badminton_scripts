@@ -15,13 +15,13 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
-import config
-from automation import Automation
-from booking import Booking
-from reservation_api import (
+from server.structures import config
+from server.automation import Automation
+from server.booking import Booking
+from server.utils.http import (
     close_cffi_session, fetch_token_via_window, get_vid_once,
 )
-from state import Runtime, hm_minutes, job_key
+from server.structures.state import Runtime, hm_minutes, job_key
 
 
 log = logging.getLogger("court")

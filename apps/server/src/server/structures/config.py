@@ -11,10 +11,10 @@ import re
 import tomllib
 from pathlib import Path
 
-from state import AutoConfig, Config, Court, VenueConfig, DEFAULT_SLOTS
+from server.structures.state import AutoConfig, Config, Court, VenueConfig, DEFAULT_SLOTS
 
 
-ROOT = Path(__file__).parent
+ROOT = Path(__file__).resolve().parents[5]
 CONFIG_PATH = ROOT / "config.toml"
 
 DEFAULT_VENUES = {

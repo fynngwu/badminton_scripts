@@ -8,11 +8,11 @@ import time
 from datetime import datetime
 from typing import Callable
 
-from reservation_api import (
+from server.utils.http import (
     BASE_URL, classify_order_reply, get_cffi_session, get_order_once,
     is_auth_fail, limited_get, save_order_once,
 )
-from state import (
+from server.structures.state import (
     CurrentOrder, Court, Runtime, format_stamp, hm_minutes, hhmm, job_key,
 )
 

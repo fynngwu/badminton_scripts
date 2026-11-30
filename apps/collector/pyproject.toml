@@ -1,0 +1,18 @@
+[project]
+name = "badminton-collector"
+version = "0.1.0"
+description = "Windows 凭证采集端：窗口刷新、mitmproxy 托管与凭证上报"
+requires-python = ">=3.11"
+dependencies = [
+    "mitmproxy",
+    "pywinauto",
+    "pywin32",
+    "comtypes",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

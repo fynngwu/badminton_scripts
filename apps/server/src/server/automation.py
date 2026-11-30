@@ -5,7 +5,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta
 
-from state import AutoPlan, Runtime, format_stamp, job_key
+from server.structures.state import AutoPlan, Runtime, format_stamp, job_key
 
 
 log = logging.getLogger("court")
