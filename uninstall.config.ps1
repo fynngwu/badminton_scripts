@@ -1,4 +1,4 @@
-﻿# uninstall.config.ps1
+# uninstall.config.ps1
 # ============================================================
 # 1 = 执行卸载/恢复
 # 0 = 保留不动
@@ -23,4 +23,4 @@ $RestoreClashGlobalScript = 1
 
 # config.toml 也是 setup 可能创建的文件，但里面有个人资料和 token。
 # 默认保留。若你想彻底恢复“全新仓库”状态，改成 1。
-$RemoveConfigToml = 1
+$RemoveConfigToml = 0
