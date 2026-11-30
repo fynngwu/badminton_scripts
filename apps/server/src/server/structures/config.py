@@ -1,7 +1,7 @@
 """config.toml 的类型化视图与原子写入。
 
-    文件是配置的唯一权威。解析是纯函数；写入按 读 -> 改 -> 解析校验 -> 原子替换，
-    失败时旧文件保持不变。
+    文件是配置的唯一权威。TOML 使用 court_no / slot_start / slot_end / save_order_at，
+    程序内部统一使用 ReservationTarget 与 trigger_at，转换只发生在解析与写入边界。
 """
 from __future__ import annotations
 
@@ -12,50 +12,27 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from server.structures.court import Court
+from server.structures.order import ReservationTarget
+from server.structures.user import User
+from server.structures.venue import Venue
 
 
 DEFAULT_SLOTS = {"badminton": ("19:30", "21:30"), "tennis": ("13:00", "14:30")}
+
+
 @dataclass(frozen=True)
 class AutoConfig:
-    slot_start: str = "19:30"
-    slot_end: str = "21:30"
-    save_order_at: str = "20:00:04"
-    court_no: str = ""
+    target: ReservationTarget
+    trigger_at: str = "20:00:04"
     daily_restart: bool = True
 
 
-@dataclass(frozen=True)
-class VenueConfig:
-    category: str = ""
-    id: str = ""
-    name: str = ""
-    icon: str = ""
-    offset_days: int = 1
-    courts: tuple[Court, ...] = ()
-    auto: AutoConfig = field(default_factory=AutoConfig)
-
-    @property
-    def label(self) -> str:
-        return f"[{self.name}]" if self.name else f"[{self.category}]"
-
-    def court(self, no: str) -> Court | None:
-        no = str(no)
-        return next((c for c in self.courts if c.no == no), None)
-
-    @property
-    def supports_leak(self) -> bool:
-        return self.category == "badminton"
-
-
-@dataclass(frozen=True)
+@dataclass
 class Config:
-    user_id: str = ""
-    customer_id: str = ""
-    customer_name: str = ""
-    customer_tel: str = ""
-    venues: dict[str, VenueConfig] = field(default_factory=dict)
+    user: User = field(default_factory=User)
+    venues: dict[str, Venue] = field(default_factory=dict)
 
-    def gym(self, key: str) -> VenueConfig:
+    def gym(self, key: str) -> Venue:
         key = str(key or "")
         try:
             return self.venues[key]
@@ -68,7 +45,6 @@ class Config:
             if key in self.venues:
                 return key
         return next(iter(self.venues), "")
-
 
 
 ROOT = Path(__file__).resolve().parents[5]
@@ -96,49 +72,49 @@ def court_order(no: str):
     return (0, int(no), "") if str(no).isdigit() else (1, 0, str(no))
 
 
-def _courts(items, *, category: str) -> tuple[Court, ...]:
-    courts = []
+def _courts(items, *, category: str) -> dict[str, Court]:
+    courts: dict[str, Court] = {}
     for raw_no, raw_id in (items or {}).items():
         no = key_of(raw_no)
         court_id = str(raw_id or "").strip()
         if not no or not court_id or not re.fullmatch(r"\d{1,3}|[A-Z]", no):
             continue
-        courts.append(Court(no=no, id=court_id, name=name_for(category, no)))
-    return tuple(sorted(courts, key=lambda c: court_order(c.no)))
+        courts[no] = Court(id=court_id, no=no, name=name_for(category, no))
+    return dict(sorted(courts.items(), key=lambda item: court_order(item[0])))
 
 
-def _auto(key: str, raw: dict | None, courts: tuple[Court, ...]) -> AutoConfig:
+def _auto(key: str, raw: dict | None, courts: dict[str, Court],
+          venue_id: str) -> AutoConfig:
     raw = raw if isinstance(raw, dict) else {}
-    start, end = DEFAULT_SLOTS[key]
+    slot_start, slot_end = DEFAULT_SLOTS[key]
+    start = str(raw.get("slot_start") or slot_start)
+    end = str(raw.get("slot_end") or slot_end)
     court_no = raw.get("court_no")
     court_no = "" if court_no is None else str(court_no).strip()
-    if court_no and court_no not in {c.no for c in courts}:
-        court_no = ""
+    court_id = courts[court_no].id if court_no in courts else ""
     daily = raw.get("daily_restart")
     return AutoConfig(
-        slot_start=str(raw.get("slot_start") or start),
-        slot_end=str(raw.get("slot_end") or end),
-        save_order_at=str(raw.get("save_order_at") or "20:00:04"),
-        court_no=court_no,
+        target=ReservationTarget(venue_id=venue_id, court_id=court_id,
+                                 start=start, end=end),
+        trigger_at=str(raw.get("save_order_at") or "20:00:04"),
         daily_restart=bool(daily) if daily is not None else key == "badminton",
     )
 
 
-def _gym(key: str, data: dict | None, *, offset_days: int,
-         courts: tuple[Court, ...] | None = None) -> VenueConfig:
+def _venue(key: str, data: dict | None, *, offset_days: int) -> Venue:
     block = data if isinstance(data, dict) else {}
     defaults = DEFAULT_VENUES[key]
-    gym_courts = (_courts(block.get("courts"), category=key) if courts is None
-                  else courts)
     try:
         offset = max(0, min(2, int(block.get("offset_days", offset_days))))
     except (TypeError, ValueError):
         offset = max(0, min(2, int(offset_days)))
-    return VenueConfig(category=key, id=str(block.get("id") or defaults["id"]),
-                       name=str(block.get("name") or defaults["name"]),
-                       icon=str(block.get("icon") or defaults["icon"]),
-                       offset_days=offset, courts=gym_courts,
-                       auto=_auto(key, block.get("auto"), gym_courts))
+    venue_id = str(block.get("id") or defaults["id"])
+    courts = _courts(block.get("courts"), category=key)
+    return Venue(category=key, id=venue_id,
+                 name=str(block.get("name") or defaults["name"]),
+                 icon=str(block.get("icon") or defaults["icon"]),
+                 offset_days=offset, courts=courts,
+                 auto=_auto(key, block.get("auto"), courts, venue_id))
 
 
 def parse_config(data: dict) -> Config:
@@ -147,21 +123,21 @@ def parse_config(data: dict) -> Config:
     if not isinstance(venues_raw, dict) or not venues_raw:
         raise ValueError("config.toml 缺少 [venues.*] 多场馆结构")
     user = data.get("user") or {}
-    venues: dict[str, VenueConfig] = {}
+    venues: dict[str, Venue] = {}
     for key, block in venues_raw.items():
         if key not in VENUE_CATEGORIES:
             continue
         offset = (block.get("offset_days", 1)
                   if isinstance(block, dict) and block.get("offset_days") is not None
                   else 1)
-        venues[key] = _gym(key, block, offset_days=int(offset))
+        venues[key] = _venue(key, block, offset_days=int(offset))
     if not venues:
         raise ValueError("config.toml 中没有可用场馆")
     return Config(
-        user_id=str(user.get("id") or ""),
-        customer_id=str(user.get("customer_id") or ""),
-        customer_name=str(user.get("name") or ""),
-        customer_tel=str(user.get("tel") or ""),
+        user=User(id=str(user.get("id") or ""),
+                  customer_id=str(user.get("customer_id") or ""),
+                  name=str(user.get("name") or ""),
+                  tel=str(user.get("tel") or "")),
         venues=venues,
     )
 
@@ -283,3 +259,15 @@ def write_config(*writes: ConfigWrite, path: Path | None = None,
         return lines
 
     _update_config(apply, path, preserve_mtime=preserve_mtime)
+
+
+def carry_availability(previous: Config, current: Config) -> None:
+    """热重载时，场馆与场地 ID 都未变化的场地继续使用已有查询数据。"""
+    for key, venue in current.venues.items():
+        old = previous.venues.get(key)
+        if old is None or old.id != venue.id:
+            continue
+        for no, court in venue.courts.items():
+            old_court = old.courts.get(no)
+            if old_court is not None and old_court.id == court.id:
+                court.availability = old_court.availability

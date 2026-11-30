@@ -12,6 +12,7 @@ from server.utils.http import (
     BASE_URL, classify_order_reply, get_cffi_session, get_order_once,
     is_auth_fail, limited_get, save_order_once,
 )
+from server.structures.order import Order, ReservationTarget
 from server.structures.state import CurrentOrder, Runtime
 from server.tasks.scheduler import TaskName, job_key
 from server.structures.court import Court
@@ -31,7 +32,7 @@ class Booking:
         self.tuning = tuning
         self.fetch_token = fetch_token
         self.current_order: CurrentOrder | None = None
-        self.orders: list[dict] = []
+        self.orders: list[Order] = []
         self.orders_error = "尚未查询"
         self._orders_lock = asyncio.Lock()
 
@@ -54,9 +55,7 @@ class Booking:
         random.shuffle(pool)
         if not pool:
             return {"ok": False, "msg": f"config.toml 未配置 {gym.name} 的场地"}
-        self.runtime.schedules = {
-            key: value for key, value in self.runtime.schedules.items()
-            if key[:2] != (venue, date)}
+        gym.clear_availability(date)
         await self.runtime.bus.publish("refresh.reset", {"venue": venue, "date": date})
         state = self.runtime.state(venue)
         state.refresh_date = date
@@ -86,7 +85,7 @@ class Booking:
             started = time.monotonic()
             result = await get_order_once(
                 gym.id, gym.name, probe, date, self.runtime.token,
-                self.runtime.config.user_id)
+                self.runtime.config.user.id)
             if result.get("ok"):
                 await self.publish_refresh(venue, probe, result, date)
                 await asyncio.gather(*(
@@ -115,7 +114,7 @@ class Booking:
         try:
             query = get_order_once(
                 gym.id, gym.name, court, date, self.runtime.token,
-                self.runtime.config.user_id, quiet=quiet)
+                self.runtime.config.user.id, quiet=quiet)
             result = await asyncio.wait_for(query, timeout) if timeout else await query
         except asyncio.CancelledError:
             raise
@@ -131,30 +130,23 @@ class Booking:
     async def publish_refresh(self, venue: str, court: Court, result: dict,
                               date: str):
         gym = self.runtime.gym(venue)
-        event = {
-            "venue": venue, "gym": gym.name, "date": date,
-            "court": court.no, "name": court.name,
-            "ok": bool(result.get("ok")),
-            "ts": datetime.now().strftime("%H:%M:%S"),
-        }
         if result.get("ok"):
-            event["avail"] = result["avail"]
-            event["blocks"] = [
-                {key: value for key, value in block.items()
-                 if key not in ("customerCode", "customerTel")}
-                for block in result["blocks"]
-            ]
-            self.runtime.schedules[(venue, date, court.no)] = event
-            if len(self.runtime.schedules) > 400:
-                self.runtime.schedules.pop(next(iter(self.runtime.schedules)))
+            court.update_availability(date, result["avail"], result["blocks"])
             if result.get("rules"):
-                self.runtime.state(venue).rules = result["rules"]
-            free = [slot for slot, status in event["avail"].items() if str(status) == "1"]
+                gym.rules = result["rules"]
+            event = court.to_event(venue, gym.name, date)
+            free = court.available_slots(date)
             log.info(
                 "%s 刷新 %s：%s", gym.label, court.name,
-                "有空场（%s）" % ", ".join(sorted(free)) if free else "无空场")
+                "有空场（%s）" % ", ".join(free) if free else "无空场")
         else:
-            event["error"] = result.get("error", "查询失败")
+            court.clear_availability(date)
+            event = {
+                "venue": venue, "gym": gym.name, "date": date,
+                "court": court.no, "name": court.name,
+                "ok": False, "ts": datetime.now().strftime("%H:%M:%S"),
+                "error": result.get("error", "查询失败"),
+            }
             log.warning(
                 "%s 刷新 %s：查询失败（%s）", gym.label, court.name, event["error"])
         await self.runtime.bus.publish("refresh.result", event)
@@ -241,16 +233,9 @@ class Booking:
         court = gym.court(court_no)
         if court is None:
             return f"{gym.label} 没有场地 {court_no!r}"
-        rules = self.runtime.rules(gym.category)
-        begin, finish = rules.open_minutes()
-        start_min, end_min = hm_minutes(start), hm_minutes(end)
-        if start_min is None or end_min is None:
-            return "时段格式必须是 HH:MM"
-        if not (begin <= start_min < end_min <= finish) or start_min % rules.block or end_min % rules.block:
-            return (f"{gym.label} 可预约时段为 {hhmm(begin)}–{hhmm(finish)}，"
-                    f"按 {rules.block} 分钟为单位")
-        if end_min - start_min > rules.max_minutes:
-            return f"{gym.label} 单笔最长 {rules.max_minutes // 60} 小时"
+        invalid = gym.validate_slot(start, end)
+        if invalid:
+            return invalid
         if date < datetime.now().strftime("%Y-%m-%d"):
             return "不能预约过去的日期"
         return None
@@ -381,29 +366,16 @@ class Booking:
             await self.publish_order_result(
                 order.venue, order.court, order.date, "error", str(exc))
 
-    def _order_matches(self, order: dict, venue: str, date: str, court: Court,
-                       start: str, end: str) -> bool:
-        gym = self.runtime.config.venues.get(venue)
-        if gym is None:
-            return False
-        name = str(order.get("court") or "")
-        same_court = (str(order.get("court_id") or "") == court.id
-                      or name == court.name
-                      or name.startswith(f"{court.no}号"))
-        return (str(order.get("gym_id") or "") == gym.id
-                and order.get("date") == date and order.get("start") == start
-                and order.get("end") == end and same_court)
-
     async def _save_order(self, vid, venue: str, court: Court, date: str,
                           start: str, end: str, token: str) -> dict:
         gym = self.runtime.gym(venue)
         return await save_order_once(
             vid=vid, venue_id=gym.id, venue_name=gym.name, court=court, date=date,
             start=start, end=end, token=token,
-            user_id=self.runtime.config.user_id,
-            customer_id=self.runtime.config.customer_id,
-            customer_name=self.runtime.config.customer_name,
-            customer_tel=self.runtime.config.customer_tel,
+            user_id=self.runtime.config.user.id,
+            customer_id=self.runtime.config.user.customer_id,
+            customer_name=self.runtime.config.user.name,
+            customer_tel=self.runtime.config.user.tel,
         )
 
     async def publish_order_result(self, venue: str, court: Court, date: str,
@@ -423,13 +395,20 @@ class Booking:
     # ── orders ──────────────────────────────────────────────
     def orders_state(self):
         return {"ok": not self.orders_error, "msg": self.orders_error,
-                "orders": list(self.orders)}
+                "orders": [self._order_json(order) for order in self.orders]}
+
+    @staticmethod
+    def _order_json(order: Order) -> dict:
+        return {"id": order.id, "date": order.date,
+                "start": order.target.start, "end": order.target.end,
+                "gym_id": order.target.venue_id, "gym": order.venue_name,
+                "court": order.court_name, "court_id": order.target.court_id}
 
     def booked_dates_in(self, venue: str) -> set[str]:
         gym = self.runtime.config.venues.get(venue)
         if gym is None or self.orders_error:
             return set()
-        return {order["date"] for order in self.orders if order["gym_id"] == gym.id}
+        return {order.date for order in self.orders if order.target.venue_id == gym.id}
 
     async def _order_api(self, endpoint, *, method="GET", params=None,
                          payload=None, recover=True):
@@ -443,7 +422,7 @@ class Booking:
                     if (await self.fetch_token()).get("ok"):
                         continue
                 raise RuntimeError("未取得有效 Token")
-            query = {**(params or {}), "userid": self.runtime.config.user_id,
+            query = {**(params or {}), "userid": self.runtime.config.user.id,
                      "token": token}
             if method == "GET":
                 response = await limited_get(url, params=query, quiet=True)
@@ -480,7 +459,7 @@ class Booking:
                 and str(row.get("isDeleted")) == "0" and not row.get("cancelTime"))
 
     async def _read_orders(self):
-        rows = []
+        orders: list[Order] = []
         page = 1
         while True:
             data = await self._order_api("getOrderPageListByParam", params={
@@ -490,17 +469,20 @@ class Booking:
                 raise RuntimeError("订单列表格式异常")
             for row in data["records"]:
                 if self._active_order(row):
-                    rows.append({
-                        "id": str(row["id"]), "date": row["orderDate"][:10],
-                        "start": row["startTime"][11:16], "end": row["endTime"][11:16],
-                        "gym_id": str(row["gymId"]), "gym": row.get("gymName") or "",
-                        "court": row.get("groundName") or "",
-                        "court_id": str(row.get("groundId") or ""),
-                    })
+                    orders.append(Order(
+                        id=str(row["id"]),
+                        target=ReservationTarget(
+                            venue_id=str(row["gymId"]),
+                            court_id=str(row.get("groundId") or ""),
+                            start=row["startTime"][11:16],
+                            end=row["endTime"][11:16]),
+                        date=row["orderDate"][:10],
+                        venue_name=row.get("gymName") or "",
+                        court_name=row.get("groundName") or ""))
             if page >= int(data["pages"]):
                 break
             page += 1
-        self.orders = sorted(rows, key=lambda order: (order["date"], order["start"]))
+        self.orders = sorted(orders, key=lambda order: (order.date, order.target.start))
         self.orders_error = ""
 
     def _settle_from_orders(self) -> CurrentOrder | None:
@@ -509,9 +491,8 @@ class Booking:
             return None
         if order.venue not in self.runtime.config.venues:
             created = any(
-                (row.get("date"), row.get("start"), row.get("end")) ==
-                (order.date, order.start, order.end)
-                and str(row.get("court") or "") == order.court.name
+                row.date == order.date and row.target.start == order.start
+                and row.target.end == order.end and row.court_name == order.court.name
                 for row in self.orders)
             status = "created" if created else "none"
             order.result = status
@@ -521,8 +502,11 @@ class Booking:
                 order.venue, "成功" if created else "未产生")
             self._apply_order_result(order, status)
             return order
-        if any(self._order_matches(row, order.venue, order.date, order.court,
-                                   order.start, order.end) for row in self.orders):
+        gym = self.runtime.config.venues.get(order.venue)
+        target = ReservationTarget(venue_id=gym.id, court_id=order.court.id,
+                                   start=order.start, end=order.end)
+        if any(row.matches(target, order.date, order.court.name)
+               for row in self.orders):
             status = "created"
         else:
             now = datetime.now()
@@ -590,7 +574,7 @@ class Booking:
         async with self._orders_lock:
             try:
                 await self._read_orders()
-                order = next((row for row in self.orders if row["id"] == order_id), None)
+                order = next((row for row in self.orders if row.id == order_id), None)
                 if not order:
                     raise RuntimeError("该订单已不存在或不可取消")
                 detail = await self._order_api(
@@ -602,7 +586,7 @@ class Booking:
                 payload = {
                     **detail, "status": 6,
                     "appointmentTime":
-                        f"{order['date'].replace('-', '/')} {order['start']}-{order['end']}",
+                        f"{order.date.replace('-', '/')} {order.target.start}-{order.target.end}",
                 }
                 await self._order_api(
                     "operatOrder", method="POST", payload=payload, recover=False)

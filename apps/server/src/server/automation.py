@@ -37,7 +37,9 @@ class Automation:
             return {"ok": False, "msg": "未配置 token"}
         if self.runtime.jobs.running(job_key(venue, TaskName.AUTO)):
             return {"ok": False, "msg": f"{gym.label} 自动模式已在运行"}
-        court = gym.court(gym.auto.court_no) if gym.auto.court_no else None
+        target = gym.auto.target if gym.auto else None
+        court = next((c for c in gym.courts.values()
+                      if target and c.id == target.court_id), None)
         if court is None:
             return {"ok": False,
                     "msg": f"{gym.label} 请选择一个目标场地（court_no）后再启动"}
@@ -46,8 +48,8 @@ class Automation:
         state.auto.msg = "初始化"
         state.auto.applied = []
         state.auto.plan = AutoPlan(
-            venue=venue, gym=gym, date=self.runtime.target_date(venue),
-            court=court, config=gym.auto)
+            venue=venue, venue_obj=gym, date=gym.target_date(),
+            court=court, auto=gym.auto)
         self.runtime.jobs.start(job_key(venue, TaskName.AUTO), self._auto_loop(venue))
         return {"ok": True}
 
@@ -63,16 +65,16 @@ class Automation:
         state = self.runtime.state(venue)
         plan = state.auto.plan
         assert plan is not None
-        gym, court, date = plan.gym, plan.court, plan.date
+        gym, court, date = plan.venue_obj, plan.court, plan.date
         tag = gym.label
 
         def record(entry: dict) -> None:
             state.auto.applied.append(entry)
 
         try:
-            slot_start = plan.config.slot_start
-            slot_end = plan.config.slot_end
-            save_dt = self._parse_hms(plan.config.save_order_at)
+            slot_start = plan.auto.target.start
+            slot_end = plan.auto.target.end
+            save_dt = self._parse_hms(plan.auto.trigger_at)
 
             if datetime.now() < save_dt:
                 lead = max(0, int(self.tuning.token_refresh_lead_sec))
@@ -177,17 +179,16 @@ class Automation:
                 if (d := now.date() + timedelta(days=i)).weekday() in (1, 3)]
 
     @staticmethod
-    def _leak_slot(date: str, avail: dict, now: datetime | None = None):
+    def _leak_slot(date: str, court, now: datetime | None = None):
         now = now or datetime.now()
         for minute in range(18 * 60, 20 * 60 + 1, 30):
             start = f"{minute // 60:02d}:{minute % 60:02d}"
             dt = datetime.fromisoformat(f"{date}T{start}")
             if dt <= now:
                 continue
-            slots = [(dt + timedelta(minutes=30 * i)).strftime("%H:%M")
-                     for i in range(4)]
-            if all(str(avail.get(slot)) == "1" for slot in slots):
-                return start, (dt + timedelta(hours=2)).strftime("%H:%M")
+            end = (dt + timedelta(hours=2)).strftime("%H:%M")
+            if court.available(date, start, end, 30):
+                return start, end
         return None
 
     def _leak_paused(self, now: datetime | None = None) -> bool:
@@ -327,7 +328,7 @@ class Automation:
                                     else f"Token 恢复失败：{token_result['msg']}")
                             delay = 30
                             break
-                        slot = self._leak_slot(date, result.get("avail", {}))
+                        slot = self._leak_slot(date, court)
                         if slot:
                             if self.booking.reserve_inflight:
                                 state.leak_msg = (

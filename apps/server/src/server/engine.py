@@ -9,7 +9,7 @@ import random
 import threading
 import time
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
@@ -277,6 +277,7 @@ class Engine:
             self.config_error = f"config.toml 读取/解析失败: {exc}"
             log.warning("config.toml 读取/解析失败: %s", exc)
             return False
+        config.carry_availability(self.runtime.config, parsed)
         self.runtime.config = parsed
         file_token = str((data.get("order") or {}).get("token", "") or "")
         if file_token and file_token != self.credentials.token:
@@ -292,12 +293,12 @@ class Engine:
             venues[key] = {
                 "category": key, "id": gym.id, "name": gym.name, "icon": gym.icon,
                 "offset_days": gym.offset_days,
-                "target_date": self.runtime.target_date(key),
+                "target_date": gym.target_date(),
                 "supports_leak": gym.supports_leak,
-                "courts": {court.no: court.name for court in gym.courts},
-                "auto": asdict(gym.auto),
-                "rules": self.runtime.rules(key).to_dict(),
-                "rules_known": self.runtime.state(key).rules is not None,
+                "courts": {no: court.name for no, court in gym.courts.items()},
+                "auto": self._auto_json(gym),
+                "rules": gym.booking_rules().to_dict(),
+                "rules_known": gym.rules is not None,
             }
         return {
             "order": {"token_set": bool(self.runtime.token)},
@@ -307,6 +308,19 @@ class Engine:
             "default_venue": self.runtime.config.primary,
             "error": self.config_error,
         }
+
+    @staticmethod
+    def _auto_json(venue) -> dict:
+        if venue.auto is None:
+            return {"slot_start": "", "slot_end": "", "save_order_at": "",
+                    "court_no": "", "daily_restart": False}
+        court_no = next((no for no, court in venue.courts.items()
+                         if court.id == venue.auto.target.court_id), "")
+        return {"slot_start": venue.auto.target.start,
+                "slot_end": venue.auto.target.end,
+                "save_order_at": venue.auto.trigger_at,
+                "court_no": court_no,
+                "daily_restart": venue.auto.daily_restart}
 
     def job_states(self):
         return {"venues": {key: self.venue_jobs(key)
@@ -324,7 +338,7 @@ class Engine:
         return {
             "config": self.public_config(),
             "jobs": self.job_states(),
-            "courts": list(self.runtime.schedules.values()),
+            "courts": self.court_events(),
             "logs": get_logs(),
             "leak_found": {key: state.leak_found
                            for key, state in self.runtime.states.items()
@@ -332,6 +346,14 @@ class Engine:
             "orders": self.booking.orders_state(),
             "order": self.booking.order_state(),
         }
+
+    def court_events(self) -> list[dict]:
+        events = []
+        for key, gym in self.runtime.config.venues.items():
+            for court in gym.courts.values():
+                for date in court.availability:
+                    events.append(court.to_event(key, gym.name, date))
+        return events
 
     def update_offset_days(self, venue: str, offset: int) -> None:
         offset = max(0, min(2, int(offset)))
@@ -357,7 +379,7 @@ class Engine:
         gym = self.runtime.gym(venue)
         if not self._check_hms(save_order_at.strip()):
             raise ValueError("触发时刻格式应为 HH:MM:SS")
-        if court_no and court_no not in {court.no for court in gym.courts}:
+        if court_no and court_no not in gym.courts:
             raise ValueError(f"[{gym.name}] 非法场地号 {court_no!r}，请选择一个已配置的场地")
         start, end = hm_minutes(slot_start.strip()), hm_minutes(slot_end.strip())
         if start is None or end is None or start >= end:

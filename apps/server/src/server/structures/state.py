@@ -1,32 +1,24 @@
-"""运行期共享状态：任务表、自动/检漏计划、当前订单、场地视图与事件总线。
-
-    本模块只描述运行期事实，不做文件或网络 I/O；配置类型在 structures.layout。
-"""
+"""运行期状态：任务运行状态、当前订单、事件总线与共享运行对象。"""
 from __future__ import annotations
 
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
-from typing import Any
+from datetime import datetime
 
-from server.structures.court import BookingRules, Court
-from server.structures.config import DEFAULT_SLOTS, Config, VenueConfig
-from server.tasks.scheduler import JobKey, Jobs
-from server.utils.timefmt import hm_minutes
-
-
-
-from server.utils.timefmt import _positive, hhmm, hm_minutes, norm_hm
+from server.structures.config import Config
+from server.structures.court import Court
+from server.structures.venue import Venue
+from server.tasks.scheduler import Jobs
 
 
 @dataclass(frozen=True)
 class AutoPlan:
     venue: str
-    gym: VenueConfig
+    venue_obj: Venue
     date: str
     court: Court
-    config: AutoConfig
+    auto: object
 
 
 @dataclass
@@ -62,7 +54,6 @@ class VenueState:
     leak_scanning: bool = False
     leak_found: dict | None = None
     leak_cursor: int = 0
-    rules: BookingRules | None = None
 
 
 class EventBus:
@@ -96,35 +87,23 @@ class EventBus:
 
 @dataclass
 class Runtime:
-    """The small set of state shared by Engine, Booking and Automation."""
+    """Engine、Booking 与 Automation 共享的运行态。"""
 
     config: Config = field(default_factory=Config)
     token: str = ""
     bus: EventBus = field(default_factory=EventBus)
     jobs: Jobs = field(default_factory=Jobs)
     states: dict[str, VenueState] = field(default_factory=dict)
-    schedules: dict[tuple[str, str, str], dict] = field(default_factory=dict)
 
-    def gym(self, venue: str | None = None) -> VenueConfig:
+    def gym(self, venue: str | None = None) -> Venue:
         return self.config.gym(venue or self.config.primary)
 
     def state(self, venue: str) -> VenueState:
         return self.states.setdefault(venue, VenueState())
 
     def target_date(self, venue: str | None = None) -> str:
-        gym = self.gym(venue)
-        return (datetime.now() + timedelta(days=gym.offset_days)).strftime("%Y-%m-%d")
+        return self.gym(venue).target_date()
 
     def venue_label(self, venue: str) -> str:
         gym = self.config.venues.get(venue)
         return gym.label if gym else f"[{venue}]"
-
-    def rules(self, venue: str) -> BookingRules:
-        rules = self.state(venue).rules
-        if rules is not None:
-            return rules
-        gym = self.config.venues.get(venue)
-        start, end = ((gym.auto.slot_start, gym.auto.slot_end) if gym
-                      else DEFAULT_SLOTS.get(venue, ("08:00", "22:00")))
-        begin, finish = hm_minutes(start) or 0, hm_minutes(end) or 24 * 60
-        return BookingRules(grid=tuple(range(begin, finish + 1, 30)))
