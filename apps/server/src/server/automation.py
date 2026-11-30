@@ -326,7 +326,12 @@ class Automation:
                             continue
                         result = await self.booking.query_court(
                             venue, court, date, budget, quiet=True)
-                        apply_refresh(gym, court, result, date)
+                        live = apply_refresh(
+                            self.runtime, venue, court.id, court.no, result, date)
+                        if live is None:
+                            state.msg = "场地配置已变化，查询结果已丢弃"
+                            break
+                        court = live
                         if self._leak_paused():
                             break
                         if not result.get("ok"):

@@ -29,12 +29,12 @@ class Config:
     """用户配置的唯一权威；config.toml 是唯一的持久化来源。"""
 
     user: User = field(default_factory=User)
-    venues: dict[str, AutoConfig] = field(default_factory=dict)
+    auto_configs: dict[str, AutoConfig] = field(default_factory=dict)
     offset_days: dict[str, int] = field(default_factory=dict)
 
     def auto(self, key: str) -> AutoConfig:
         try:
-            return self.venues[key]
+            return self.auto_configs[key]
         except KeyError:
             raise KeyError(f"未知场馆 {key!r}") from None
 

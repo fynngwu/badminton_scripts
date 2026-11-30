@@ -2,8 +2,8 @@
 
     python diagnostics.py
 
-    Prints runtime state, mitm status, suspicious log lines and recent stage
-    timings. It never uploads anything and never prints the token value.
+    Prints runtime state, collector connection status, suspicious log lines and
+    recent stage timings. It never uploads anything and never prints the token value.
 """
 from __future__ import annotations
 
@@ -80,11 +80,15 @@ def _runtime() -> dict:
     }
 
 
-def _mitm() -> dict:
-    state = engine.mitm_state()
-    return {"port": state.get("port"), "listening": bool(state.get("port_listening")),
-            "alive": bool(state.get("proc_alive")),
-            "upstream": bool(state.get("upstream"))}
+def _collector() -> dict:
+    state = engine.link.state()
+    return {
+        "connected": bool(state.get("connected")),
+        "device": state.get("device") or "未连接",
+        "token_set": bool(state.get("token_set")),
+        "token_preview": state.get("token_preview") or "",
+        "issued_at": state.get("issued_at") or "",
+    }
 
 
 def _parse_line(raw: str):
@@ -150,8 +154,8 @@ def _table(rows: list[tuple]) -> list[str]:
 
 
 def render(report: dict) -> str:
-    env, runtime, mitm, logs = (report["env"], report["runtime"],
-                                report["mitm"], report["logs"])
+    env, runtime, collector, logs = (report["env"], report["runtime"],
+                                     report["collector"], report["logs"])
     lines = [
         f"# [诊断] {report['created_at']}", "",
         "> 本地快照；不含 config.toml 全文、Token 值或请求体。", "",
@@ -170,10 +174,12 @@ def render(report: dict) -> str:
         ("未确认订单", "有" if runtime["unconfirmed"] else "无"),
         ("在途订单", runtime["order"]), ("Token 已配置", "是" if runtime["token_set"] else "否"),
         ("已缓存场地", runtime["courts"]),
-    ]), "", "## mitm", "",
-        f"端口 {mitm['port']} · 监听 {'是' if mitm['listening'] else '否'} · "
-        f"进程 {'存活' if mitm['alive'] else '未运行'} · "
-        f"upstream {'已配置' if mitm['upstream'] else '无'}",
+    ]), "", "## 采集端", "",
+        f"连接 {'是' if collector['connected'] else '否'} · "
+        f"设备 {collector['device']} · "
+        f"Token {'已配置' if collector['token_set'] else '未配置'}"
+        f"（{collector['token_preview'] or '无'}） · "
+        f"签发时间 {collector['issued_at'] or '无'}",
         "", f"## 最近 {LOG_WINDOW_MIN} 分钟日志", ""]
     if logs["lines"]:
         dropped = f"，更早的 {logs['dropped']} 行已省略" if logs["dropped"] else ""
@@ -186,7 +192,7 @@ def render(report: dict) -> str:
 def main() -> int:
     now = datetime.now()
     print(render({"created_at": now.strftime("%Y-%m-%d %H:%M:%S"),
-                  "env": _env(), "runtime": _runtime(), "mitm": _mitm(),
+                  "env": _env(), "runtime": _runtime(), "collector": _collector(),
                   "logs": _logs(now)}))
     return 0
 

@@ -94,7 +94,7 @@ def parse_config(data: dict) -> tuple[Config, dict[str, Venue]]:
         venue_id = str(block.get("id") or defaults["id"])
         courts = _courts(block.get("courts"), category=key)
         config.offset_days[key] = offset
-        config.venues[key] = _auto(key, block.get("auto"), courts, venue_id)
+        config.auto_configs[key] = _auto(key, block.get("auto"), courts, venue_id)
         venues[key] = Venue(
             category=key, id=venue_id,
             name=str(block.get("name") or defaults["name"]),

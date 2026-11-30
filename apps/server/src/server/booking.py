@@ -24,14 +24,25 @@ from server.utils.timefmt import format_stamp
 log = logging.getLogger("court")
 
 
-def apply_refresh(venue: Venue, court: Court, result: dict, date: str) -> None:
-    """只落地本次查询结果；失败即清空该日期，业务判断不读旧数据。"""
+def apply_refresh(runtime: Runtime, venue_key: str, court_id: str,
+                  court_no: str, result: dict, date: str) -> Court | None:
+    """把查询结果落地到当前场馆的当前场地。
+
+    查询期间配置可能热重载；只有场馆 ID 与场地 ID 都未变化时才写结果，
+    避免过期查询污染新场地数据。返回落地到的当前 Court，过期时返回 None。
+    """
+    gym = runtime.venues.get(venue_key)
+    court = gym.court(court_no) if gym else None
+    if gym is None or court is None or gym.id != result.get("venue_id") \
+            or court.id != result.get("court_id"):
+        return None
     if not result.get("ok"):
         court.clear(date)
-        return
+        return court
     court.update(date, result["avail"], result["blocks"])
     if result.get("rules"):
-        venue.rules = result["rules"]
+        gym.rules = result["rules"]
+    return court
 
 
 class Booking:
@@ -92,10 +103,20 @@ class Booking:
                           timeout: float | None = None, *, publish: bool = True,
                           quiet: bool = False):
         result = await self.query_court(venue, court, date, timeout, quiet=quiet)
-        apply_refresh(self.runtime.venue(venue), court, result, date)
+        live = apply_refresh(
+            self.runtime, venue, court.id, court.no, result, date)
+        if live is None:
+            if publish:
+                await self.publish_refresh_error(
+                    venue, court, date, "场地配置已变化，查询结果已丢弃")
+            return court, result
         if publish:
-            await self.publish_refresh(venue, court, date)
-        return court, result
+            if result.get("ok"):
+                await self.publish_refresh(venue, live, date)
+            else:
+                await self.publish_refresh_error(
+                    venue, live, date, str(result.get("error") or "查询失败"))
+        return live, result
 
     async def query_court(self, venue: str, court: Court, date: str,
                           timeout: float | None = None, *,
@@ -105,13 +126,17 @@ class Booking:
             query = get_order_once(
                 gym.id, gym.name, court.id, court.name, date,
                 self.runtime.token, self.runtime.config.user.id, quiet=quiet)
-            return await asyncio.wait_for(query, timeout) if timeout else await query
+            result = await asyncio.wait_for(query, timeout) if timeout else await query
+            result["venue_id"] = gym.id
+            result["court_id"] = court.id
+            return result
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             if not quiet:
                 log.warning("%s 刷新 %s 失败: %s", gym.label, court.name, exc)
-            return {"ok": False, "error": str(exc)}
+            return {"ok": False, "error": str(exc),
+                    "venue_id": gym.id, "court_id": court.id}
 
     async def probe_then_refresh(self, venue: str, date: str) -> None:
         gym = self.runtime.venue(venue)
@@ -128,11 +153,15 @@ class Booking:
             result = await get_order_once(
                 gym.id, gym.name, probe.id, probe.name, date,
                 self.runtime.token, self.runtime.config.user.id)
+            result["venue_id"] = gym.id
+            result["court_id"] = probe.id
             if result.get("ok"):
-                apply_refresh(gym, probe, result, date)
-                await self.publish_refresh(venue, probe, date)
-                await asyncio.gather(*(
-                    self.refresh_one(venue, court, date) for court in rest))
+                live = apply_refresh(
+                    self.runtime, venue, probe.id, probe.no, result, date)
+                if live is not None:
+                    await self.publish_refresh(venue, live, date)
+                    await asyncio.gather(*(
+                        self.refresh_one(venue, court, date) for court in rest))
                 return
             elapsed_ms = (time.monotonic() - started) * 1000
             log.warning(
