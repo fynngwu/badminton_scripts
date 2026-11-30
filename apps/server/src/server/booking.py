@@ -21,6 +21,16 @@ from server.utils.timefmt import format_stamp, hhmm, hm_minutes
 log = logging.getLogger("court")
 
 
+def apply_refresh(gym, court: Court, result: dict, date: str) -> None:
+    """把一次查询结果写入场地，业务判断与前端事件都以它为准。"""
+    if not result.get("ok"):
+        court.clear_availability(date)
+        return
+    court.update_availability(date, result["avail"], result["blocks"])
+    if result.get("rules"):
+        gym.rules = result["rules"]
+
+
 class Booking:
     """Owns refresh cache, the single current order and the order list."""
 
@@ -51,7 +61,7 @@ class Booking:
             return {"ok": False, "msg": "未配置 token"}
         if self.runtime.jobs.running(job_key(venue, TaskName.REFRESH)):
             return {"ok": True}
-        pool = list(gym.courts)
+        pool = list(gym.courts.values())
         random.shuffle(pool)
         if not pool:
             return {"ok": False, "msg": f"config.toml 未配置 {gym.name} 的场地"}
@@ -68,15 +78,40 @@ class Booking:
 
     async def _refresh_task(self, venue: str, pool: list[Court], date: str):
         try:
-            await self._refresh_probe_then_fanout(
-                self.runtime.gym(venue), venue, pool, date)
+            await self.probe_then_refresh(venue, pool, date)
         finally:
             await self.runtime.bus.publish("refresh.done", {
                 "venue": venue, "date": date,
                 "ts": datetime.now().strftime("%H:%M:%S")})
 
-    async def _refresh_probe_then_fanout(self, gym, venue: str,
-                                         pool: list[Court], date: str):
+    async def refresh_one(self, venue: str, court: Court, date: str,
+                          timeout: float | None = None, *, publish: bool = True,
+                          quiet: bool = False):
+        result = await self.query_court(venue, court, date, timeout, quiet=quiet)
+        apply_refresh(self.runtime.gym(venue), court, result, date)
+        if publish:
+            await self.publish_refresh(venue, court, date)
+        return court, result
+
+    async def query_court(self, venue: str, court: Court, date: str,
+                          timeout: float | None = None, *,
+                          quiet: bool = False) -> dict:
+        gym = self.runtime.gym(venue)
+        try:
+            query = get_order_once(
+                gym.id, gym.name, court, date, self.runtime.token,
+                self.runtime.config.user.id, quiet=quiet)
+            return await asyncio.wait_for(query, timeout) if timeout else await query
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not quiet:
+                log.warning("%s 刷新 %s 失败: %s", gym.label, court.name, exc)
+            return {"ok": False, "error": str(exc)}
+
+    async def probe_then_refresh(self, venue: str, pool: list[Court],
+                                 date: str) -> None:
+        gym = self.runtime.gym(venue)
         probe, rest = pool[0], pool[1:]
         max_tries = max(1, int(self.tuning.probe_max_tries))
         backoff = max(0.0, float(self.tuning.probe_backoff))
@@ -87,9 +122,10 @@ class Booking:
                 gym.id, gym.name, probe, date, self.runtime.token,
                 self.runtime.config.user.id)
             if result.get("ok"):
-                await self.publish_refresh(venue, probe, result, date)
+                apply_refresh(gym, probe, result, date)
+                await self.publish_refresh(venue, probe, date)
                 await asyncio.gather(*(
-                    self.refresh_one(gym, venue, court, date) for court in rest))
+                    self.refresh_one(venue, court, date) for court in rest))
                 return
             elapsed_ms = (time.monotonic() - started) * 1000
             log.warning(
@@ -105,51 +141,28 @@ class Booking:
         log.warning(
             "%s 探测 %s %d 次全部失败，放弃本次刷新",
             gym.label, probe.name, max_tries)
-        await self.publish_refresh(venue, probe, {
-            "ok": False, "error": f"探测 {max_tries} 次全部失败"}, date)
+        await self.publish_refresh_error(venue, probe, date,
+                                         f"探测 {max_tries} 次全部失败")
 
-    async def refresh_one(self, gym, venue: str, court: Court, date: str,
-                          timeout: float | None = None, *, publish: bool = True,
-                          quiet: bool = False):
-        try:
-            query = get_order_once(
-                gym.id, gym.name, court, date, self.runtime.token,
-                self.runtime.config.user.id, quiet=quiet)
-            result = await asyncio.wait_for(query, timeout) if timeout else await query
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if not quiet:
-                log.warning(
-                    "%s 刷新 %s 失败: %s", gym.label, court.name, exc)
-            result = {"ok": False, "error": str(exc)}
-        if publish:
-            await self.publish_refresh(venue, court, result, date)
-        return court, result
-
-    async def publish_refresh(self, venue: str, court: Court, result: dict,
-                              date: str):
+    async def publish_refresh(self, venue: str, court: Court, date: str) -> None:
         gym = self.runtime.gym(venue)
-        if result.get("ok"):
-            court.update_availability(date, result["avail"], result["blocks"])
-            if result.get("rules"):
-                gym.rules = result["rules"]
-            event = court.to_event(venue, gym.name, date)
-            free = court.available_slots(date)
-            log.info(
-                "%s 刷新 %s：%s", gym.label, court.name,
-                "有空场（%s）" % ", ".join(free) if free else "无空场")
-        else:
-            court.clear_availability(date)
-            event = {
-                "venue": venue, "gym": gym.name, "date": date,
-                "court": court.no, "name": court.name,
-                "ok": False, "ts": datetime.now().strftime("%H:%M:%S"),
-                "error": result.get("error", "查询失败"),
-            }
-            log.warning(
-                "%s 刷新 %s：查询失败（%s）", gym.label, court.name, event["error"])
+        event = court.to_event(venue, gym.name, date)
+        free = court.available_slots(date)
+        log.info(
+            "%s 刷新 %s：%s", gym.label, court.name,
+            "有空场（%s）" % ", ".join(free) if free else "无空场")
         await self.runtime.bus.publish("refresh.result", event)
+
+    async def publish_refresh_error(self, venue: str, court: Court, date: str,
+                                    error: str) -> None:
+        gym = self.runtime.gym(venue)
+        await self.runtime.bus.publish("refresh.result", {
+            "venue": venue, "gym": gym.name, "date": date,
+            "court": court.no, "name": court.name,
+            "ok": False, "ts": datetime.now().strftime("%H:%M:%S"),
+            "error": error,
+        })
+        log.warning("%s 刷新 %s：查询失败（%s）", gym.label, court.name, error)
 
     # ── manual booking ───────────────────────────────────────
     @property
@@ -503,9 +516,10 @@ class Booking:
             self._apply_order_result(order, status)
             return order
         gym = self.runtime.config.venues.get(order.venue)
-        target = ReservationTarget(venue_id=gym.id, court_id=order.court.id,
-                                   start=order.start, end=order.end)
-        if any(row.matches(target, order.date, order.court.name)
+        court_id = gym.court(order.court.no).id if gym else ""
+        if any(row.matches(order.date, order.court.name, start=order.start,
+                           end=order.end, venue_id=gym.id if gym else "",
+                           court_id=court_id)
                for row in self.orders):
             status = "created"
         else:

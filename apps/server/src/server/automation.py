@@ -5,6 +5,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta
 
+from server.booking import apply_refresh
 from server.structures.state import AutoPlan, Runtime
 from server.tasks.scheduler import TaskName, job_key
 from server.utils.timefmt import format_stamp
@@ -179,7 +180,8 @@ class Automation:
                 if (d := now.date() + timedelta(days=i)).weekday() in (1, 3)]
 
     @staticmethod
-    def _leak_slot(date: str, court, now: datetime | None = None):
+    def _leak_slot(date: str, court, block: int,
+                   now: datetime | None = None):
         now = now or datetime.now()
         for minute in range(18 * 60, 20 * 60 + 1, 30):
             start = f"{minute // 60:02d}:{minute % 60:02d}"
@@ -187,7 +189,7 @@ class Automation:
             if dt <= now:
                 continue
             end = (dt + timedelta(hours=2)).strftime("%H:%M")
-            if court.available(date, start, end, 30):
+            if court.available(date, start, end, block):
                 return start, end
         return None
 
@@ -235,7 +237,6 @@ class Automation:
             await self.runtime.bus.publish("leak.found", state.leak_found)
 
     async def _leak_loop(self, venue: str):
-        gym = self.runtime.gym(venue)
         state = self.runtime.state(venue)
         paused = False
         try:
@@ -247,12 +248,14 @@ class Automation:
                     state.leak_msg = (f"每日暂停 {self.tuning.leak_pause_start}–"
                                       f"{self.tuning.leak_pause_end}")
                     if not paused:
-                        log.info("%s 检漏: %s", gym.label, state.leak_msg)
+                        log.info("%s 检漏: %s", self.runtime.gym(venue).label,
+                                 state.leak_msg)
                     paused = True
                     await asyncio.sleep(self.tuning.leak_interval)
                     continue
                 if paused:
-                    log.info("%s 检漏: 每日暂停结束，恢复检查", gym.label)
+                    log.info("%s 检漏: 每日暂停结束，恢复检查",
+                             self.runtime.gym(venue).label)
                     paused = False
                 orders = None
                 current = self.booking.current_order
@@ -268,11 +271,12 @@ class Automation:
                         if status == "created":
                             return
                         state.leak_msg = "上一笔订单已确认未产生，恢复检查"
-                        log.info("%s 检漏复核：确认未产生订单，恢复检查", gym.label)
+                        log.info("%s 检漏复核：确认未产生订单，恢复检查",
+                                 self.runtime.gym(venue).label)
                     else:
                         state.leak_msg = "其他模式未确认订单已核对，恢复检查"
                         log.info("%s 检漏复核：其他模式订单核对完成（%s）",
-                                 gym.label, status)
+                                 self.runtime.gym(venue).label, status)
 
                 dates = [d for d in self._leak_dates(now)
                          if datetime.fromisoformat(d + "T20:00") > now]
@@ -305,21 +309,23 @@ class Automation:
                 state.leak_scanning = True
                 delay = self.tuning.leak_interval
                 try:
-                    for court in list(gym.courts)[:10]:
+                    for court in list(self.runtime.gym(venue).courts.values())[:10]:
                         if self.booking.reserve_inflight:
                             break
                         budget = self._leak_query_budget(datetime.now())
                         if budget < 4.0:
                             break
-                        _, result = await self.booking.refresh_one(
-                            gym, venue, court, date, timeout=budget,
-                            publish=False, quiet=True)
+                        result = await self.booking.query_court(
+                            venue, court, date, budget, quiet=True)
+                        apply_refresh(self.runtime.gym(venue), court, result, date)
                         if self._leak_paused():
                             break
                         if not result.get("ok"):
                             state.leak_msg = (
                                 f"查询失败，等待重试：{result.get('error', '未知错误')}")
-                            log.warning("%s 检漏 %s %s", gym.label, date, state.leak_msg)
+                            log.warning("%s 检漏 %s %s",
+                                        self.runtime.gym(venue).label, date,
+                                        state.leak_msg)
                             if result.get("auth_fail") or "鉴权失败" in str(result.get("error", "")):
                                 state.leak_msg = "鉴权失败，正在自动获取 Token"
                                 token_result = await self.fetch_token()
@@ -328,13 +334,15 @@ class Automation:
                                     else f"Token 恢复失败：{token_result['msg']}")
                             delay = 30
                             break
-                        slot = self._leak_slot(date, court)
+                        slot = self._leak_slot(
+                            date, court, self.runtime.gym(venue).booking_rules().block)
                         if slot:
                             if self.booking.reserve_inflight:
                                 state.leak_msg = (
                                     f"发现 {date} {court.name} {slot[0]}-{slot[1]}，"
                                     f"但已有下单任务，本轮不重复提交")
-                                log.info("%s 检漏: %s", gym.label, state.leak_msg)
+                                log.info("%s 检漏: %s", self.runtime.gym(venue).label,
+                                         state.leak_msg)
                                 break
                             start, end = slot
                             record = {
@@ -347,7 +355,8 @@ class Automation:
                             state.leak_msg = (
                                 f"发现 {date} {court.name} {start}-{end}，正在自动预约")
                             log.info("%s 检漏发现：%s %s %s-%s",
-                                     gym.label, date, court.name, start, end)
+                                     self.runtime.gym(venue).label, date,
+                                     court.name, start, end)
                             order = self.booking.begin_order(
                                 "leak", venue, court, date, start, end, record)
                             if order is None:
@@ -357,7 +366,8 @@ class Automation:
                                 await self.runtime.bus.publish("leak.found", record)
                                 break
                             state.leak_found = record
-                            log.info("%s 检漏下单：%s", gym.label, court.name)
+                            log.info("%s 检漏下单：%s",
+                                     self.runtime.gym(venue).label, court.name)
                             kind, msg, outcome = await self.booking.place_order(
                                 order, announce=True)
                             record.update(result=kind, msg=msg)
@@ -374,7 +384,7 @@ class Automation:
                             else:
                                 state.leak_msg = f"预约未成功，继续检漏：{msg}"
                             log.warning("%s 检漏预约失败：%s，耗时%dms：%s",
-                                        gym.label, court.name,
+                                        self.runtime.gym(venue).label, court.name,
                                         record.get("elapsed_ms", 0), msg)
                             break
                     else:
@@ -391,7 +401,7 @@ class Automation:
             raise
         except Exception as exc:
             state.leak_msg = f"检漏异常：{exc}"
-            log.exception("%s 检漏异常", gym.label)
+            log.exception("%s 检漏异常", self.runtime.gym(venue).label)
 
     @staticmethod
     def _parse_hms(text: str) -> datetime:

@@ -14,17 +14,10 @@ from pathlib import Path
 from server.structures.court import Court
 from server.structures.order import ReservationTarget
 from server.structures.user import User
-from server.structures.venue import Venue
+from server.structures.venue import AutoConfig, Venue
 
 
 DEFAULT_SLOTS = {"badminton": ("19:30", "21:30"), "tennis": ("13:00", "14:30")}
-
-
-@dataclass(frozen=True)
-class AutoConfig:
-    target: ReservationTarget
-    trigger_at: str = "20:00:04"
-    daily_restart: bool = True
 
 
 @dataclass
@@ -267,6 +260,7 @@ def carry_availability(previous: Config, current: Config) -> None:
         old = previous.venues.get(key)
         if old is None or old.id != venue.id:
             continue
+        venue.rules = old.rules
         for no, court in venue.courts.items():
             old_court = old.courts.get(no)
             if old_court is not None and old_court.id == court.id:

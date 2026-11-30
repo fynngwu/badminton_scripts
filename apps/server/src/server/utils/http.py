@@ -174,8 +174,6 @@ async def get_order_once(venue_id: str, venue_name: str, court: Court, date: str
             blocks.append({
                 "time": start, "endTime": end, "status": block.get("status"),
                 "customerName": block.get("customerName"),
-                "customerCode": block.get("customerCode"),
-                "customerTel": block.get("customerTel"),
                 "type": block.get("type"),
             })
     blocks.sort(key=lambda block: block["time"])

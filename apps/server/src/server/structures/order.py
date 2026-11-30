@@ -37,13 +37,13 @@ class Order:
     venue_name: str
     court_name: str
 
-    def matches(self, target: ReservationTarget, date: str,
-                court_name: str = "") -> bool:
-        """服务端可能不返回 groundId，此时按场地名称回退。"""
-        if self.date != date or self.target.venue_id != target.venue_id:
+    def matches(self, date: str, court_name: str, *, start: str, end: str,
+                venue_id: str, court_id: str) -> bool:
+        """服务端返回 groundId 时只按 ID 匹配；只有缺少 ID 时才回退到场地名称。"""
+        if self.date != date or self.target.venue_id != venue_id:
             return False
-        if self.target.start != target.start or self.target.end != target.end:
+        if self.target.start != start or self.target.end != end:
             return False
-        if self.target.court_id and self.target.court_id == target.court_id:
-            return True
+        if court_id:
+            return self.target.court_id == court_id
         return bool(court_name) and self.court_name == court_name

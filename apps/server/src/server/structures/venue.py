@@ -1,4 +1,4 @@
-"""场馆及其场地。
+"""场馆、全自动配置及其场地。
 
     Venue 由配置决定，courts 以场地编号为键；场地自身的查询数据在 Court 里。
 """
@@ -8,7 +8,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from server.structures.court import BookingRules, Court
+from server.structures.order import ReservationTarget
 from server.utils.timefmt import hhmm, hm_minutes
+
+
+@dataclass(frozen=True)
+class AutoConfig:
+    target: ReservationTarget
+    trigger_at: str = "20:00:04"
+    daily_restart: bool = True
 
 
 @dataclass
@@ -20,7 +28,7 @@ class Venue:
     offset_days: int
     courts: dict[str, Court] = field(default_factory=dict)
     rules: BookingRules | None = None
-    auto: "AutoConfig | None" = None
+    auto: AutoConfig | None = None
 
     @property
     def label(self) -> str:

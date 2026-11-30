@@ -106,8 +106,9 @@ async def set_config(d: ConfigIn):
             venue = _venue_or_404(d.venue)
             auto = engine.runtime.gym(venue).auto
             await engine.update_auto_config(
-                venue, d.slot_start or auto.slot_start, d.slot_end or auto.slot_end,
-                d.save_order_at or auto.save_order_at,
+                venue, d.slot_start or auto.target.start,
+                d.slot_end or auto.target.end,
+                d.save_order_at or auto.trigger_at,
                 d.court_no if d.court_no is not None else None,
                 d.daily_restart)
         await engine.apply_config_change()

@@ -8,7 +8,7 @@ from datetime import datetime
 
 from server.structures.config import Config
 from server.structures.court import Court
-from server.structures.venue import Venue
+from server.structures.venue import AutoConfig, Venue
 from server.tasks.scheduler import Jobs
 
 
@@ -18,7 +18,7 @@ class AutoPlan:
     venue_obj: Venue
     date: str
     court: Court
-    auto: object
+    auto: AutoConfig
 
 
 @dataclass
