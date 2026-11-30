@@ -1,4 +1,4 @@
-"""Runtime, configuration reload, token/mitm lifecycle and task orchestration."""
+"""运行态装配：配置重载、凭证来源、日志与任务编排。"""
 from __future__ import annotations
 
 import asyncio
@@ -6,8 +6,6 @@ import json
 import logging
 import os
 import random
-import subprocess
-import sys
 import threading
 import time
 from collections import deque
@@ -18,9 +16,10 @@ from pathlib import Path
 from server.structures import config
 from server.automation import Automation
 from server.booking import Booking
-from server.utils.http import (
-    close_cffi_session, fetch_token_via_window, get_vid_once,
-)
+from protocol.messages import Credential
+
+from server.device import CollectorLink, CredentialStore
+from server.utils.http import close_cffi_session, get_vid_once
 from server.structures.state import Runtime
 from server.tasks.scheduler import TaskName, TaskRegistry, job_key
 from server.utils.timefmt import hm_minutes
@@ -28,9 +27,6 @@ from server.utils.timefmt import hm_minutes
 
 log = logging.getLogger("court")
 ROOT = config.ROOT
-MITM_HOST = "127.0.0.1"
-MITM_PORT = 8080
-MITM_UPSTREAM = os.environ.get("MITM_UPSTREAM", "")
 RESERVATION_HOST = "reservation.sustech.edu.cn"
 
 
@@ -53,11 +49,7 @@ class Tuning:
     vid_pool_interval_max: float = 11.0
     vid_pool_lead_sec: int = 30
 
-    mitm_startup_timeout: float = 12.0
-    mitm_shutdown_grace: float = 3.0
 
-
-TOKEN_ROUNDS = 3
 
 _log_buf: deque = deque(maxlen=800)
 _log_seq = 0
@@ -256,9 +248,11 @@ class Engine:
         self.automation = Automation(
             self.runtime, self.booking, self.tuning, self.fetch_token,
             self.vids.start, self.vids.stop)
-        self._mitm_proc: subprocess.Popen | None = None
-        self._mitm_lock: asyncio.Lock | None = None
         self._token_fetch_lock = asyncio.Lock()
+        self.credentials = CredentialStore()
+        self.link = CollectorLink(self.credentials,
+                                  default_wait=float(self.tuning.token_refresh_wait_sec))
+        self.credentials._listeners.append(self._publish_credential)
         self.reload_config(force=True)
 
         self.tasks = TaskRegistry()
@@ -284,8 +278,10 @@ class Engine:
             log.warning("config.toml 读取/解析失败: %s", exc)
             return False
         self.runtime.config = parsed
-        self.runtime.token = str(
-            (data.get("order") or {}).get("token", "") or "")
+        file_token = str((data.get("order") or {}).get("token", "") or "")
+        if file_token and file_token != self.credentials.token:
+            self.credentials.update(Credential(file_token, ""), "配置文件")
+        self.runtime.token = self.credentials.token
         self.config_mtime = mtime
         self.config_error = ""
         return True
@@ -385,7 +381,6 @@ class Engine:
     # ── lifecycle ──────────────────────────────────────────
     async def start(self):
         log.info("[系统] 服务已启动")
-        self.runtime.jobs.start(TaskName.BOOT, self._boot_mitm())
         self.runtime.jobs.start(TaskName.WATCH, self._watch_config())
         self.runtime.jobs.start(TaskName.STATE, self._publish_state_changes())
 
@@ -396,7 +391,6 @@ class Engine:
         await self.runtime.jobs.stop_all()
         await self.vids.stop()
         await close_cffi_session()
-        self._kill_mitm()
 
     async def _watch_config(self, poll: float = 1.0):
         log.info("配置监听已启动: %s", config.CONFIG_PATH)
@@ -450,177 +444,18 @@ class Engine:
                 await self.runtime.bus.publish("log", entry)
             await asyncio.sleep(1)
 
-    # ── mitm lifecycle ─────────────────────────────────────
-    def _mitm_lock_get(self) -> asyncio.Lock:
-        if self._mitm_lock is None:
-            self._mitm_lock = asyncio.Lock()
-        return self._mitm_lock
-
-    async def _ensure_mitm(self) -> bool:
-        async with self._mitm_lock_get():
-            if self._mitm_proc is not None and self._mitm_proc.poll() is not None:
-                log.warning("[mitm] 之前启动的 mitmdump 已退出 (code=%s)",
-                            self._mitm_proc.returncode)
-                self._mitm_proc = None
-            if _port_listening():
-                if self._mitm_proc is not None:
-                    log.info("[mitm] ✅ mitmproxy 已就绪：%s:%d",
-                             MITM_HOST, MITM_PORT)
-                    return True
-                log.error("[mitm] 端口 %s:%d 已被占用；请先停止旧进程再启动",
-                          MITM_HOST, MITM_PORT)
-                return False
-            if self._mitm_proc is None:
-                log.info("[mitm] 正在拉起 mitmdump（%s:%d，无窗口）…",
-                         MITM_HOST, MITM_PORT)
-                self._mitm_proc = await asyncio.to_thread(spawn_mitmdump)
-                if self._mitm_proc is None:
-                    return False
-            deadline = time.monotonic() + self.tuning.mitm_startup_timeout
-            while time.monotonic() < deadline:
-                if self._mitm_proc.poll() is not None:
-                    log.error("[mitm] mitmdump 提前退出 (code=%s)",
-                              self._mitm_proc.returncode)
-                    self._mitm_proc = None
-                    return False
-                if _port_listening():
-                    log.info("[mitm] ✅ mitmproxy 已就绪：%s:%d",
-                             MITM_HOST, MITM_PORT)
-                    return True
-                await asyncio.sleep(0.2)
-            log.error("[mitm] %.0fs 内未监听 %d，放弃",
-                      self.tuning.mitm_startup_timeout, MITM_PORT)
-            return False
-
-    def _kill_mitm(self):
-        proc = self._mitm_proc
-        self._mitm_proc = None
-        if proc is None or proc.poll() is not None:
-            return
-        log.info("[mitm] 关闭 mitmdump")
-        proc.terminate()
-        try:
-            proc.wait(timeout=self.tuning.mitm_shutdown_grace)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-
-    async def _boot_mitm(self):
-        try:
-            if not await self._ensure_mitm():
-                log.warning("⚠ mitmdump 未能就绪；点击「自动获取 Token」时会重试")
-        except Exception as exc:
-            log.warning("mitmdump 预启动异常: %s", exc)
-
-    def mitm_state(self) -> dict:
-        proc = self._mitm_proc
-        return {
-            "host": MITM_HOST, "port": MITM_PORT,
-            "port_listening": _port_listening(),
-            "proc_alive": proc is not None and proc.poll() is None,
-            "upstream": MITM_UPSTREAM or None,
-        }
+    def _publish_credential(self) -> None:
+        self.runtime.token = self.credentials.token
+        log.info("凭证来源已切换：%s", self.credentials.preview())
 
     # ── token ───────────────────────────────────────────────
-    async def fetch_token(self) -> dict:
-        self.reload_config(force=True)
-        old = self.runtime.token
+    async def fetch_token(self, wait: float | None = None,
+                          rounds: int | None = None) -> dict:
         async with self._token_fetch_lock:
-            token = self.runtime.token
-            if token and token != old:
-                return {"ok": True, "msg": "Token 已更新",
-                        "token_preview": token[:8] + "...", "attempts": 0}
-            if not await self._ensure_mitm():
-                return {"ok": False, "msg": "mitmdump 未就绪，请查看日志"}
-            wait = max(0.5, float(self.tuning.token_refresh_wait_sec))
-            try:
-                token, rounds = await fetch_token_via_window(
-                    wait=wait, rounds=TOKEN_ROUNDS)
-            except RuntimeError as exc:
-                self.reload_config(force=True)
-                state = self.mitm_state()
-                log.warning(
-                    "Token 获取失败: %s；mitm 端口监听=%s，进程存活=%s；"
-                    "请结合 [mitm]/[TOKEN] 日志确认刷新流量是否经过代理",
-                    exc, state["port_listening"], state["proc_alive"])
-                return {"ok": False, "msg": str(exc)}
-            self.reload_config(force=True)
-            await self.runtime.bus.publish(
-                "config.updated", self.public_config())
-            return {"ok": True, "msg": f"Token 已更新（第 {rounds} 轮）",
-                    "token_preview": token[:8] + "...", "attempts": rounds}
-
-
-# ── mitm process helpers ──────────────────────────────────
-def _port_listening() -> bool:
-    import socket
-    try:
-        with socket.create_connection((MITM_HOST, MITM_PORT), timeout=0.2):
-            return True
-    except OSError:
-        return False
-
-
-def _mitm_cmd() -> list[str] | None:
-    exe = Path(sys.executable).with_name(
-        "mitmdump.exe" if sys.platform == "win32" else "mitmdump")
-    if not exe.is_file():
-        log.error("[mitm] 未找到 %s；请重新安装 requirements.txt", exe)
-        return None
-    args = [
-        "--listen-host", MITM_HOST,
-        "--listen-port", str(MITM_PORT),
-        "-s", str(ROOT / "mitm_addon.py"),
-    ]
-    if MITM_UPSTREAM:
-        args += ["--mode", f"upstream:{MITM_UPSTREAM}"]
-    return [str(exe), *args]
-
-
-def _decode_mitm(raw: bytes) -> str:
-    for encoding in ("utf-8", "gbk"):
-        try:
-            return raw.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", errors="replace")
-
-
-def _mitm_reader(pipe) -> None:
-    try:
-        for raw in iter(pipe.readline, b""):
-            text = _decode_mitm(raw).rstrip()
-            if not text:
-                continue
-            if "TLS handshake failed" in text or "does not trust the proxy" in text:
-                continue
-            if "[TOKEN]" in text or "listening at" in text or "Error" in text or "WARNING" in text:
-                log.info("[mitm] %s", text)
-    except Exception as exc:
-        log.warning("[mitm] reader 异常: %s", exc)
-    finally:
-        try:
-            pipe.close()
-        except Exception:
-            pass
-
-
-def spawn_mitmdump() -> subprocess.Popen | None:
-    cmd = _mitm_cmd()
-    if cmd is None:
-        return None
-    log.info("[mitm] 启动命令: %s", cmd[0])
-    log.info("[mitm] 参数: %s", " ".join(cmd[1:]))
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
-    try:
-        proc = subprocess.Popen(
-            cmd, cwd=str(ROOT), stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            creationflags=creationflags, bufsize=0)
-    except Exception as exc:
-        log.error("[mitm] 启动失败: %s", exc)
-        return None
-    threading.Thread(target=_mitm_reader, args=(proc.stdout,), daemon=True).start()
-    return proc
+            result = await self.link.request_refresh(wait, rounds)
+            if result["ok"]:
+                await self.runtime.bus.publish("config.updated", self.public_config())
+            return result
 
 
 engine = Engine()

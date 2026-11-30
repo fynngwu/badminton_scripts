@@ -1,0 +1,7 @@
+# 采集端配置：只影响本机的 mitmproxy 与本地投递通道。
+# 采集端不读主服务的 config.toml，也不保存任何凭证。
+
+[mitm]
+host = "127.0.0.1"
+port = 8080
+inbox_port = 8765

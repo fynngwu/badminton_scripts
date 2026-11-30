@@ -19,11 +19,10 @@ LOG_FILE = ROOT / "logs" / "debug.log"
 LOG_WINDOW_MIN = 10
 MAX_LOG_LINES = 200
 STAGE_LINES = 80
-DEPENDENCIES = ("pywinauto", "comtypes", "pywin32", "mitmproxy",
-                "curl_cffi", "opencv-python", "pillow", "numpy", "fastapi", "uvicorn")
+DEPENDENCIES = ("curl_cffi", "opencv-python", "pillow", "numpy", "fastapi",
+                "uvicorn", "websockets")
 SUSPICIOUS = (
-    "[refresh]", "[自检]", "[PROFILE]", "[TOKEN]", "Token 获取失败", "鉴权失败",
-    "mitmdump", "[mitm]", "[kill-port]", "Traceback", "异常", "超时", "未确认",
+    "Token 获取失败", "鉴权失败", "采集端", "Traceback", "异常", "超时", "未确认",
     "拒绝访问", "失败",
 )
 DROP_PHRASES = ("params=", "json=", "← 下单", "cookie", "set-cookie", "token=")

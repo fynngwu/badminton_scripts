@@ -161,6 +161,11 @@ async def reserve_ep(d: ReserveIn):
         d.date.isoformat() if d.date else None)
 
 
+@app.get("/api/device")
+async def device_state():
+    return engine.link.state()
+
+
 @app.post("/api/token/fetch")
 async def token_fetch():
     return await engine.fetch_token()
