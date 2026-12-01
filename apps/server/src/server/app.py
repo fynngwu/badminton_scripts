@@ -11,7 +11,7 @@ import os
 from contextlib import asynccontextmanager
 from datetime import date as Date
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -156,6 +156,12 @@ async def reserve_ep(d: ReserveIn):
 @app.get("/api/device")
 async def device_state():
     return engine.link.state()
+
+
+@app.websocket("/api/device/ws")
+async def device_ws(websocket: WebSocket):
+    await websocket.accept()
+    await engine.link.handle(websocket)
 
 
 @app.post("/api/token/fetch")

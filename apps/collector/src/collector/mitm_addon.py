@@ -58,7 +58,7 @@ def _capture_issued_token(flow) -> None:
         return
     try:
         _deliver({"token": token, "issued_at": time.strftime("%Y-%m-%d %H:%M:%S")})
-        print(f"[{time.strftime('%H:%M:%S')}] [TOKEN] 交付 {token[:8]}...", file=sys.stderr, flush=True)
+        print(f"[{time.strftime('%H:%M:%S')}] [TOKEN] 已交付新凭证", file=sys.stderr, flush=True)
     except OSError as delivery_failed:
         print(f"[TOKEN] 投递失败: {delivery_failed}", file=sys.stderr, flush=True)
 

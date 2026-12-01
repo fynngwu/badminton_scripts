@@ -5,3 +5,10 @@
 host = "127.0.0.1"
 port = 8080
 inbox_port = 8765
+
+[device]
+# 主服务 WebSocket 地址。主服务与页面共用同一个监听端口。
+# 网络层由 Tailscale 提供加密与设备访问控制：server 填主服务的 Tailscale 地址。
+server = ""
+# 屏幕与日志中显示的设备名，由采集端自己决定。
+name = "windows-collector"

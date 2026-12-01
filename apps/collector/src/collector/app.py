@@ -1,6 +1,6 @@
 """Windows 凭证采集端入口。
 
-    采集端只负责本机 Windows 操作：托管 mitmdump、捕获签发凭证、响应刷新请求。
+    采集端只负责本机 Windows 操作：托管 mitmdump、捕获签发凭证、响应主服务的刷新请求。
     它不读主服务的配置，也不保存凭证。
 """
 from __future__ import annotations
@@ -14,6 +14,7 @@ from pathlib import Path
 
 from protocol.messages import Credential
 
+from collector.connection import ServerConnection
 from collector.inbox import CredentialInbox
 from collector.mitmdump import MitmProxy
 from collector.window import refresh as refresh_window
@@ -33,6 +34,8 @@ class Settings:
     mitm_host: str = "127.0.0.1"
     mitm_port: int = 8080
     inbox_port: int = 8765
+    server: str = ""
+    device: str = "windows-collector"
 
     @classmethod
     def from_file(cls, path: Path) -> "Settings":
@@ -42,10 +45,13 @@ class Settings:
             return cls()
         data = tomllib.loads(path.read_text(encoding="utf-8"))
         mitm = data.get("mitm") or {}
+        device = data.get("device") or {}
         return cls(
             mitm_host=str(mitm.get("host") or "127.0.0.1"),
             mitm_port=int(mitm.get("port") or 8080),
             inbox_port=int(mitm.get("inbox_port") or 8765),
+            server=str(device.get("server") or ""),
+            device=str(device.get("name") or "windows-collector"),
         )
 
 
@@ -74,25 +80,40 @@ async def refresh_credential(inbox: CredentialInbox, wait: float, rounds: int) -
     return None
 
 
+def server_websocket(settings: Settings) -> str:
+    server = settings.server.strip()
+    if not server:
+        raise SystemExit("collector.toml 缺少 [device] server：请填写主服务的 Tailscale 地址与端口")
+    if server.startswith(("ws://", "wss://")):
+        return server.rstrip("/") + "/api/device/ws"
+    return f"ws://{server}/api/device/ws"
+
+
+def setup_logging() -> None:
+    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s",
+                        datefmt="%H:%M:%S")
+
+
 async def run(settings: Settings) -> None:
     inbox = CredentialInbox("127.0.0.1", settings.inbox_port)
     proxy = MitmProxy(settings.mitm_host, settings.mitm_port)
-    loop = asyncio.get_running_loop()
+    connection = ServerConnection(server_websocket(settings), settings.device,
+                                  inbox.wait_for_change)
     if not await proxy.ensure():
         log.error("[mitm] 未能就绪，凭证捕获不可用")
-    log.info("[collector] 就绪：mitm %s:%d，凭证接收 127.0.0.1:%d",
+    log.info("[collector] 本地就绪：mitm %s:%d，凭证接收 127.0.0.1:%d",
              settings.mitm_host, settings.mitm_port, settings.inbox_port)
+    connection.start()
     try:
         await asyncio.Event().wait()
     finally:
+        await connection.stop()
         inbox.stop()
         proxy.stop()
-        loop.stop()
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s",
-                        datefmt="%H:%M:%S")
+    setup_logging()
     settings = Settings.from_file(Path(__file__).resolve().parents[2] / "collector.toml")
     try:
         asyncio.run(run(settings))

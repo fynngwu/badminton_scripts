@@ -2,6 +2,9 @@
 
     mitmproxy 插件在 mitmdump 子进程里运行，捕获到的凭证经本地回环投递，
     由采集端主进程持有并通过设备连接上报。凭证不写入任何配置文件。
+
+    投递线程只入队，异步侧逐条取出。同一 token 即使被重复投递也只保留一份，
+    因此等待中的刷新请求不会被重复捕获唤醒两次。
 """
 from __future__ import annotations
 
@@ -26,7 +29,8 @@ class _Handler(BaseHTTPRequestHandler):
             token = str(payload["token"] or "")
             if not token:
                 raise ValueError("token 为空")
-            self.server.sink(Credential(token=token, issued_at=str(payload["issued_at"])))
+            self.server.sink(Credential(token=token,
+                                        issued_at=str(payload["issued_at"])))
         except (ValueError, KeyError) as invalid:
             log.warning("[TOKEN] 投递数据无效: %s", invalid)
             self.send_response(400)
@@ -41,25 +45,43 @@ class _Handler(BaseHTTPRequestHandler):
 
 class CredentialInbox:
     def __init__(self, host: str, port: int) -> None:
+        self.credential: Credential | None = None
+        self.reported_token = ""
+        self._received: asyncio.Queue = asyncio.Queue()
+        self._loop = asyncio.get_running_loop()
         self._server = ThreadingHTTPServer((host, port), _Handler)
         self._server.sink = self._receive
-        self.credential: Credential | None = None
-        self._changed = asyncio.Event()
-        self._loop = asyncio.get_event_loop()
         Thread(target=self._server.serve_forever, daemon=True).start()
 
     def _receive(self, credential: Credential) -> None:
-        self.credential = credential
-        self._loop.call_soon_threadsafe(self._changed.set)
-        log.info("[TOKEN] 捕获新凭证 %s... @ %s", credential.token[:8], credential.issued_at)
+        self._loop.call_soon_threadsafe(self._received.put_nowait, credential)
 
-    async def wait_for_change(self, timeout: float) -> Credential | None:
-        self._changed.clear()
-        try:
-            await asyncio.wait_for(self._changed.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
+    def pending(self) -> Credential | None:
+        """取走未上报的凭证；与已上报的相同则不重复上报。"""
+        if self.credential is None or self.credential.token == self.reported_token:
             return None
         return self.credential
+
+    def mark_reported(self, credential: Credential) -> None:
+        self.reported_token = credential.token
+        log.info("[TOKEN] 已上报凭证 @ %s", credential.issued_at)
+
+    async def wait_for_change(self, timeout: float) -> Credential | None:
+        deadline = self._loop.time() + timeout
+        while True:
+            remain = deadline - self._loop.time()
+            if remain <= 0:
+                return None
+            try:
+                credential = await asyncio.wait_for(self._received.get(), timeout=remain)
+            except asyncio.TimeoutError:
+                return None
+            previous = self.credential
+            self.credential = credential
+            if previous is not None and credential.token == previous.token:
+                continue
+            log.info("[TOKEN] 捕获新凭证 @ %s", credential.issued_at)
+            return credential
 
     def stop(self) -> None:
         self._server.shutdown()

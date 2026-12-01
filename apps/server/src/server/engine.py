@@ -270,8 +270,8 @@ class Engine:
         self.orders = OrdersTaskManager(self.runtime, self.booking)
         self._token_fetch_lock = asyncio.Lock()
         self.credentials = CredentialStore()
-        self.link = CollectorLink(self.credentials,
-                                  default_wait=float(self.tuning.token_refresh_wait_sec))
+        self.link = CollectorLink(
+            self.credentials, default_wait=float(self.tuning.token_refresh_wait_sec))
         self.credentials._listeners.append(self._publish_credential)
         self.reload_config(force=True)
         log.info("[P6] 手动获取 Token 页面入口与按需鉴权恢复原则冲突："
@@ -375,6 +375,7 @@ class Engine:
                            if state.leak.found},
             "orders": self.booking.orders_state(),
             "order": self.booking.order_state(),
+            "device": self.link.state(),
         }
 
     def court_events(self) -> list[dict]:
@@ -535,7 +536,6 @@ class Engine:
 
     def _publish_credential(self) -> None:
         self.runtime.token = self.credentials.token
-        log.info("凭证来源已切换：%s", self.credentials.preview())
 
     # ── token ───────────────────────────────────────────────
     async def fetch_token(self, wait: float | None = None,
