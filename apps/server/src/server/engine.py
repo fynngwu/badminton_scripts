@@ -278,8 +278,6 @@ class Engine:
         self.credentials._listeners.append(self._publish_credential)
         self._link_task: asyncio.Task | None = None
         self._config_task: asyncio.Task | None = None
-        # 当前正在执行的任务对象：没有它时收到的凭证通知才是"新的初始化请求"。
-        self._config_running: asyncio.Task | None = None
         self._sync_requested = False
         # 正在查询业务数据并生成配置；只由同步任务改动。
         self.syncing = False
@@ -608,23 +606,17 @@ class Engine:
             await asyncio.sleep(1)
 
     def _publish_credential(self) -> None:
-        """采集端上报新凭证后的同步通知：先更新内存中的 token。
-
-            只有首次收到完整凭证且还没有完整业务配置时才触发配置初始化；
-            同一账号后续更新 Token 只更新内存凭证。初始化在 Engine 的配置任务里执行，
-            不在采集端消息接收循环里同步完成。
-        """
         self.runtime.token = self.credentials.token
+
         if not self.sync_required():
             return
-        task = self._config_running
-        if task is not None and not task.done():
-            # 初始化正在进行（含自动刷新 Token 后上报的新凭证）：不重复启动。
+
+        if self._config_task is not None and not self._config_task.done():
             return
+
         self._sync_requested = True
-        task = asyncio.create_task(self._sync_loop(), name="config-sync")
-        self._config_task = task
-        self._config_running = task
+        self._config_task = asyncio.create_task(
+            self._sync_loop(), name="config-sync")
 
     # ── token ───────────────────────────────────────────────
     async def fetch_token(self, *, only_if_idle: bool = False) -> RefreshOutcome:
@@ -671,13 +663,7 @@ class Engine:
 
         async def run() -> None:
             nonlocal outcome
-            task = asyncio.current_task()
-            self._config_running = task
-            try:
-                outcome = await self._sync_loop()
-            finally:
-                if self._config_running is task:
-                    self._config_running = None
+            outcome = await self._sync_loop()
 
         self._config_task = asyncio.create_task(run(), name="config-sync")
         await asyncio.wait({self._config_task})
@@ -689,8 +675,6 @@ class Engine:
             self._sync_requested = False
             outcome = await self.sync_config()
             if not self._sync_requested:
-                if self._config_running is asyncio.current_task():
-                    self._config_running = None
                 return outcome
 
     async def sync_config(self) -> dict:
