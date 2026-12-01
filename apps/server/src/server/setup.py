@@ -29,8 +29,9 @@ VENUE_KEYS = ("badminton", "tennis")
 AUTO_FIELDS = ("slot_start", "slot_end", "save_order_at", "court_no", "daily_restart")
 # 平台用 status=1 表示开放；实测中关闭的场馆为 0，并附带维护说明。
 OPEN_STATUS = "1"
+TABLE_TENNIS_WORDS = ("乒乓球", "table tennis", "tabletennis")
 BADMINTON_WORDS = ("badminton", "羽毛球")
-TENNIS_WORDS = ("tennis", "网球")
+TENNIS_WORDS = ("网球", "tennis")
 COURT_NUMBER = re.compile(r"^\s*(\d{1,3})\s*号场\s*$")
 PRACTICE_COURT = re.compile(r"^\s*练习场\s*([A-Z])\s*场\s*$")
 
@@ -45,17 +46,25 @@ class Candidate(TypedDict):
     courts: dict[str, str]
 
 
-def venue_kind(record: dict) -> str:
-    """场馆属于哪个配置键：先看运动类别，类别缺失时再看名称。"""
-    category = str(record.get("groundCategoryName") or "")
-    for key, words in (("badminton", BADMINTON_WORDS), ("tennis", TENNIS_WORDS)):
-        if any(category.startswith(word) for word in words):
-            return key
-    text = f"{record.get('name', '')} {record.get('englishName', '')}".lower()
-    for key, words in (("badminton", BADMINTON_WORDS), ("tennis", TENNIS_WORDS)):
-        if any(word in text for word in words):
-            return key
+def _classify(text: str) -> str:
+    """文字 → 配置键；先排除乒乓球等名字里含 tennis 的运动，避免误判成网球。"""
+    if any(word in text for word in TABLE_TENNIS_WORDS):
+        return ""
+    if any(word in text for word in BADMINTON_WORDS):
+        return "badminton"
+    if any(word in text for word in TENNIS_WORDS):
+        return "tennis"
     return ""
+
+
+def venue_kind(record: dict) -> str:
+    """场馆属于哪个配置键：有运动类别时只看类别，类别缺失时再看名称与英文名。"""
+    category = str(record.get("groundCategoryName") or "").strip().lower()
+    if category:
+        return _classify(category)
+    name = str(record.get("name") or "")
+    english = str(record.get("englishName") or "")
+    return _classify(f"{name} {english}".lower())
 
 
 def court_number(name: str) -> str:
