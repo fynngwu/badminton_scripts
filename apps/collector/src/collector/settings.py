@@ -1,7 +1,7 @@
 """采集端的固定参数与数据目录。
 
-    端口与启动脚本 start-collector.ps1 使用同一组固定值：采集端不需要任何配置文件，
-    设备通道的监听地址在启动时从本机 Tailscale 地址取得。
+    采集端是被动监听方：不需要知道自身地址、主服务地址或 Tailscale 拓扑，端口与
+    启动脚本 start-collector.ps1 使用同一组固定值，不读取任何配置文件。
 """
 from __future__ import annotations
 
@@ -14,9 +14,9 @@ INBOX_PATH = "/credential"
 INBOX_TIMEOUT = 7.0
 
 
-def inbox_url(port: int) -> str:
+def inbox_url(host: str, port: int) -> str:
     """插件投递地址：接收端只在回环地址上监听。"""
-    return f"http://127.0.0.1:{port}{INBOX_PATH}"
+    return f"http://{host}:{port}{INBOX_PATH}"
 
 
 def data_dir(explicit: str) -> Path:
@@ -29,7 +29,8 @@ def data_dir(explicit: str) -> Path:
 class Settings:
     mitm_host: str = "127.0.0.1"
     mitm_port: int = 8080
+    inbox_host: str = "127.0.0.1"
     inbox_port: int = 8765
+    # 设备通道由主服务经 Tailscale 主动拨号：访问控制交给 Windows 防火墙与 Tailscale ACL。
+    device_host: str = "0.0.0.0"
     device_port: int = 8766
-    # 设备通道只绑定本机 Tailscale 地址，由 Tailscale ACL 管理允许访问的设备。
-    device_host: str = ""

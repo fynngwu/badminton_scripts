@@ -2,7 +2,9 @@
 
     采集端只负责本机 Windows 操作：托管 mitmdump、保存捕获到的凭证，并在本机设备
     通道上响应主服务下发的刷新请求。连接由主服务发起；采集端不读主服务的配置，
-    不保存凭证到磁盘，也不主动连接任何主服务。设备通道只绑定本机 Tailscale 地址。
+    不保存凭证到磁盘，不主动连接任何主服务，也不需要知道自身或主服务的地址。
+    设备通道监听所有网卡以便经 Tailscale 被拨号，访问控制由 Windows 防火墙与
+    Tailscale ACL 负责。
 
     运行态只有一份：credential 是唯一的完整凭证，connection 是唯一的 Server 连接，
     ready 表示该连接已完成握手、可以（且只应）接收刷新请求。凭证与连接状态都只在
@@ -14,9 +16,6 @@ import argparse
 import asyncio
 import json
 import logging
-import shutil
-import subprocess
-from dataclasses import replace
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from time import monotonic
@@ -40,7 +39,6 @@ CLOSE_BUSY = 4409
 CLOSE_PROTOCOL_MISMATCH = 4000
 HANDSHAKE_TIMEOUT = 5.0
 SEND_TIMEOUT = 5.0
-TAILSCALE_EXE = "tailscale.exe"
 
 
 class Collector:
@@ -63,8 +61,8 @@ class Collector:
 
             async with serve(self.session, self.settings.device_host,
                              self.settings.device_port, ping_interval=20.0,
-                             ping_timeout=20.0, max_queue=None):
-                log.info("[device] 设备通道已就绪：ws://%s:%d/device（等待主服务连接）",
+                             ping_timeout=20.0):
+                log.info("[device] 监听 %s:%d，等待 Server 连接",
                          self.settings.device_host, self.settings.device_port)
                 await asyncio.Future()
         except RuntimeError as exc:
@@ -198,26 +196,6 @@ def setup_logging(folder: Path) -> None:
                         datefmt="%Y-%m-%d %H:%M:%S")
 
 
-def tailscale_ipv4() -> str:
-    """本机 Tailscale IPv4 地址：设备通道只在这个地址上监听，访问权限交给 Tailscale ACL。
-
-        采集端不与主服务共用主机，因此必须监听 Tailscale 地址才能被主服务拨号；
-        取不到地址时直接报错，而不是退回监听所有网卡。
-    """
-    exe = shutil.which(TAILSCALE_EXE)
-    if exe is None:
-        raise SystemExit("未找到 tailscale.exe：请先安装并登录 Tailscale 后重试")
-    try:
-        completed = subprocess.run([exe, "ip", "-4"], capture_output=True, text=True,
-                                   timeout=10, check=True)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise SystemExit(f"无法读取本机 Tailscale 地址（tailscale ip -4）：{exc}") from None
-    address = completed.stdout.strip()
-    if not address:
-        raise SystemExit("tailscale ip -4 没有返回地址：请确认 Tailscale 已连接后重试")
-    return address
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m collector.app",
                                      description="场馆预约助手采集端（仅 Windows）")
@@ -226,10 +204,11 @@ def main() -> None:
     args = parser.parse_args()
     folder = data_dir(args.data_dir)
     setup_logging(folder)
-    settings = replace(Settings(), device_host=tailscale_ipv4())
-    log.info("[collector] 设备通道 %s:%d；mitm %s:%d；凭证接收 127.0.0.1:%d",
+    settings = Settings()
+    log.info("[collector] 设备通道 %s:%d；mitm %s:%d；凭证接收 %s:%d",
              settings.device_host, settings.device_port,
-             settings.mitm_host, settings.mitm_port, settings.inbox_port)
+             settings.mitm_host, settings.mitm_port,
+             settings.inbox_host, settings.inbox_port)
     try:
         asyncio.run(Collector(settings).run())
     except KeyboardInterrupt:

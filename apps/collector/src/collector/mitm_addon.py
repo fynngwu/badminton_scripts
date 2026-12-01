@@ -29,7 +29,8 @@ from collector.settings import INBOX_TIMEOUT, Settings, inbox_url
 log = logging.getLogger("mitm")
 
 TOKEN_API = "/api/blade-app/qywx/getUserIdByCode"
-INBOX = inbox_url(Settings.inbox_port)
+# 投递地址由采集端作为脚本参数传入；缺省值是默认的本地接收端。
+INBOX = inbox_url(Settings.inbox_host, Settings.inbox_port)
 # 采集端用户字段 → 平台用户资料字段。
 USER_FIELDS = {"id": "code", "customer_id": "id", "name": "name", "tel": "tel"}
 

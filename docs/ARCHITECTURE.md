@@ -11,9 +11,9 @@
   mitmdump（由采集端托管，127.0.0.1:8080）
         │  捕获到的 Token 经本地回环 POST 投递
         ▼
-┌──────────────────────────┐        WebSocket /api/device/ws         ┌──────────────────────────┐
-│ 采集端 apps/collector     │ ──────────────────────────────────────▶ │ 主服务 apps/server        │
-│ 仅 Windows                │ ◀────────────────────────────────────── │ 跨平台                    │
+┌──────────────────────────┐    WebSocket ws://<采集端>:8766/device   ┌──────────────────────────┐
+│ 采集端 apps/collector     │ ◀────────────────────────────────────── │ 主服务 apps/server        │
+│ 仅 Windows · 被动监听      │ ──────────────────────────────────────▶ │ 跨平台 · 主动拨号          │
 │ 窗口刷新 · mitm 托管 · 上报 │   refresh_request / refresh_result      │ 页面 · 调度 · 预约 · 订单 │
 └──────────────────────────┘                                        └──────────────────────────┘
                                                                          │ HTTP（curl_cffi）
@@ -21,15 +21,16 @@
                                                             reservation.sustech.edu.cn
 ```
 
-- **主服务**不导入任何 Windows 库，不启动、不感知 mitmdump；只知道"有一个采集端连接"。
-- **采集端**不导入主服务模块，只依赖 `packages/protocol`；不读主服务的 `config.toml`，不保存任何凭证。
+- **主服务**不导入任何 Windows 库，不启动、不感知 mitmdump；只知道"有一个采集端连接"。采集端地址存在 `config.toml` 的 `[device]`，首次启动时经 `tailscale status --json` 发现 Windows 设备并由用户确认后写入。
+- **采集端**是被动监听方：不导入主服务模块，只依赖 `packages/protocol`；不读主服务的 `config.toml`，不保存任何凭证，也不需要知道自身或主服务地址。设备通道监听 `0.0.0.0:8766`，访问控制由 Windows 防火墙与 Tailscale ACL 负责。
 - 凭证只由采集端产生、由主服务持有（内存），不写入日志、前端状态或普通配置文件。
 
 ## 2. 目录与模块职责
 
 ```
 apps/server/src/server/
-├── app.py                 FastAPI 壳：HTTP 路由、SSE、静态页面、WebSocket 入口；不含业务细节
+├── app.py                 FastAPI 壳：HTTP 路由、SSE、静态页面、WebSocket 入口；main() 负责
+│                          首次启动的 config.toml 初始化与 Collector 发现/确认；不含业务细节
 ├── listeners.py           回环与 Tailnet IPv4 绑定；按实际连接地址限制访问
 ├── engine.py              Engine 装配：运行时根节点、配置热重载、凭证存储、VidPool、
 │                          CollectorLink、任务入口 control_job、生命周期与跨天重启、日志缓冲
@@ -149,7 +150,7 @@ Runtime（state.py）
 
 - **凭证更新**：采集只提供两种更新——完整 `Credential`（初始化）与 `TokenUpdate`（新 token + 签发时间）。`Collector.accept()` 是唯一入口：已有凭证时忽略再次初始化，新 token 相同时不改动；`credential` 为空即表示尚未初始化。是否接受初始化由采集端决定，mitm 插件不保存该状态。
 - **初始化与刷新两条路径**：`mitm_addon` 在 mitmdump 子进程里运行，目标域名与界面标题来自 `protocol.ReservationSite`。`getUserIdByCode` 响应只投递新 Token；其余响应按初始化处理——用户资料取自 `getUserInfoByUserid` 成功响应，归属由该次请求的 `token` 决定，响应回显的 token 必须与请求一致，资料齐全才投递完整凭证。
-- **投递**：插件的投递体 `POST` 到 `http://127.0.0.1:8765/credential`。接收端只绑定回环地址，只接受回环来源与 `/credential` 路径；`Capture` 校验并转换为 `Credential` 或 `TokenUpdate`，经 `asyncio.run_coroutine_threadsafe` 交给事件循环，等待 `accept()` 完成后才回 HTTP。发送方与接收方共用 `INBOX_TIMEOUT`（7s）：请求在时限内没有 2xx 应答即按投递失败处理。接收端关闭在线程中执行，不阻塞事件循环。`Capture` 不保存凭证、不判断初始化状态、不管理刷新任务。mitmdump 的标准输出与日志都经管道转发，只保留 `[TOKEN]` 状态、监听状态、告警与错误；`[TOKEN]` 日志只含事件类型、成功状态与错误原因，不含 Token 与用户资料。
+- **投递**：插件的投递体 `POST` 到 `http://127.0.0.1:8765/credential`。接收端只绑定 127.0.0.1，只接受 `/credential` 路径；`Capture` 校验并转换为 `Credential` 或 `TokenUpdate`，经 `asyncio.run_coroutine_threadsafe` 交给事件循环，等待 `accept()` 完成后才回 HTTP。发送方与接收方共用 `INBOX_TIMEOUT`（7s）：请求在时限内没有 2xx 应答即按投递失败处理。接收端关闭在线程中执行，不阻塞事件循环。`Capture` 不保存凭证、不判断初始化状态、不管理刷新任务。mitmdump 的标准输出与日志都经管道转发，只保留 `[TOKEN]` 状态、监听状态、告警与错误；`[TOKEN]` 日志只含事件类型、成功状态与错误原因，不含 Token 与用户资料。
 - **上报**：`accept()` 在持有 `send_lock` 时直接上报；连接断开或上报失败时关闭该连接，保留已更新的本地凭证，主服务重连后先同步当前完整凭证。
 - **刷新**：`refresh_request` 到达后只做一次窗口操作（`window.refresh()`，内部线程串行、预算 7s），然后回答 `refresh_result`；等待窗口期间不影响凭证上报。
 
@@ -202,8 +203,9 @@ async def schedule():
 
 ## 8. 配置
 
-- 主服务的 Linux 和 Windows 启动脚本从仓库根目录运行 `uv run --package badminton-server`，只同步主服务及其依赖。默认数据目录是脚本目录，监听回环地址；缺少配置时从模板初始化并提示编辑后重试，不覆盖现有配置。主服务写 `logs/debug.log`。若 `tailscale ip -4` 返回有效的 Tailnet IPv4，同时绑定该地址（不绑定 LAN 或通配地址）。Tailnet 只开放页面、静态资源、健康检查和只读状态；完整接口仅限回环。Tailnet 的访问策略由 Tailscale ACL 管理。
-- 采集端是 Windows 专用程序，数据目录由 `--data-dir` 指定（默认当前工作目录），写 `collector.log`。不需要配置文件：端口固定为 mitm 127.0.0.1:8080、凭证接收 127.0.0.1:8765、设备通道 8766，与启动脚本 `start-collector.ps1` 一致。设备通道只绑定启动时由 `tailscale ip -4` 取得的本机 Tailscale 地址，取不到地址时明确报错退出；允许哪些设备连接由 Tailscale ACL 管理，采集端不做来源判断。
+- 主服务的 Linux 和 Windows 启动脚本从仓库根目录运行 `uv run --package badminton-server`，只同步主服务及其依赖。默认数据目录是脚本目录，监听回环地址；不覆盖现有配置。主服务写 `logs/debug.log`。若 `tailscale ip -4` 返回有效的 Tailnet IPv4，同时绑定该地址（不绑定 LAN 或通配地址）。Tailnet 只开放页面、静态资源、健康检查和只读状态；完整接口仅限回环。Tailnet 的访问策略由 Tailscale ACL 管理。
+- 首次启动的 Collector 发现（`server.app.configure_collector`）：`config.toml` 骨架初始化完成后、`listeners.run()` 之前执行；`[device].host` 已有值时直接沿用，不查询 Tailscale。否则执行 `tailscale status --json`，取 `Peer` 中 `OS == windows` 且带 IPv4 的设备（HostName / 地址 / Online），按在线优先、名称排序后经 `print` / `input` 展示，并要求用户确认（单设备 `[Y/n]`，多设备按编号选择），确认后复用 `write_config` 只写 `[device] host` 与 `port`，保留其它字段。查询失败或无设备时提示并允许手动输入或跳过；非交互式启动不调用 `input`，直接带着已有配置启动。设备在线不代表采集端已启动，连接以 `CollectorLink` 握手成功为准。不提供扫描、后台发现或自动切换。
+- 采集端是 Windows 专用程序，数据目录由 `--data-dir` 指定（默认当前工作目录），写 `collector.log`。不需要配置文件，也不读取任何端口配置：mitm 127.0.0.1:8080、凭证接收 127.0.0.1:8765、设备通道 0.0.0.0:8766，与启动脚本 `start-collector.ps1` 的端口一致。设备通道由主服务经 Tailscale 主动拨号，采集端不获取自身地址、不做来源判断；8766 携带凭证与控制能力，必须由 Windows 防火墙与 Tailscale ACL 限制为可信设备访问。
 - 主服务配置结构：`[user]`、`[order].token`、`[venues.<key>]`（`id`、`name`、`icon`、`offset_days`）、`[venues.<key>.auto]`（`slot_start`、`slot_end`、`save_order_at`、`court_no`、`daily_restart`）、`[venues.<key>.courts]`。
 - `key` 只能是 `badminton` 或 `tennis`；场地编号与 ID 一律为字符串。
 - 写入是"读 → 改 → 解析校验 → 原子替换"，并保留 mtime 以免触发二次热重载；写入失败不会留下半截文件。

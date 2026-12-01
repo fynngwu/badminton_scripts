@@ -9,8 +9,11 @@ import asyncio
 import json
 import logging
 import os
+import subprocess
+import sys
 from contextlib import asynccontextmanager
 from datetime import date as Date
+from ipaddress import ip_address
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -20,6 +23,7 @@ from pydantic import BaseModel
 
 from server import listeners, paths
 from server.engine import engine
+from server.structures import settings as config
 
 WEB_DIST = paths.WEB_DIST
 
@@ -240,6 +244,117 @@ def _initial_config(template: str) -> str:
     ]).rstrip() + "\n"
 
 
+def discover_collectors() -> list[dict]:
+    """经本机 Tailscale 找到可能运行 Collector 的 Windows 设备；查询失败返回空。"""
+    try:
+        result = subprocess.run(["tailscale", "status", "--json"],
+                                capture_output=True, text=True, check=True, timeout=5)
+        status = json.loads(result.stdout)
+    except FileNotFoundError:
+        print("The tailscale command was not found; install Tailscale on this machine.")
+        return []
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Could not query Tailscale ({exc}); check that Tailscale is signed in.")
+        return []
+    except ValueError as exc:
+        print(f"tailscale status returned unreadable JSON ({exc}).")
+        return []
+    candidates = []
+    for peer in (status.get("Peer") or {}).values():
+        if str(peer.get("OS") or "").lower() != "windows":
+            continue
+        for ip in peer.get("TailscaleIPs") or []:
+            if ip_address(ip).version == 4:
+                candidates.append({"name": peer.get("HostName") or ip, "ip": ip,
+                                   "online": bool(peer.get("Online"))})
+                break
+    # 在线设备优先，其次按名称排序，保证同一批设备的显示顺序稳定。
+    return sorted(candidates, key=lambda candidate: (not candidate["online"], candidate["name"]))
+
+
+def _confirm_collector(candidate: dict) -> bool:
+    """只有一个候选设备时请用户确认；回答无法识别时重新询问。"""
+    while True:
+        answer = input(f"Found Windows device {candidate['name']} ({candidate['ip']}, "
+                       f"{_state(candidate)}). Use it as the Collector? [Y/n] ").strip().lower()
+        if answer in ("", "y", "yes"):
+            return True
+        if answer in ("n", "no"):
+            return False
+
+
+def _choose_collector(candidates: list[dict]) -> str | None:
+    """多个候选设备时按编号选择；返回地址，跳过时返回 None。"""
+    for index, candidate in enumerate(candidates, 1):
+        print(f"  {index}. {candidate['name']}  {candidate['ip']}  {_state(candidate)}")
+    while True:
+        answer = input(f"Select the Collector [1-{len(candidates)}], 0 to skip: ").strip()
+        if answer == "0":
+            return None
+        if answer.isdigit() and 1 <= int(answer) <= len(candidates):
+            return candidates[int(answer) - 1]["ip"]
+        print("Enter one of the listed numbers.")
+
+
+def _state(candidate: dict) -> str:
+    return "online" if candidate["online"] else "offline"
+
+
+def configure_collector(config_file: Path) -> None:
+    """首次启动时确认 Collector 地址并写入 [device].host；已有地址时直接沿用。"""
+    try:
+        existing = config.read_existing_config(config_file)
+    except (OSError, ValueError) as exc:
+        print(f"Could not read {config_file} ({exc}); skipping Collector discovery.")
+        return
+    if (existing.get("device") or {}).get("host"):
+        return
+    if not sys.stdin.isatty():
+        print(f"[device].host is empty and no interactive terminal is attached; "
+              f"set it in {config_file} and restart.")
+        return
+
+    print("Looking for Windows devices on Tailscale ...")
+    candidates = discover_collectors()
+    if not candidates:
+        print("No Windows device found on Tailscale. Check that Tailscale is signed in on both "
+              "machines.")
+        while True:
+            answer = input("Collector Tailscale IPv4 address, or blank to skip: ").strip()
+            if not answer:
+                print(f"Skipped; enter [device].host manually in {config_file} and restart "
+                      "to connect.")
+                return
+            try:
+                address = str(ip_address(answer))
+            except ValueError:
+                print("That is not an IPv4 address.")
+                continue
+            break
+    elif len(candidates) == 1:
+        if not _confirm_collector(candidates[0]):
+            print(f"Skipped; set [device].host in {config_file} and restart to connect.")
+            return
+        address = candidates[0]["ip"]
+    else:
+        print("Found Windows devices:")
+        address = _choose_collector(candidates)
+        if address is None:
+            print(f"Skipped; set [device].host in {config_file} and restart to connect.")
+            return
+
+    try:
+        config.write_config(config.ConfigWrite("device", "host", address),
+                            config.ConfigWrite("device", "port", config.DEFAULT_DEVICE_PORT),
+                            path=config_file, preserve_mtime=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"Could not save [device] to {config_file} ({exc}); the address must be set "
+              "there before the Server can connect.")
+        return
+    print(f"Collector saved: {address}:{config.DEFAULT_DEVICE_PORT} "
+          f"in {config_file}. The Server connects to it after start.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m server.app", description="场馆预约助手主服务")
     parser.add_argument("--host", default=LOOPBACK,
@@ -274,6 +389,7 @@ def main() -> None:
     elif not config_file.is_file():
         print(f"{config_file} not found. The server starts without business configuration: "
               "set [device] after the first start, then fetch a Token in the browser.")
+    configure_collector(config_file)
     try:
         listeners.run(app, args.host, args.port)
     except OSError as exc:

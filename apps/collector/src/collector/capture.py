@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import socket
 import subprocess
 import sys
@@ -24,12 +23,11 @@ from time import monotonic
 
 from protocol.messages import Credential
 
-from collector.settings import INBOX_PATH, INBOX_TIMEOUT
+from collector.settings import INBOX_PATH, INBOX_TIMEOUT, inbox_url
 
 log = logging.getLogger("collector")
 
 ADDON = Path(__file__).with_name("mitm_addon.py")
-LOOPBACK = "127.0.0.1"
 KIND_CREDENTIAL = "credential"
 KIND_TOKEN = "token"
 MITM_STARTUP_TIMEOUT = 12.0
@@ -98,19 +96,18 @@ class Capture:
     # ── 本地 HTTP 接收 ─────────────────────────────────────
     def start_http_receiver(self) -> None:
         """在守护线程里监听回环端口；每个 POST 交回事件循环处理。"""
+        host, port = self.settings.inbox_host, self.settings.inbox_port
         try:
-            server = _Receiver((LOOPBACK, self.settings.inbox_port), _Handler)
+            server = _Receiver((host, port), _Handler)
         except OSError as exc:
-            raise RuntimeError(
-                f"凭证接收端无法监听 {LOOPBACK}:{self.settings.inbox_port}：{exc}") from None
+            raise RuntimeError(f"凭证接收端无法监听 {host}:{port}：{exc}") from None
         server.receive = self.receive
         thread = threading.Thread(target=server.serve_forever, args=(0.1,),
                                   name="credential-inbox", daemon=True)
         thread.start()
         self.http_server = server
         self.http_thread = thread
-        log.info("[capture] 凭证接收已就绪：http://%s:%d%s", LOOPBACK,
-                 self.settings.inbox_port, INBOX_PATH)
+        log.info("[capture] 凭证接收已就绪：http://%s:%d%s", host, port, INBOX_PATH)
 
     async def stop_http_receiver(self) -> None:
         server, thread = self.http_server, self.http_thread
@@ -191,14 +188,14 @@ def _spawn(settings) -> subprocess.Popen:
     exe = Path(sys.executable).with_name("mitmdump.exe")
     if not exe.is_file():
         raise OSError(f"未找到 {exe}；请重新安装采集端依赖")
+    # 投递地址作为脚本参数传给 addon：不依赖可能残留旧值的环境变量。
     command = [str(exe), "--listen-host", settings.mitm_host,
                "--listen-port", str(settings.mitm_port), "-s", str(ADDON),
-               "--set", f"scripts={ADDON}"]
+               "-s", f"scripts={inbox_url(settings.inbox_host, settings.inbox_port)}"]
     log.info("[mitm] 启动命令: %s", " ".join(command))
     return subprocess.Popen(
         command, cwd=str(ADDON.parent), stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
-        env=os.environ,
         creationflags=subprocess.CREATE_NO_WINDOW)
 
 
@@ -234,10 +231,9 @@ class _Receiver(ThreadingHTTPServer):
 class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         # 凭证只接受本机插件的投递：监听端口之外的来源与路径一律拒绝。
-        if self.path != INBOX_PATH or self.client_address[0] != LOOPBACK:
-            log.warning("[capture] 拒绝凭证投递：来源 %s，路径 %s",
-                        self.client_address[0], self.path)
-            self.send_response(404 if self.client_address[0] == LOOPBACK else 403)
+        if self.path != INBOX_PATH:
+            log.warning("[capture] 拒绝凭证投递：路径 %s", self.path)
+            self.send_response(404)
             self.end_headers()
             return
         length = int(self.headers.get("Content-Length") or 0)
