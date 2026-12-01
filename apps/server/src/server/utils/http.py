@@ -36,9 +36,6 @@ URL_GEN = BASE_URL + "/api/blade-base/captcha/generate/d"
 URL_CHK = BASE_URL + "/api/blade-base/captcha/check/d"
 URL_SAVE = BASE_URL + "/api/blade-app/qywx/saveOrder"
 URL_QUERY = BASE_URL + "/api/blade-app/qywx/getOrderTimeConfigList"
-URL_USER = BASE_URL + "/api/blade-app/qywx/getUserInfoByUserid"
-URL_GYMS = BASE_URL + "/api/blade-app/qywx/getAppGymPageByCustomerId"
-URL_GROUNDS = BASE_URL + "/api/blade-app/qywx/getAppGroundPageByGymId"
 
 _REFRESH_OPERATION_BUDGET = 5.0
 _REFRESH_PROCESS_TIMEOUT = 7.0
@@ -138,74 +135,6 @@ def classify_order_reply(reply: dict) -> tuple[str, str]:
     if not message or message == "non-json":
         return "error", "❌ 响应异常"
     return "error", "❌ 下单失败"
-
-
-async def _get_data(url: str, params: dict, what: str) -> object:
-    try:
-        response = await limited_get(url, params=params, quiet=True, timeout=10.0)
-    except Exception as exc:
-        raise RuntimeError(f"{what}查询网络异常: {exc}") from None
-    if response.status_code != 200:
-        raise RuntimeError(f"{what}查询 HTTP {response.status_code}")
-    try:
-        payload = response.json()
-    except ValueError:
-        raise RuntimeError(f"{what}查询返回非 JSON") from None
-    if not isinstance(payload, dict) or not payload.get("success"):
-        message = str((payload or {}).get("msg") or "").strip()
-        raise RuntimeError(f"{what}查询失败: {message or (payload or {}).get('code')}")
-    return payload.get("data")
-
-
-async def get_profile_once(user_id: str, token: str) -> dict:
-    """Signed-in account: [user] 的 id / customer_id / name / tel 都来自这里。"""
-    data = await _get_data(URL_USER, {"userid": user_id, "token": token}, "用户信息")
-    if not isinstance(data, dict):
-        raise RuntimeError("用户信息查询返回格式异常")
-    profile = {"id": str(data.get("code") or ""), "customer_id": str(data.get("id") or ""),
-               "name": str(data.get("name") or ""), "tel": str(data.get("tel") or "")}
-    missing = [key for key, value in profile.items() if not value]
-    if missing:
-        raise RuntimeError(f"用户信息缺少字段: {', '.join(missing)}")
-    return profile
-
-
-async def list_gyms_once(user_id: str, token: str) -> list[dict]:
-    """Every gym the account can see; paged until `total` records are collected."""
-    records: list[dict] = []
-    page = 1
-    size = 50
-    while True:
-        data = await _get_data(URL_GYMS, {"userid": user_id, "token": token,
-                                         "current": page, "size": size, "gymName": ""},
-                               "场馆列表")
-        if not isinstance(data, dict) or not isinstance(data.get("records"), list):
-            raise RuntimeError("场馆列表查询返回格式异常")
-        records.extend(record for record in data["records"] if isinstance(record, dict))
-        total = int(data.get("total") or 0)
-        if not data["records"] or len(records) >= total:
-            return records
-        page += 1
-
-
-async def list_grounds_once(user_id: str, token: str, gym_id: str) -> list[dict]:
-    """Every court of one gym; paged until `total` records are collected."""
-    records: list[dict] = []
-    page = 1
-    size = 50
-    while True:
-        data = await _get_data(URL_GROUNDS, {"userid": user_id, "token": token,
-                                             "gymId": gym_id, "current": page,
-                                             "size": size, "status": "",
-                                             "startTime": "", "endTime": "", "groundId": ""},
-                               "场地列表")
-        if not isinstance(data, dict) or not isinstance(data.get("records"), list):
-            raise RuntimeError("场地列表查询返回格式异常")
-        records.extend(record for record in data["records"] if isinstance(record, dict))
-        total = int(data.get("total") or 0)
-        if not data["records"] or len(records) >= total:
-            return records
-        page += 1
 
 
 async def get_order_once(venue_id: str, venue_name: str, court_id: str,

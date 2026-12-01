@@ -11,14 +11,14 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import date as Date
+from pathlib import Path
 
-import uvicorn
-from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi import FastAPI, HTTPException, WebSocket
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from server import paths
+from server import listeners, paths
 from server.engine import engine
 
 WEB_DIST = paths.WEB_DIST
@@ -73,6 +73,11 @@ def _venue_or_404(venue: str | None) -> str:
         return engine.runtime.venue(venue).category
     except KeyError as exc:
         raise HTTPException(404, str(exc.args[0] if exc.args else exc)) from None
+
+
+@app.get("/api/health")
+async def health():
+    return {"app": "badminton-server", "status": "ok"}
 
 
 @app.get("/api/state")
@@ -171,18 +176,6 @@ async def token_fetch():
     return await engine.fetch_token(only_if_idle=True)
 
 
-@app.get("/api/token")
-async def token_export(request: Request):
-    """Local setup tool only: hand the in-memory token to `python -m server.setup`."""
-    peer = request.client.host if request.client else ""
-    if peer not in ("127.0.0.1", "::1"):
-        raise HTTPException(403, "Token 只提供给本机 setup 命令")
-    token = engine.runtime.token
-    if not token:
-        return {"ok": False, "msg": "尚未取得 Token：请先启动采集端并在页面上获取一次"}
-    return {"ok": True, "token": token, "msg": ""}
-
-
 @app.get("/api/orders")
 async def orders_ep():
     return await engine.orders.submit("refresh")
@@ -225,18 +218,38 @@ async def stream_ep():
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m server.app", description="场馆预约助手主服务")
-    parser.add_argument("--host", default="127.0.0.1",
-                        help="监听地址（默认 127.0.0.1；经 Tailscale 访问时填 Tailscale 地址或 0.0.0.0）")
+    parser.add_argument("--no-tailnet", action="store_true",
+                        help="listen on loopback only, even when Tailscale is available")
     parser.add_argument("--port", type=int, default=8000, help="监听端口（默认 8000）")
     parser.add_argument("--data-dir", default="",
                         help="数据目录，存放 config.toml 与 logs/（默认当前目录）")
+    parser.add_argument("--config-template", type=Path,
+                        help="template copied on first startup when config.toml is missing")
     args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535.")
     if args.data_dir:
         os.environ["SERVER_DATA_DIR"] = args.data_dir
     config_file = paths.config_path(paths.data_dir())
     if not config_file.is_file():
-        parser.error(f"{config_file} 不存在：请先复制 config.example.toml 并填写")
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+        if args.config_template is None:
+            parser.error(f"{config_file} is missing; start the server with the launcher.")
+        try:
+            template = args.config_template.read_bytes()
+            config_file.parent.mkdir(parents=True, exist_ok=True)
+            with config_file.open("xb") as file:
+                file.write(template)
+        except FileExistsError:
+            if not config_file.is_file():
+                parser.error(f"{config_file} is not a file.")
+        except OSError as exc:
+            parser.error(f"Could not initialize {config_file}: {exc}")
+        else:
+            parser.exit(2, f"Created {config_file}. Replace the YOUR_* values, then run the launcher again.\n")
+    try:
+        listeners.run(app, args.port, tailnet=not args.no_tailnet)
+    except OSError as exc:
+        parser.error(f"Could not start the server: {exc}")
 
 
 if __name__ == "__main__":

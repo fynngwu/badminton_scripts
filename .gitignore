@@ -1,5 +1,7 @@
 # Python
 .venv/
+/.uv/
+/.uv-cache/
 venv/
 web/node_modules/
 __pycache__/

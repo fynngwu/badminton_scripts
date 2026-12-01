@@ -30,13 +30,13 @@
 ```
 apps/server/src/server/
 ├── app.py                 FastAPI 壳：HTTP 路由、SSE、静态页面、WebSocket 入口；不含业务细节
+├── listeners.py           回环与 Tailnet IPv4 绑定；按实际连接地址限制访问
 ├── engine.py              Engine 装配：运行时根节点、配置热重载、凭证存储、VidPool、
 │                          CollectorLink、任务入口 control_job、生命周期与跨天重启、日志缓冲
 ├── booking.py             Booking：查询/刷新场地、全部下单入口 reserve_target、
 │                          当前订单协调、订单列表刷新/取消/核对、鉴权失败恢复
 ├── device.py              CredentialStore（唯一凭证写入点）与 CollectorLink（唯一采集端连接）
 ├── diagnostics/snapshot.py 命令行诊断快照（运行态 + 采集端 + 可疑日志），不上传
-├── setup.py               一次性配置生成器：账号、场馆、场地由接口获取，写 config.toml（先备份）
 ├── structures/
 │   ├── common.py          ReservationTarget
 │   ├── config.py          User / AutoConfig / Config（用户意图）
@@ -116,6 +116,7 @@ Runtime（state.py）
 
 | 方法 | 路径 | 请求体 / 返回 |
 |---|---|---|
+| GET | `/api/health` | 固定应用标识 `badminton-server` 与运行状态 `ok` |
 | GET | `/api/state` | `engine.snapshot()`：`config`、`jobs`、`courts`、`logs`、`leak_found`、`orders`、`order`、`device` |
 | GET | `/api/stream` | SSE：`snapshot`、`device.updated`、`jobs`、`log`、`config.updated`、`refresh.reset/done`、`order.state/settled`、`orders.updated`、`leak.found`；20s 无事件发 `: ping` |
 | PATCH | `/api/config` | `venue`、`offset_days`、`token`、`slot_start`、`slot_end`、`save_order_at`、`court_no`、`daily_restart` |
@@ -126,7 +127,6 @@ Runtime（state.py）
 | POST | `/api/token/fetch` | 经 `CollectorLink` 请求采集端刷新 |
 | GET | `/api/device` | 与 `/api/state.device` 相同的采集端状态 |
 | WS | `/api/device/ws` | 采集端连接（服务端最多接受一个，第二个以 4409 关闭；网络访问由 Tailscale 控制） |
-| GET | `/api/token` | 仅供本机 `python -m server.setup` 读取内存中的 Token；非回环来源返回 403，不写文件、不写日志 |
 
 `venue` 由请求体显式给出，服务端不保存"当前选中场馆"。`snapshot().jobs` 包含按场馆的任务状态、VID 池状态与 `scheduler`（已注册任务与优先级、当前选中任务、当前 Operation、最近结果）；状态变化时以 1s 粒度发布 `jobs` 事件，不逐 tick 推送。
 
@@ -150,7 +150,6 @@ Runtime（state.py）
 ### 5.4 主服务 → 预约网站（`utils/http.py`）
 
 - `BASE_URL = https://reservation.sustech.edu.cn`；查询 `getOrderTimeConfigList`，下单 `saveOrder`，订单 `getOrderPageListByParam` / `getOrderDetailByParam` / `operatOrder`，验证码 `captcha/generate/d` + `captcha/check/d`。
-- 配置生成（`server.setup`）使用 `getUserInfoByUserid`（`code`→`[user].id`，`id`→`customer_id`）、`getAppGymPageByCustomerId`（场馆，`status=1` 为开放）、`getAppGroundPageByGymId`（场地，`id` 即 `groundId`）。
 - 鉴权失败（401/403 或业务鉴权失败）时在当前调用链内重新获取 Token 并重试一次；`saveOrder` 是**单次发送、不重试**。
 
 ## 6. 调度器
@@ -195,7 +194,8 @@ async def schedule():
 
 ## 8. 配置
 
-- 两个应用分别安装自己的 wheel，均依赖 Protocol wheel。各自的数据目录由 `--data-dir` 指定，默认为当前工作目录，与安装位置无关。主服务读写 `config.toml`、写 `logs/debug.log`；采集端读取 `collector.toml`、写 `collector.log`。
+- 主服务的 Linux 和 Windows 启动脚本从仓库根目录运行 `uv run --package badminton-server`，只同步主服务及其依赖。默认数据目录是脚本目录，监听回环地址；缺少配置时从模板初始化并提示编辑后重试，不覆盖现有配置。主服务写 `logs/debug.log`。若 `tailscale ip -4` 返回有效的 Tailnet IPv4，同时绑定该地址（不绑定 LAN 或通配地址）。Tailnet 只开放页面、静态资源、健康检查和只读状态；完整接口仅限回环。Tailnet 的访问策略由 Tailscale ACL 管理。
+- 采集端部署方式不变，数据目录由 `--data-dir` 指定（默认当前工作目录），读取 `collector.toml`、写 `collector.log`。
 - 主服务配置结构：`[user]`、`[order].token`、`[venues.<key>]`（`id`、`name`、`icon`、`offset_days`）、`[venues.<key>.auto]`（`slot_start`、`slot_end`、`save_order_at`、`court_no`、`daily_restart`）、`[venues.<key>.courts]`。
 - `key` 只能是 `badminton` 或 `tennis`；场地编号与 ID 一律为字符串。
 - 写入是"读 → 改 → 解析校验 → 原子替换"，并保留 mtime 以免触发二次热重载；写入失败不会留下半截文件。
