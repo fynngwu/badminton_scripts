@@ -278,6 +278,8 @@ class Engine:
         self.credentials._listeners.append(self._publish_credential)
         self._link_task: asyncio.Task | None = None
         self._config_task: asyncio.Task | None = None
+        # 当前正在执行的任务对象：没有它时收到的凭证通知才是"新的初始化请求"。
+        self._config_running: asyncio.Task | None = None
         self._sync_requested = False
         # 正在查询业务数据并生成配置；只由同步任务改动。
         self.syncing = False
@@ -613,10 +615,16 @@ class Engine:
             不在采集端消息接收循环里同步完成。
         """
         self.runtime.token = self.credentials.token
-        if not self.sync_required() or self._config_task is not None:
+        if not self.sync_required():
+            return
+        task = self._config_running
+        if task is not None and not task.done():
+            # 初始化正在进行（含自动刷新 Token 后上报的新凭证）：不重复启动。
             return
         self._sync_requested = True
-        self._config_task = asyncio.create_task(self._sync_loop(), name="config-sync")
+        task = asyncio.create_task(self._sync_loop(), name="config-sync")
+        self._config_task = task
+        self._config_running = task
 
     # ── token ───────────────────────────────────────────────
     async def fetch_token(self, *, only_if_idle: bool = False) -> RefreshOutcome:
@@ -663,7 +671,13 @@ class Engine:
 
         async def run() -> None:
             nonlocal outcome
-            outcome = await self._sync_loop()
+            task = asyncio.current_task()
+            self._config_running = task
+            try:
+                outcome = await self._sync_loop()
+            finally:
+                if self._config_running is task:
+                    self._config_running = None
 
         self._config_task = asyncio.create_task(run(), name="config-sync")
         await asyncio.wait({self._config_task})
@@ -675,6 +689,8 @@ class Engine:
             self._sync_requested = False
             outcome = await self.sync_config()
             if not self._sync_requested:
+                if self._config_running is asyncio.current_task():
+                    self._config_running = None
                 return outcome
 
     async def sync_config(self) -> dict:
@@ -716,8 +732,22 @@ class Engine:
                 return self._setup_failed(
                     f"旧账号的{operation.label or '业务操作'}尚未结束"
                     f"（{operation.owner}），请稍后重新同步配置")
+        path = paths.config_path(paths.data_dir())
         try:
-            await setup.sync_config(credential, paths.config_path(paths.data_dir()))
+            try:
+                await setup.sync_config(credential, path)
+            except AuthRejected:
+                # 缓存凭证可能已过期：直接请求采集端刷新，再用最新完整凭证重新查询。
+                log.info("[配置] 鉴权失败，自动请求新 Token")
+                result = await self.link.request_refresh()
+                if not result["ok"]:
+                    return self._setup_failed(result["msg"])
+                new_credential = self.credentials.credential
+                if new_credential is None:
+                    return self._setup_failed("刷新后仍没有完整凭证")
+                if new_credential.user.id != credential.user.id:
+                    return self._setup_failed("刷新期间账号发生变化")
+                await setup.sync_config(new_credential, path)
         except AuthRejected as exc:
             return self._setup_failed(f"Token 已失效，请重新获取：{exc}")
         except SetupError as exc:
