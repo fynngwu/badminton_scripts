@@ -60,7 +60,7 @@ def _runtime() -> dict:
 
     running = [f"{names.get(key, venue)}/{task['name']}"
                for task in (jobs.get("scheduler") or {}).get("tasks") or []
-               if task.get("state") in ("executing", "handoff", "ready")
+               if task.get("state") == "executing"
                for key, venue in [_task_venue(task)]]
     if (jobs.get("vid") or {}).get("running"):
         running.append("VID")

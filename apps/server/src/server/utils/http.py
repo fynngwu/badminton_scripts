@@ -158,13 +158,7 @@ def auth_error(message: str) -> dict:
 
         只说明原因，不标记 auth_fail：这不是服务端的鉴权拒绝，也不应再触发恢复。
     """
-    return {"ok": False, "auth_fail": False, "sent": False,
-            "error": message, "msg": message}
-
-
-def cancelled_error(message: str) -> dict:
-    """任务被主动停止或被抢占，请求没有发出；调用方据此恢复 Operation 时间戳。"""
-    return {**auth_error(message), "cancelled": True}
+    return {"ok": False, "auth_fail": False, "error": message, "msg": message}
 
 
 def _failed(error: str, auth_fail: bool = False) -> dict:
@@ -351,13 +345,11 @@ async def save_order_once(
     *, vid: str, venue_id: str, venue_name: str, court_id: str,
     court_name: str, date: str, start: str, end: str, token: str,
     user_id: str, customer_id: str, customer_name: str, customer_tel: str,
-    should_stop: Callable[[], bool] = lambda: False,
 ) -> dict:
     """One POST saveOrder. Return the raw response dict; no events, no recovery.
 
         所有实际发送（手动、自动、检漏、鉴权重发）共用同一个最小间隔，间隔不足时
-        等待剩余时间。真正发出的请求一律标记 sent=True，包括网络异常与鉴权失败；
-        只有限流等待期间任务被停止才返回 {"sent": False, "cancelled": True}。
+        等待剩余时间。真正发出的请求一律标记 sent=True，包括网络异常与鉴权失败。
         鉴权拒绝标记 auth_fail 且不算未确认；超时与连接中断仍标记 uncertain。
     """
     global _save_sent_at
@@ -383,10 +375,6 @@ async def save_order_once(
         log.info("下单限流 %s 等待 %.2fs（距上次下单不足 %.0fs）",
                  tag, delay, _SAVE_ORDER_MIN_INTERVAL)
         await asyncio.sleep(delay)
-    if should_stop():
-        log.info("下单 %s 等待限流期间任务已停止：未发出预约请求", tag)
-        return {"sent": False, "cancelled": True,
-                "msg": "任务已停止：未发出预约请求"}
     _save_sent_at = time.monotonic()
     sent_at = format_stamp()
     started = time.monotonic()
