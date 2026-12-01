@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -41,6 +42,10 @@ URL_GROUNDS = BASE_URL + "/api/blade-app/qywx/getAppGroundPageByGymId"
 
 _REFRESH_OPERATION_BUDGET = 5.0
 _REFRESH_PROCESS_TIMEOUT = 7.0
+# 下单接口的全局最小发送间隔：任意两次实际发出 saveOrder 的时间差不少于该值。
+_SAVE_ORDER_MIN_INTERVAL = 4.0
+_save_lane = asyncio.Lock()
+_save_sent_at: float | None = None
 _NAV_TITLE = "场地预约"
 _SEARCH_TITLE = "请输入搜索的场馆"
 
@@ -257,12 +262,57 @@ async def get_order_once(venue_id: str, venue_name: str, court_id: str,
             "rules": BookingRules.from_query(payload.get("data"))}
 
 
+def _save_wait() -> float:
+    """距离下一次允许发送 saveOrder 还需等待的秒数；0 表示现在可以发送。"""
+    if _save_sent_at is None:
+        return 0.0
+    return max(0.0, _SAVE_ORDER_MIN_INTERVAL - (time.monotonic() - _save_sent_at))
+
+
+async def _save_slot(mode: str, tag: str, should_stop) -> tuple[bool, str]:
+    """取得下单发送权；返回 (是否可以发送, 不能发送的原因)。
+
+        所有模式与重试共用同一个发送时间记录。手动与检漏可以等待剩余间隔，等待后重新
+        检查任务是否已停止；自动模式必须在触发时刻发出，间隔不足时放弃本次下单。
+    """
+    global _save_sent_at
+    wall = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+    if _save_wait() <= 0:
+        # 快路径：满足间隔时不做额外等待，自动模式的触发时刻不被推迟。
+        _save_sent_at = time.monotonic()
+        log.info("下单 %s 发送 @ %s", tag, wall)
+        return True, ""
+    if mode == "auto":
+        wait = _save_wait()
+        log.warning("自动模式放弃本次下单：距上次下单不足 %.0fs（还需 %.1fs）",
+                    _SAVE_ORDER_MIN_INTERVAL, wait)
+        return False, f"距上次下单不足 {_SAVE_ORDER_MIN_INTERVAL:.0f}s，本次取消"
+    async with _save_lane:
+        wait = _save_wait()
+        if wait > 0:
+            log.info("下单限流 %s 等待 %.2fs（距上次下单不足 %.0fs）",
+                     tag, wait, _SAVE_ORDER_MIN_INTERVAL)
+            await asyncio.sleep(wait)
+        if should_stop():
+            log.info("下单 %s 等待限流期间任务已停止：未发出预约请求", tag)
+            return False, "任务已停止：未发出预约请求"
+        _save_sent_at = time.monotonic()
+        log.info("下单 %s 发送 @ %s", tag,
+                 datetime.now().strftime("%H:%M:%S.%f")[:-3])
+        return True, ""
+
+
 async def save_order_once(
     *, vid: str, venue_id: str, venue_name: str, court_id: str,
     court_name: str, date: str, start: str, end: str, token: str,
     user_id: str, customer_id: str, customer_name: str, customer_tel: str,
+    mode: str = "manual", should_stop: Callable[[], bool] = lambda: False,
 ) -> dict:
-    """One POST saveOrder. Return the raw response dict; no events, no retry."""
+    """One POST saveOrder. Return the raw response dict; no events, no retry.
+
+        实际发送受全局最小间隔约束：manual / leak 等待剩余间隔后发送，auto 间隔不足时
+        返回 {"sent": False, "msg": 原因}，调用方据此取消本次下单。
+    """
     start_at = f"{date} {start}:00"
     end_at = f"{date} {end}:00"
     now = datetime.now()
@@ -280,6 +330,9 @@ async def save_order_once(
         "userNum": "1",
     }
     tag = f"[{venue_name}] {court_name}"
+    allowed, reason = await _save_slot(mode, tag, should_stop)
+    if not allowed:
+        return {"sent": False, "msg": reason}
     sent_at = format_stamp()
     started = time.monotonic()
     log.info("→ 下单 %s 发送 @ %s (vid=%s…)", tag, sent_at[11:], vid[:8])

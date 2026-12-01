@@ -211,7 +211,7 @@ class Booking:
         should_stop: Callable[[], bool],
     ) -> dict:
         link_id = f"{scope}:{venue}:{uuid4().hex}"
-        cancelled = {"ok": False, "kind": "cancelled", "link_id": link_id,
+        cancelled = {"ok": False, "kind": "cancelled", "link_id": link_id, "sent_at": "",
                      "msg": "任务已停止：未发出预约请求"}
         if should_stop():
             return cancelled
@@ -259,12 +259,15 @@ class Booking:
                 self.release_order(order)
                 return "cancelled", "任务已停止：未发出预约请求", {}
             order.phase = "sending"
-            order.sent_at = format_stamp()
             reply = await self._save_order(
-                order.vid, order, self.runtime.token)
+                order.vid, order, self.runtime.token, should_stop)
+            if reply.get("sent") is False:
+                # 限流放弃或等待期间停止：没有发出请求，不产生订单核对义务。
+                self.release_order(order)
+                order.sent_at = ""
+                return "cancelled", str(reply.get("msg") or "未发出预约请求"), {}
+            order.sent_at = str(reply.get("sent_at") or format_stamp())
             order.returned_at = str(reply.get("returned_at") or format_stamp())
-            if reply.get("sent_at"):
-                order.sent_at = str(reply["sent_at"])
         except asyncio.CancelledError:
             if order.phase == "preparing":
                 self.release_order(order)
@@ -330,7 +333,7 @@ class Booking:
         order.returned_at = str(outcome.get("returned_at") or "")
 
     async def _save_order(self, vid: str, order: OrderAttempt,
-                          token: str) -> dict:
+                          token: str, should_stop: Callable[[], bool]) -> dict:
         user = self.runtime.config.user
         return await save_order_once(
             vid=vid, venue_id=order.target.venue_id,
@@ -341,6 +344,8 @@ class Booking:
             token=token,
             user_id=user.id, customer_id=user.customer_id,
             customer_name=user.name, customer_tel=user.tel,
+            # 下单发送限流按预约模式处理：自动模式不等待，直接在触发时刻发出。
+            mode=order.scope, should_stop=should_stop,
         )
 
     async def publish_order_result(self, venue: str, court_no: str,
