@@ -62,11 +62,21 @@ export type RefreshState = {
   date: string
 }
 
+/** 检漏整轮进度：逐日期并发查询全部配置场地。 */
 export type LeakState = {
   running: boolean
   msg: string
   dates: string[]
-  paused: boolean
+  /** 当前查询日期；本轮开始前为空。 */
+  date: string
+  /** 本次查询的场地总数（来自实际配置）。 */
+  total: number
+  /** 已返回结果的场地数。 */
+  done: number
+  /** 本次查询在途与已完成的场地合计，running_count - done 即查询中数量。 */
+  running_count: number
+  ok: number
+  failed: number
 }
 
 export type VenueJobs = {

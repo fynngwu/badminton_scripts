@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 
 from server.booking import apply_refresh
 from server.structures.common import ReservationTarget
-from server.structures.job import Task
+from server.structures.job import LeakRound, Task
 from server.utils.timefmt import format_stamp
 
 log = logging.getLogger("court")
@@ -67,21 +67,6 @@ class LeakTask(Task):
             slots.append((start, end))
         return slots
 
-    @staticmethod
-    def _paused(tuning, now: datetime) -> bool:
-        current = now.strftime("%H:%M")
-        return tuning.leak_pause_start <= current < tuning.leak_pause_end
-
-    def _query_budget(self, now: datetime) -> float:
-        if self._paused(self.tuning, now):
-            return 0.0
-        pause_start = datetime.fromisoformat(
-            f"{now.date()}T{self.tuning.leak_pause_start}")
-        if now < pause_start:
-            return min(self.QUERY_BUDGET,
-                       max(0.0, (pause_start - now).total_seconds() - 0.1))
-        return self.QUERY_BUDGET
-
     def _wait(self) -> None:
         self._next_check = (time.monotonic()
                             + max(0.0, float(self.tuning.leak_interval)))
@@ -110,12 +95,8 @@ class LeakTask(Task):
             self.state.msg = "预约已确认，检漏已停止"
             self.finish()
             return
-        now = datetime.now()
-        if self._query_budget(now) < self.QUERY_BUDGET:
-            self.state.msg = (f"每日暂停 {self.tuning.leak_pause_start}–"
-                              f"{self.tuning.leak_pause_end}")
-        elif time.monotonic() >= self._next_check:
-            if self._dates(now):
+        if time.monotonic() >= self._next_check:
+            if self._dates(datetime.now()):
                 self.priority = self.PRIORITY
             else:
                 self._wait()
@@ -123,6 +104,7 @@ class LeakTask(Task):
 
     def run(self) -> None:
         self.state.scanning = True
+        self.state.round = LeakRound()
         try:
             self.runtime.jobs.start_operation(
                 self.id, self._scan_round(), "检漏整轮查询")
@@ -144,7 +126,10 @@ class LeakTask(Task):
             for date in self._dates(datetime.now()):
                 if self.stop_requested:
                     return self._stopped()
-                round_ = await self._scan_date(date)
+                # 每个日期都从零开始计数：进度只描述本次查询的整轮场地。
+                progress = LeakRound(date=date)
+                self.state.round = progress
+                round_ = await self._scan_date(date, progress)
                 if round_.auth_fail is not None:
                     return await self._recover_auth(round_.auth_fail)
                 if round_.reserved:
@@ -167,45 +152,46 @@ class LeakTask(Task):
             self.state.msg = f"Token 恢复失败：{token.get('msg') or '未知错误'}"
         return failure
 
-    async def _scan_date(self, date: str) -> _Round:
-        """并发查询目标日期的全部场地，按完成顺序处理，发现空位立即下单。"""
+    async def _scan_date(self, date: str, progress: LeakRound) -> _Round:
+        """并发查询目标日期的全部配置场地，按完成顺序处理，发现空位立即下单。"""
         gym = self.runtime.venues.get(self.venue)
         # 配置热重载可能已经使场馆或场地失效。
         if gym is None or not gym.supports_leak:
             self.state.msg = "场馆已不支持检漏，检漏已停止"
             self.finish()
             return _Round(reserved=False)
-        courts = list(gym.courts.values())[:10]
+        courts = list(gym.courts.values())
         if not courts:
             self.state.msg = "未配置场地"
             return _Round(reserved=False)
-        budget = self._query_budget(datetime.now())
-        if budget < self.QUERY_BUDGET:
-            return _Round(reserved=False)
-        queries = [asyncio.create_task(self._query(court, date, budget))
+        # 全部配置场地同时发起查询（不限数量）；running 为已完成与在途的合计。
+        progress.total = progress.running = len(courts)
+        queries = [asyncio.create_task(self._query(court, date))
                    for court in courts]
-        self.state.msg = f"正在并发查询 {date} 的 {len(courts)} 块场地"
         try:
             for completed in asyncio.as_completed(queries):
                 # 查询异常在 _query 内已转为失败结果；这里只按完成顺序处理。
                 query = await completed
+                if query.result.get("ok"):
+                    progress.ok += 1
+                else:
+                    progress.failed += 1
+                    log.warning("%s 检漏 %s %s 查询失败：%s", self.tag, date,
+                                query.court_no, query.result.get("error", "未知错误"))
+                progress.done += 1
                 if self.stop_requested:
                     return _Round(reserved=False)
                 if not query.result.get("ok"):
-                    self.state.msg = (
-                        f"查询失败，等待重试：{query.result.get('error', '未知错误')}")
-                    log.warning("%s 检漏 %s %s", self.tag, date, self.state.msg)
                     if query.result.get("auth_fail"):
+                        self.state.msg = "鉴权失败，正在自动获取 Token"
                         return _Round(reserved=False, auth_fail=query.result)
                     continue
                 if query.live is None:
-                    self.state.msg = "场地配置已变化，查询结果已丢弃"
                     continue
                 target = self._target(query.live, date)
                 if target is not None:
                     await self._reserve(query.live, date, *target)
                     return _Round(reserved=True)
-                self.state.msg = f"已检查 {date} {query.court_no}，正在检查其余场地"
             return _Round(reserved=False)
         finally:
             # Operation 结束前必须取消并回收全部查询子任务。
@@ -213,9 +199,10 @@ class LeakTask(Task):
                 query.cancel()
             await asyncio.gather(*queries, return_exceptions=True)
 
-    async def _query(self, court, date: str, budget: float) -> _Query:
+    async def _query(self, court, date: str) -> _Query:
+        # 单块场地的预算即整轮预算；查询总量受 utils/http.py 的 GET 限流约束。
         result = await self.booking.query_court(
-            self.venue, court, date, budget, quiet=True)
+            self.venue, court, date, self.QUERY_BUDGET, quiet=True)
         live = apply_refresh(self.runtime, self.venue, court.no, result, date)
         return _Query(court_no=court.no, result=result, live=live)
 
@@ -290,18 +277,21 @@ def start_leak(runtime, booking, tuning, fetch_token, venue: str) -> dict:
     state.msg = "等待检查"
     state.found = None
     state.scanning = False
-    state.cursor = 0
+    state.round = LeakRound()
     runtime.jobs.register(LeakTask(runtime, booking, tuning, fetch_token, venue))
     log.info("%s 检漏模式已启动", gym.label)
     return {"ok": True}
 
 
-def leak_state(jobs, tuning, venue: str) -> dict:
+def leak_state(jobs, venue: str) -> dict:
     state = jobs.state(venue).leak
+    progress = state.round
     return {
         "running": f"leak:{venue}" in jobs.registered,
         "msg": state.msg, "dates": LeakTask._leak_dates(),
-        "paused": LeakTask._paused(tuning, datetime.now()),
+        "date": progress.date, "total": progress.total, "done": progress.done,
+        "running_count": progress.running, "ok": progress.ok,
+        "failed": progress.failed,
     }
 
 

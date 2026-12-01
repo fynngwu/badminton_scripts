@@ -41,8 +41,6 @@ class Tuning:
     token_refresh_timeout_sec: float = 5.0
 
     leak_interval: float = 10.0
-    leak_pause_start: str = "19:55"
-    leak_pause_end: str = "20:05"
 
     vid_timeout: float = 2.0
     vid_max_age: float = 7.9
@@ -402,7 +400,7 @@ class Engine:
         jobs = {"auto": auto_state(self.runtime, venue),
                 "refresh": self.refresh.refresh_state(venue)}
         if self.runtime.venue(venue).supports_leak:
-            jobs["leak"] = leak_state(self.runtime.jobs, self.tuning, venue)
+            jobs["leak"] = leak_state(self.runtime.jobs, venue)
         return jobs
 
     def _system(self) -> dict:

@@ -51,11 +51,27 @@ class RefreshState:
 
 
 @dataclass
+class LeakRound:
+    """一轮检漏查询的实时进度：逐日期并发查询全部配置场地。
+
+        total 为本次查询的场地总数；done 为已返回（成功或失败）的数量；
+        running 为 done + 已在途的查询数，因此 running - done 即查询中的场地数。
+    """
+
+    date: str = ""
+    total: int = 0
+    done: int = 0
+    running: int = 0
+    ok: int = 0
+    failed: int = 0
+
+
+@dataclass
 class LeakState:
     msg: str = "未启动"
     scanning: bool = False
     found: dict | None = None
-    cursor: int = 0
+    round: LeakRound = field(default_factory=LeakRound)
 
 
 @dataclass

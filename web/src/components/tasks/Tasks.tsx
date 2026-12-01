@@ -126,7 +126,7 @@ export function Tasks({ app, venue, notify, onOpenSettings }: {
       {gym.supports_leak && leak && (
         <Panel
           title="检漏"
-          desc="一轮并发查询全部场地，发现空位立即预约；有有效预约的日期自动跳过"
+          desc="一轮并发查询全部配置场地，发现空位立即预约；有有效预约的日期自动跳过"
           actions={<ToggleButton running={leak.running} label="检漏" busy={busy === 'leak'}
             onPress={() => void run('leak', () => venue.job('leak', !leak.running))} />}
           contentClassName="flex flex-col gap-3"
@@ -172,20 +172,34 @@ function AutoStatus({ auto }: { auto: AutoState }) {
 }
 
 function LeakStatus({ leak, found }: { leak: LeakState; found?: LeakRecord }) {
+  // 整轮进度：查询中 = 在途合计 - 已完成；查询结束后保持最后一次整轮结果。
+  const querying = Math.max(0, leak.running_count - leak.done)
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
-        <Chip tone={leak.running ? (leak.paused ? 'warning' : 'success') : 'default'}>
-          {leak.running ? (leak.paused ? '定时暂停' : '运行中') : '已停止'}
-        </Chip>
-        <Dot tone={leak.paused ? 'warning' : 'default'}>{leak.msg || '等待启动'}</Dot>
+        <Chip tone={leak.running ? 'success' : 'default'}>{leak.running ? '运行中' : '已停止'}</Chip>
+        <Dot tone={leak.failed ? 'warning' : 'default'}>{leak.msg || '等待启动'}</Dot>
       </div>
       <div className="flex flex-wrap gap-1.5">
         {leak.dates.map((date) => (
-          <Chip key={date} tone="accent">{date}</Chip>
+          <Chip key={date} tone={date === leak.date ? 'accent' : 'default'}>{date}</Chip>
         ))}
         {leak.dates.length === 0 && <span className="text-xs text-muted">当前没有目标日期</span>}
       </div>
+      {leak.running && leak.total === 0 && !leak.failed && (
+        <Dot tone="default">本轮到下次查询之间；下一轮会重新统计整轮场地进度</Dot>
+      )}
+      {leak.total > 0 && (
+        <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs">
+          <span className="font-mono">{leak.date}</span>
+          <span className="text-muted">场地总数 <b className="font-semibold text-foreground tabular-nums">{leak.total}</b></span>
+          <span className="text-muted">已完成 <b className="font-semibold text-foreground tabular-nums">{leak.done}</b></span>
+          <span className="text-muted">查询中 <b className="font-semibold text-foreground tabular-nums">{querying}</b></span>
+          <span className="text-muted">成功 <b className="font-semibold text-success tabular-nums">{leak.ok}</b></span>
+          <span className="text-muted">失败 <b className={`font-semibold tabular-nums ${leak.failed ? 'text-danger' : 'text-foreground'}`}>{leak.failed}</b></span>
+          {querying > 0 && <Chip tone="accent">并发查询中 {leak.done}/{leak.total}</Chip>}
+        </div>
+      )}
       {found && (
         <div className="flex flex-wrap gap-x-3 gap-y-1 rounded-lg border border-separator p-2 text-xs">
           <span className="font-medium">{found.name}</span>
