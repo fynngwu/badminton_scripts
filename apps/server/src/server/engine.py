@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from logging.handlers import TimedRotatingFileHandler
 
+from server import paths
 from server.structures import settings as config
 from server.booking import Booking
 from protocol.messages import Credential
@@ -28,7 +29,6 @@ from server.utils.timefmt import hm_minutes
 
 
 log = logging.getLogger("court")
-ROOT = config.ROOT
 
 
 @dataclass
@@ -79,10 +79,10 @@ def setup_logging():
     console = logging.StreamHandler()
     console.setLevel(logging.INFO)
     log.addHandler(console)
-    folder = ROOT / "logs"
-    folder.mkdir(exist_ok=True)
+    log_file = paths.log_path(paths.data_dir())
+    log_file.parent.mkdir(parents=True, exist_ok=True)
     archive = TimedRotatingFileHandler(
-        folder / "debug.log", when="midnight", backupCount=7, encoding="utf-8")
+        log_file, when="midnight", backupCount=7, encoding="utf-8")
     archive.suffix = "%Y-%m-%d"
     archive.setLevel(logging.DEBUG)
     archive.setFormatter(logging.Formatter(
@@ -273,14 +273,11 @@ class Engine:
         self.link = CollectorLink(
             self.credentials, default_wait=float(self.tuning.token_refresh_wait_sec))
         self.credentials._listeners.append(self._publish_credential)
-        self.reload_config(force=True)
-        log.info("[P6] 手动获取 Token 页面入口与按需鉴权恢复原则冲突："
-                 "保留既有页面入口（性能相关行为不变），未保留两套独立恢复机制")
 
     # ── configuration ──────────────────────────────────────
     def reload_config(self, force: bool = False) -> bool:
         try:
-            mtime = config.CONFIG_PATH.stat().st_mtime
+            mtime = paths.config_path(paths.data_dir()).stat().st_mtime
         except FileNotFoundError:
             return False
         if not force and mtime == self.config_mtime:
@@ -456,6 +453,9 @@ class Engine:
 
     # ── lifecycle ──────────────────────────────────────────
     async def start(self):
+        setup_logging()
+        if not self.reload_config(force=True):
+            raise RuntimeError(self.config_error or f"缺少配置文件：{paths.config_path(paths.data_dir())}")
         log.info("[系统] 服务已启动")
         self._watch_task = asyncio.create_task(self._watch_config(), name="watch-config")
         self._state_task = asyncio.create_task(self._publish_state_changes(), name="state-publisher")
@@ -478,7 +478,7 @@ class Engine:
         await close_cffi_session()
 
     async def _watch_config(self, poll: float = 1.0):
-        log.info("配置监听已启动: %s", config.CONFIG_PATH)
+        log.info("配置监听已启动: %s", paths.config_path(paths.data_dir()))
         last_today = datetime.now().date()
         while True:
             try:
@@ -548,4 +548,3 @@ class Engine:
 
 
 engine = Engine()
-setup_logging()

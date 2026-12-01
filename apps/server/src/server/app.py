@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import logging
@@ -11,15 +12,16 @@ import os
 from contextlib import asynccontextmanager
 from datetime import date as Date
 
+import uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from server.structures import settings as config
+from server import paths
 from server.engine import engine
 
-WEB_DIST = config.ROOT / "web" / "dist"
+WEB_DIST = paths.WEB_DIST
 
 
 # ══════════════════════════════════════════════════════
@@ -210,9 +212,19 @@ async def stream_ep():
 
 
 def main() -> None:
-    import uvicorn
-
-    uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info")
+    parser = argparse.ArgumentParser(prog="python -m server.app", description="场馆预约助手主服务")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="监听地址（默认 127.0.0.1；经 Tailscale 访问时填 Tailscale 地址或 0.0.0.0）")
+    parser.add_argument("--port", type=int, default=8000, help="监听端口（默认 8000）")
+    parser.add_argument("--data-dir", default="",
+                        help="数据目录，存放 config.toml 与 logs/（默认当前目录）")
+    args = parser.parse_args()
+    if args.data_dir:
+        os.environ["SERVER_DATA_DIR"] = args.data_dir
+    config_file = paths.config_path(paths.data_dir())
+    if not config_file.is_file():
+        parser.error(f"{config_file} 不存在：请先复制 config.example.toml 并填写")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 """Small local diagnostic snapshot.
 
-    python diagnostics.py
+    python -m server.diagnostics.snapshot
 
     Prints runtime state, collector connection status, suspicious log lines and
     recent stage timings. It never uploads anything and never prints the token value.
@@ -12,14 +12,14 @@ import logging
 import sys
 from datetime import datetime, timedelta
 
-from server.structures.settings import ROOT
+from server import paths
 from server.engine import engine
 
-LOG_FILE = ROOT / "logs" / "debug.log"
+LOG_FILE = paths.log_path(paths.data_dir())
 LOG_WINDOW_MIN = 10
 MAX_LOG_LINES = 200
 STAGE_LINES = 80
-DEPENDENCIES = ("curl_cffi", "opencv-python", "pillow", "numpy", "fastapi",
+DEPENDENCIES = ("curl_cffi", "opencv-python-headless", "pillow", "numpy", "fastapi",
                 "uvicorn", "websockets")
 SUSPICIOUS = (
     "Token 获取失败", "鉴权失败", "采集端", "Traceback", "异常", "超时", "未确认",
@@ -190,6 +190,7 @@ def render(report: dict) -> str:
 
 
 def main() -> int:
+    engine.reload_config(force=True)
     now = datetime.now()
     print(render({"created_at": now.strftime("%Y-%m-%d %H:%M:%S"),
                   "env": _env(), "runtime": _runtime(), "collector": _collector(),

@@ -23,6 +23,13 @@ logs/
 .DS_Store
 Thumbs.db
 config.toml
+collector.toml
+collector.log*
+
+# 本地构建与交付
+/apps/*/build/
+/packages/*/build/
+/dist/
 
 # 本地工作笔记
 .audit/

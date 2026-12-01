@@ -5,12 +5,15 @@
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
 import os
 import sys
 import time
+import tomllib
 from dataclasses import dataclass
+from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from threading import Thread
 
@@ -19,7 +22,8 @@ from protocol.messages import Credential
 from collector.connection import ServerConnection
 from collector.inbox import CredentialInbox
 from collector.mitmdump import MitmProxy
-from collector.window import refresh as refresh_window
+if sys.platform == "win32":
+    from collector.window import refresh as refresh_window
 
 
 log = logging.getLogger("collector")
@@ -29,7 +33,13 @@ NAV_TITLE = "场地预约"
 SEARCH_TITLE = "请输入搜索的场馆"
 OPERATION_BUDGET = 5.0
 PROCESS_TIMEOUT = 7.0
-CONFIG_PATH = Path(os.environ.get("COLLECTOR_CONFIG") or Path.cwd() / "collector.toml")
+CONFIG_NAME = "collector.toml"
+LOG_NAME = "collector.log"
+
+
+def data_dir(explicit: Path | None) -> Path:
+    chosen = explicit or os.environ.get("COLLECTOR_DATA_DIR") or Path.cwd()
+    return Path(chosen).expanduser().resolve()
 
 
 @dataclass(frozen=True)
@@ -41,11 +51,7 @@ class Settings:
     device: str = "windows-collector"
 
     @classmethod
-    def from_file(cls, path: Path) -> "Settings":
-        import tomllib
-
-        if not path.is_file():
-            return cls()
+    def from_file(cls, path: Path) -> Settings:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
         mitm = data.get("mitm") or {}
         device = data.get("device") or {}
@@ -121,36 +127,53 @@ def server_websocket(settings: Settings) -> str:
     return f"ws://{server}/api/device/ws"
 
 
-def setup_logging() -> None:
-    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s",
-                        datefmt="%H:%M:%S")
+def setup_logging(folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    archive = TimedRotatingFileHandler(folder / LOG_NAME, when="midnight",
+                                       backupCount=7, encoding="utf-8")
+    archive.suffix = "%Y-%m-%d"
+    handlers.append(archive)
+    logging.basicConfig(level=logging.INFO, handlers=handlers,
+                        format="[%(asctime)s] [%(levelname)s] %(message)s",
+                        datefmt="%Y-%m-%d %H:%M:%S")
 
 
 async def run(settings: Settings) -> None:
     url = server_websocket(settings)
     inbox = CredentialInbox("127.0.0.1", settings.inbox_port)
-    proxy = MitmProxy(settings.mitm_host, settings.mitm_port)
+    proxy = MitmProxy(settings.mitm_host, settings.mitm_port, settings.inbox_port)
     worker = WindowWorker()
     connection = ServerConnection(url, settings.device,
                                   lambda wait, rounds: refresh_credential(inbox, worker, wait, rounds),
                                   inbox.pending, inbox.mark_reported)
-    if not await proxy.ensure():
-        log.error("[mitm] 未能就绪，凭证捕获不可用")
-    log.info("[collector] 本地就绪：mitm %s:%d，凭证接收 127.0.0.1:%d",
-             settings.mitm_host, settings.mitm_port, settings.inbox_port)
-    connection.start()
     try:
-        await asyncio.Event().wait()
+        if not await proxy.ensure():
+            raise SystemExit("mitmdump 未就绪，采集端退出；请检查 collector.log")
+        log.info("[collector] 本地就绪：mitm %s:%d，凭证接收 127.0.0.1:%d",
+                 settings.mitm_host, settings.mitm_port, settings.inbox_port)
+        await connection.run()
     finally:
-        log.info("[collector] 正在停止：关闭设备连接、凭证接收与 mitmdump")
-        await connection.stop()
+        log.info("[collector] 正在停止：关闭凭证接收与 mitmdump")
         inbox.stop()
         proxy.stop()
 
 
 def main() -> None:
-    setup_logging()
-    settings = Settings.from_file(CONFIG_PATH)
+    parser = argparse.ArgumentParser(prog="python -m collector.app",
+                                     description="场馆预约助手采集端（仅 Windows）")
+    parser.add_argument("--data-dir", default="",
+                        help="数据目录，存放 collector.toml 与日志（默认当前目录）")
+    args = parser.parse_args()
+    folder = data_dir(Path(args.data_dir) if args.data_dir else None)
+    setup_logging(folder)
+    if sys.platform != "win32":
+        log.error("[collector] 采集端只在 Windows 运行：窗口刷新依赖 pywin32/pywinauto")
+        raise SystemExit(2)
+    config_file = folder / CONFIG_NAME
+    if not config_file.is_file():
+        parser.error(f"{config_file} 不存在：请先复制 collector.example.toml 并填写")
+    settings = Settings.from_file(config_file)
     try:
         asyncio.run(run(settings))
     except KeyboardInterrupt:
@@ -158,6 +181,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    if sys.platform != "win32":
-        print("采集端只在 Windows 运行：窗口刷新依赖 pywin32/pywinauto。", file=sys.stderr)
     main()

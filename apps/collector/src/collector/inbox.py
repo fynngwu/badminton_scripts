@@ -47,7 +47,7 @@ class CredentialInbox:
     def __init__(self, host: str, port: int) -> None:
         self.credential: Credential | None = None
         self.reported_token = ""
-        self._received: asyncio.Queue = asyncio.Queue()
+        self._received: asyncio.Queue[Credential] = asyncio.Queue()
         self._loop = asyncio.get_running_loop()
         self._stopping = Event()
         self._server = ThreadingHTTPServer((host, port), _Handler)
@@ -63,7 +63,9 @@ class CredentialInbox:
         self._loop.call_soon_threadsafe(self._received.put_nowait, credential)
 
     def pending(self) -> Credential | None:
-        """取走未上报的凭证；与已上报的相同则不重复上报。"""
+        """空闲时消费本地投递，只上报最新的未发送凭证。"""
+        while not self._received.empty():
+            self._accept(self._received.get_nowait())
         if self.credential is None or self.credential.token == self.reported_token:
             return None
         return self.credential
@@ -82,12 +84,15 @@ class CredentialInbox:
                 credential = await asyncio.wait_for(self._received.get(), timeout=remain)
             except asyncio.TimeoutError:
                 return None
-            previous = self.credential
-            self.credential = credential
-            if previous is not None and credential.token == previous.token:
-                continue
-            log.info("[TOKEN] 捕获新凭证 @ %s", credential.issued_at)
-            return credential
+            if self._accept(credential):
+                return credential
+
+    def _accept(self, credential: Credential) -> bool:
+        if self.credential is not None and credential.token == self.credential.token:
+            return False
+        self.credential = credential
+        log.info("[TOKEN] 捕获新凭证 @ %s", credential.issued_at)
+        return True
 
     def stop(self) -> None:
         if self._stopping.is_set():

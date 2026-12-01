@@ -5,12 +5,17 @@ description = "场馆预约助手主服务：页面、任务调度、订单与�
 requires-python = ">=3.11"
 dependencies = [
     "fastapi",
-    "uvicorn[standard]",
+    "uvicorn",
+    "websockets",
     "curl_cffi",
     "numpy",
     "pillow",
-    "opencv-python",
+    "opencv-python-headless",
+    "badminton-protocol",
 ]
+
+[tool.uv.sources]
+badminton-protocol = { workspace = true }
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -21,3 +26,4 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "server.utils" = ["fast_db.npz"]
+"server" = ["web_dist/**/*"]

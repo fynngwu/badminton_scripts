@@ -11,6 +11,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from server import paths
 from server.structures.common import ReservationTarget
 from server.structures.config import AutoConfig, Config, User
 from server.structures.state import Runtime
@@ -18,8 +19,6 @@ from server.structures.venue import Court, Venue
 
 
 DEFAULT_SLOTS = {"badminton": ("19:30", "21:30"), "tennis": ("13:00", "14:30")}
-ROOT = Path(__file__).resolve().parents[5]
-CONFIG_PATH = ROOT / "config.toml"
 DEFAULT_VENUES = {
     "badminton": {"id": "1297443858304540673", "name": "润杨羽毛球馆", "icon": "🏸"},
     "tennis": {"id": "1297442093383360513", "name": "欣园网球场", "icon": "🎾"},
@@ -127,7 +126,7 @@ def assign_runtime(runtime: Runtime, config: Config,
 
 
 def _config_path(path: Path | None = None) -> Path:
-    return path or CONFIG_PATH
+    return path or paths.config_path(paths.data_dir())
 
 
 def read_config_dict(path: Path | None = None) -> dict:

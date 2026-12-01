@@ -10,10 +10,11 @@ import json
 import logging
 import time
 
-import websockets
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from protocol.messages import (
-    Credential, MessageType, credential_report, hello, refresh_result,
+    Envelope, MessageType, credential_report, hello, refresh_result,
 )
 
 
@@ -33,57 +34,43 @@ class ServerConnection:
         self.refresh = refresh
         self.reportable = reportable
         self.mark_reported = mark_reported
-        self.connected = False
-        self._websocket = None
-        self._tasks: list[asyncio.Task] = []
 
-    def start(self) -> None:
-        self._tasks = [
-            asyncio.create_task(self._maintain(), name="device-connection"),
-            asyncio.create_task(self._credential_loop(), name="credential-report"),
-        ]
-
-    async def stop(self) -> None:
-        for task in self._tasks:
-            task.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
-        self._tasks = []
-
-    async def _maintain(self) -> None:
+    async def run(self) -> None:
         while True:
             try:
-                async with websockets.connect(
-                        self.url, open_timeout=OPEN_TIMEOUT,
-                        ping_interval=PING_INTERVAL) as websocket:
-                    self._websocket = websocket
-                    self.connected = True
+                async with connect(self.url, open_timeout=OPEN_TIMEOUT,
+                                   ping_interval=PING_INTERVAL, proxy=None) as websocket:
                     log.info("[device] 已连接主服务 %s", self.url)
-                    await websocket.send(json.dumps(hello(self.device).to_dict()))
-                    async for raw in websocket:
-                        await self._dispatch(raw)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                log.warning("[device] 连接主服务失败：%s", exc)
-            finally:
-                self._websocket = None
-                self.connected = False
-            log.warning("[device] 与主服务的连接已断开，%.0fs 后重连", RECONNECT_DELAY)
+                    await self._send(websocket, hello(self.device))
+                    while True:
+                        credential = self.reportable()
+                        if credential is not None:
+                            await self._send(websocket, credential_report(credential))
+                            self.mark_reported(credential)
+                        # 空闲上报与刷新共用同一 inbox，刷新期间不争抢凭证。
+                        try:
+                            raw = await asyncio.wait_for(websocket.recv(), timeout=1.0)
+                        except TimeoutError:
+                            continue
+                        await self._dispatch(websocket, raw)
+            except ConnectionClosed as exc:
+                log.info("[device] 与主服务的连接已断开：%s", exc)
+            except (OSError, TimeoutError, WebSocketException) as exc:
+                log.warning("[device] WebSocket 通信失败：%s", exc)
+            log.info("[device] %.0fs 后重连", RECONNECT_DELAY)
             await asyncio.sleep(RECONNECT_DELAY)
 
-    async def _dispatch(self, raw: str) -> None:
+    async def _dispatch(self, websocket: ClientConnection, raw: str | bytes) -> None:
         try:
-            envelope = json.loads(raw)
-            kind = MessageType(envelope.get("type"))
-        except ValueError:
+            envelope = Envelope.from_dict(json.loads(raw))
+            if envelope.type is not MessageType.REFRESH_REQUEST:
+                return
+            wait = float(envelope.payload["wait"])
+            rounds = int(envelope.payload["rounds"])
+        except (ValueError, TypeError, KeyError):
             log.warning("[device] 收到无法解析的消息，已忽略")
             return
-        if kind is not MessageType.REFRESH_REQUEST:
-            return
-        request_id = str(envelope.get("id") or "")
-        payload = envelope.get("payload") or {}
-        wait = float(payload.get("wait") or 5.0)
-        rounds = int(payload.get("rounds") or 3)
+        request_id = envelope.id
         started = time.monotonic()
         log.info("[device] 收到刷新请求 %s（%d 轮，每轮最多 %.1fs）",
                  request_id, rounds, wait)
@@ -97,29 +84,13 @@ class ServerConnection:
             reason = "" if credential is not None else "刷新失败，未捕获新凭证"
         elapsed_ms = int((time.monotonic() - started) * 1000)
         if credential is not None:
+            await self._send(websocket, credential_report(credential))
             self.mark_reported(credential)
-            await self._send(credential_report(credential))
-        await self._send(refresh_result(request_id, credential is not None,
-                                        reason, rounds, elapsed_ms))
+        await self._send(websocket, refresh_result(request_id, credential is not None,
+                                                   reason, rounds, elapsed_ms))
         log.info("[device] 刷新请求 %s 结束：%s（%dms）", request_id,
                  "已捕获新凭证" if credential is not None else reason, elapsed_ms)
 
-    async def _send(self, envelope) -> None:
-        websocket = self._websocket
-        if websocket is None:
-            return
-        try:
-            await asyncio.wait_for(
-                websocket.send(json.dumps(envelope.to_dict())), timeout=SEND_TIMEOUT)
-        except Exception as exc:
-            log.warning("[device] 发送消息失败：%s", exc)
-
-    async def _credential_loop(self) -> None:
-        while True:
-            await asyncio.sleep(1.0)
-            if not self.connected:
-                continue
-            credential = self.reportable()
-            if credential is not None:
-                self.mark_reported(credential)
-                await self._send(credential_report(credential))
+    @staticmethod
+    async def _send(websocket: ClientConnection, envelope: Envelope) -> None:
+        await asyncio.wait_for(websocket.send(json.dumps(envelope.to_dict())), timeout=SEND_TIMEOUT)

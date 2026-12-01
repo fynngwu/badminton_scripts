@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import socket
 import subprocess
 import sys
@@ -19,10 +20,11 @@ ADDON = Path(__file__).with_name("mitm_addon.py")
 
 
 class MitmProxy:
-    def __init__(self, host: str, port: int, startup_timeout: float = 12.0,
+    def __init__(self, host: str, port: int, inbox_port: int, startup_timeout: float = 12.0,
                  shutdown_grace: float = 3.0, upstream: str = "") -> None:
         self.host = host
         self.port = port
+        self.inbox_port = inbox_port
         self.startup_timeout = startup_timeout
         self.shutdown_grace = shutdown_grace
         self.upstream = upstream
@@ -49,7 +51,7 @@ class MitmProxy:
                 return False
             if self._proc is None:
                 log.info("[mitm] 正在拉起 mitmdump（%s:%d，无窗口）…", self.host, self.port)
-                self._proc = await asyncio.to_thread(self._spawn)
+                self._proc = self._spawn()
                 if self._proc is None:
                     return False
             deadline = time.monotonic() + self.startup_timeout
@@ -97,6 +99,7 @@ class MitmProxy:
             proc = subprocess.Popen(
                 cmd, cwd=str(ADDON.parent), stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                env={**os.environ, "COLLECTOR_INBOX": f"http://127.0.0.1:{self.inbox_port}/credential"},
                 creationflags=flags, bufsize=0)
         except OSError as exc:
             log.error("[mitm] 启动失败: %s", exc)

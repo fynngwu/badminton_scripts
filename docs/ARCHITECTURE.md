@@ -124,7 +124,7 @@ Runtime（state.py）
 | DELETE | `/api/orders/{order_id}` | 经 `OrdersTask` 取消订单 |
 | POST | `/api/token/fetch` | 经 `CollectorLink` 请求采集端刷新 |
 | GET | `/api/device` | 采集端连接状态与凭证预览 |
-| WS | `/api/device/ws` | 采集端连接（服务端最多接受一个，第二个以 4409 关闭；未授权以 4401 关闭） |
+| WS | `/api/device/ws` | 采集端连接（服务端最多接受一个，第二个以 4409 关闭；网络访问由 Tailscale 控制） |
 
 `venue` 由请求体显式给出，服务端不保存"当前选中场馆"。`snapshot().jobs` 包含按场馆的任务状态、VID 池状态与 `scheduler`（已注册任务与优先级、当前选中任务、当前 Operation、最近结果）；状态变化时以 1s 粒度发布 `jobs` 事件，不逐 tick 推送。
 
@@ -190,8 +190,8 @@ async def schedule():
 
 ## 8. 配置
 
-- `config.toml` 是用户配置的唯一权威，位于仓库根目录，被 Git 忽略；示例为 `apps/server/config.example.toml`。
-- 结构：`[user]`、`[order].token`、`[venues.<key>]`（`id`、`name`、`icon`、`offset_days`）、`[venues.<key>.auto]`（`slot_start`、`slot_end`、`save_order_at`、`court_no`、`daily_restart`）、`[venues.<key>.courts]`、`[device].authorized`。
+- 两个应用分别安装自己的 wheel，均依赖 Protocol wheel。各自的数据目录由 `--data-dir` 指定，默认为当前工作目录，与安装位置无关。主服务读写 `config.toml`、写 `logs/debug.log`；采集端读取 `collector.toml`、写 `collector.log`。
+- 主服务配置结构：`[user]`、`[order].token`、`[venues.<key>]`（`id`、`name`、`icon`、`offset_days`）、`[venues.<key>.auto]`（`slot_start`、`slot_end`、`save_order_at`、`court_no`、`daily_restart`）、`[venues.<key>.courts]`。
 - `key` 只能是 `badminton` 或 `tennis`；场地编号与 ID 一律为字符串。
 - 写入是"读 → 改 → 解析校验 → 原子替换"，并保留 mtime 以免触发二次热重载；写入失败不会留下半截文件。
 - 只接受多场馆结构，旧版单场馆配置不迁移、不猜测。
@@ -203,7 +203,7 @@ async def schedule():
 - `@heroui/react` v3 + Tailwind；`store.ts` 维护单一状态树，`/api/stream` 是唯一实时源，断线自动重连；页面首次加载拉取 `/api/state`。
 - 顶部 `VenueTabs` 只切换页面显示的场馆，选择存在于该浏览器会话中，服务端不保存。
 - 每个组件的请求都显式携带 `venue`；另一个场馆的 SSE 事件只更新后台数据。
-- 构建产物 `web/dist` 由 FastAPI 提供。
+- Vite 将页面构建到 `apps/server/src/server/web_dist`，静态资源随 Server wheel 分发，由 FastAPI 提供。
 
 ## 10. 已知边界
 
