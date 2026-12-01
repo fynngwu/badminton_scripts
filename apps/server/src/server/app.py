@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from datetime import date as Date
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, WebSocket
+from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -169,6 +169,18 @@ async def device_ws(websocket: WebSocket):
 @app.post("/api/token/fetch")
 async def token_fetch():
     return await engine.fetch_token(only_if_idle=True)
+
+
+@app.get("/api/token")
+async def token_export(request: Request):
+    """Local setup tool only: hand the in-memory token to `python -m server.setup`."""
+    peer = request.client.host if request.client else ""
+    if peer not in ("127.0.0.1", "::1"):
+        raise HTTPException(403, "Token 只提供给本机 setup 命令")
+    token = engine.runtime.token
+    if not token:
+        return {"ok": False, "msg": "尚未取得 Token：请先启动采集端并在页面上获取一次"}
+    return {"ok": True, "token": token, "msg": ""}
 
 
 @app.get("/api/orders")

@@ -18,7 +18,7 @@ mkdir -p data
 [ -f data/config.toml ] || cp config.example.toml data/config.toml
 ```
 
-Edit `data/config.toml` as described below, then run:
+Edit `data/config.toml` as described below, or generate it (see Configuration), then run:
 
 ```sh
 .venv/bin/python -m server.app --data-dir data
@@ -64,7 +64,14 @@ Edit `data\collector.toml` as described below, then run:
 
 ## Configuration
 
-- Server: replace the account, venue, and court placeholders in `config.toml`. Leave `[order].token` empty. The default bind is `127.0.0.1:8000`; use the Tailscale bind command above for a remote Collector.
+- Server: generate `config.toml` from the service instead of filling placeholders. Start the Server and the Collector, request one token in the UI, keep the Server running on its default `127.0.0.1:8000`, then run:
+
+```sh
+.venv/bin/python -m server.setup --data-dir data           # discovers account, venues and courts
+.venv/bin/python -m server.setup --data-dir data --dry-run # print only, write nothing
+```
+
+The generator keeps your existing `[order].token` and `[venues.*.auto]` values, maps the first open badminton and tennis venue it finds to the `badminton` and `tennis` keys, and backs up the previous file as `config.toml.bak-<timestamp>`. Edit the generated file if the mapping is not what you want. To fill it in by hand, replace the placeholders instead; leave `[order].token` empty. The default bind is `127.0.0.1:8000`; use the Tailscale bind command above for a remote Collector.
 - Collector: set `[device].server` to `SERVER_HOST:8000`, replacing `SERVER_HOST` with the Server's `tailscale ip -4` address or MagicDNS name. Do not add a URL path. `[device].name` is a display label, not a password. Keep the local proxy and inbox ports free.
 - Collector proxy: use rule mode and send only your booking site to the local HTTP proxy at `127.0.0.1:8080` (or the configured port). On first start, mitmproxy creates a CA. From PowerShell as the same Windows user, run `certutil -user -addstore Root "$env:USERPROFILE\.mitmproxy\mitmproxy-ca-cert.cer"`, then fully exit and restart the desktop client. Keep the desktop unlocked. Do not share the CA private key.
 - Data: `--data-dir` selects the configuration and log directory. Preserve it when upgrading. Server logs to `logs/debug.log`; Collector logs to `collector.log`.

@@ -36,6 +36,7 @@ apps/server/src/server/
 │                          当前订单协调、订单列表刷新/取消/核对、鉴权失败恢复
 ├── device.py              CredentialStore（唯一凭证写入点）与 CollectorLink（唯一采集端连接）
 ├── diagnostics/snapshot.py 命令行诊断快照（运行态 + 采集端 + 可疑日志），不上传
+├── setup.py               一次性配置生成器：账号、场馆、场地由接口获取，写 config.toml（先备份）
 ├── structures/
 │   ├── common.py          ReservationTarget
 │   ├── config.py          User / AutoConfig / Config（用户意图）
@@ -125,6 +126,7 @@ Runtime（state.py）
 | POST | `/api/token/fetch` | 经 `CollectorLink` 请求采集端刷新 |
 | GET | `/api/device` | 与 `/api/state.device` 相同的采集端状态 |
 | WS | `/api/device/ws` | 采集端连接（服务端最多接受一个，第二个以 4409 关闭；网络访问由 Tailscale 控制） |
+| GET | `/api/token` | 仅供本机 `python -m server.setup` 读取内存中的 Token；非回环来源返回 403，不写文件、不写日志 |
 
 `venue` 由请求体显式给出，服务端不保存"当前选中场馆"。`snapshot().jobs` 包含按场馆的任务状态、VID 池状态与 `scheduler`（已注册任务与优先级、当前选中任务、当前 Operation、最近结果）；状态变化时以 1s 粒度发布 `jobs` 事件，不逐 tick 推送。
 
@@ -148,6 +150,7 @@ Runtime（state.py）
 ### 5.4 主服务 → 预约网站（`utils/http.py`）
 
 - `BASE_URL = https://reservation.sustech.edu.cn`；查询 `getOrderTimeConfigList`，下单 `saveOrder`，订单 `getOrderPageListByParam` / `getOrderDetailByParam` / `operatOrder`，验证码 `captcha/generate/d` + `captcha/check/d`。
+- 配置生成（`server.setup`）使用 `getUserInfoByUserid`（`code`→`[user].id`，`id`→`customer_id`）、`getAppGymPageByCustomerId`（场馆，`status=1` 为开放）、`getAppGroundPageByGymId`（场地，`id` 即 `groundId`）。
 - 鉴权失败（401/403 或业务鉴权失败）时在当前调用链内重新获取 Token 并重试一次；`saveOrder` 是**单次发送、不重试**。
 
 ## 6. 调度器
