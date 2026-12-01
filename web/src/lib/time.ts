@@ -8,12 +8,4 @@ export const hm2min = (value: string) => {
 export const fmtMin = (minutes: number) =>
   `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`
 
-export const isTime = (value: string) => /^\d{1,2}:\d{2}$/.test(value)
-
 export const duration = (start: string, end: string) => hm2min(end) - hm2min(start)
-
-/** 今天的本地日期（`YYYY-MM-DD`），与服务端的预约日期口径一致。 */
-export const today = () => {
-  const now = new Date()
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
-}

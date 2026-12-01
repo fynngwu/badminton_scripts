@@ -1,36 +1,51 @@
 import { Label, ListBox, Select, Switch } from '@heroui/react'
-import type { AutoState, LeakRecord, LeakState, RefreshResult, RegisteredTask } from '../../api'
-import type { App } from '../../state'
-import type { VenueView } from '../../state'
-import { useAutoPlan } from '../../state'
+import type {
+  AutoConfig, AutoState, LeakRecord, LeakState, RefreshResult, RegisteredTask,
+} from '../../api'
+import type { App, VenueView } from '../../state'
+import { mergePlan, useAutoPlan } from '../../state'
 import { computeRuns, courtSort, endOptions, startOptions } from '../../lib'
-import { BusyButton, Chip, Dot, Panel, Stat, ToggleButton, useAction } from '../ui'
+import { BusyButton, Chip, Dot, Panel, SetupGuide, Stat, ToggleButton, useAction } from '../ui'
 
 /** 任务中心：自动预约配置、检漏控制、VID 状态与调度状态。 */
-export function Tasks({ app, venue, notify }: {
+export function Tasks({ app, venue, notify, onOpenSettings }: {
   app: App
   venue: VenueView
   notify: (kind: 'ok' | 'warn' | 'err', text: string) => void
+  onOpenSettings: () => void
 }) {
   const { busy, run } = useAction(notify)
   const { venue: gym, jobs, current } = venue
-  const plan = useAutoPlan(gym)
-  if (!gym || !plan.draft) return null
+  const plan = useAutoPlan()
+  if (!venue.config?.ready || !gym) {
+    return <SetupGuide config={venue.config} system={app.system} onOpenSettings={onOpenSettings} />
+  }
+  // 草稿按场馆保存；其余字段始终取最新的服务端配置。
+  const { draft, dirty } = plan.get(current, gym.auto)
+  const planValue = mergePlan(gym.auto, draft, dirty)
   const auto = jobs?.auto || { running: false, phase: 'idle', msg: '', applied: [] }
   const leak = jobs?.leak
   const scheduler = app.jobs.scheduler
 
-  const save = (patch: Partial<typeof plan.draft> = {}) => run('save', async () => {
-    await venue.savePlan({ ...plan.draft, ...patch })
-    plan.saved()
+  /** 保存指定字段；成功后草稿立即对齐这批值，之后到达的旧配置不会覆盖它。 */
+  const save = (values: Partial<AutoConfig>) => run('save', async () => {
+    await venue.savePlan(values)
+    plan.accepted(current, gym.auto, values)
     return '全自动参数已保存'
   })
 
+  const edit = <K extends keyof AutoConfig>(field: K, value: AutoConfig[K]) => {
+    plan.change(current, gym.auto, field, value)
+  }
+
   const toggleAuto = () => run('auto', async () => {
     if (auto.running) return venue.job('auto', false)
-    if (!plan.draft?.court_no) return { kind: 'warn' as const, msg: '请先选择一个目标场地' }
-    await venue.savePlan(plan.draft)
-    plan.saved()
+    if (!planValue.court_no) return { kind: 'warn' as const, msg: '请先选择一个目标场地' }
+    // 启动前保存全部未保存的字段，自动任务读取的是服务端配置。
+    if (dirty.size > 0) {
+      await venue.savePlan(planValue)
+      plan.accepted(current, gym.auto, planValue)
+    }
     return venue.job('auto', true)
   })
 
@@ -44,25 +59,29 @@ export function Tasks({ app, venue, notify }: {
       >
         <AutoStatus auto={auto} />
         <div className="flex flex-wrap items-end gap-2">
-          <TimeSelect label="开始" value={plan.draft.slot_start} options={startOptions(gym.rules)}
-            onChange={(value) => plan.change('slot_start', value)} />
-          <TimeSelect label="结束" value={plan.draft.slot_end} options={endOptions(gym.rules, plan.draft.slot_start)}
-            onChange={(value) => plan.change('slot_end', value)} />
+          <TimeSelect label="开始" value={planValue.slot_start} options={startOptions(gym.rules)}
+            onChange={(value) => edit('slot_start', value)} />
+          <TimeSelect label="结束" value={planValue.slot_end} options={endOptions(gym.rules, planValue.slot_start)}
+            onChange={(value) => edit('slot_end', value)} />
           <div className="flex flex-col gap-1">
             <span className="text-xs font-medium text-muted">触发时刻</span>
             <input
               aria-label="触发时刻"
               className="h-9 w-28 rounded-field border border-separator bg-field px-2 font-mono text-sm"
-              value={plan.draft.save_order_at}
-              onChange={(event) => plan.change('save_order_at', event.target.value)}
+              value={planValue.save_order_at}
+              onChange={(event) => edit('save_order_at', event.target.value)}
             />
           </div>
-          <BusyButton size="sm" variant="secondary" busy={busy === 'save'} onPress={() => void save()}>
-            保存参数
+          <BusyButton size="sm" variant="secondary" busy={busy === 'save'}
+            isDisabled={dirty.size === 0} onPress={() => void save(planValue)}>
+            {dirty.size > 0 ? `保存参数（${dirty.size}）` : '已保存'}
           </BusyButton>
           <Switch
-            isSelected={plan.draft.daily_restart}
-            onChange={(value) => { plan.change('daily_restart', value); void save({ daily_restart: value }) }}
+            isSelected={planValue.daily_restart}
+            onChange={(value) => {
+              edit('daily_restart', value)
+              void save({ ...planValue, daily_restart: value })
+            }}
           >
             <Switch.Content>
               <Switch.Control><Switch.Thumb /></Switch.Control>
@@ -76,9 +95,12 @@ export function Tasks({ app, venue, notify }: {
           <div className="flex flex-wrap gap-1.5">
             {Object.keys(gym.courts).sort(courtSort).map((no) => (
               <BusyButton key={no} size="sm"
-                busy={plan.draft?.court_no === no && busy === 'save'}
-                variant={plan.draft?.court_no === no ? 'primary' : 'secondary'}
-                onPress={() => { plan.change('court_no', no); void save({ court_no: no }) }}>
+                busy={planValue.court_no === no && busy === 'save'}
+                variant={planValue.court_no === no ? 'primary' : 'secondary'}
+                onPress={() => {
+                  edit('court_no', no)
+                  void save({ ...planValue, court_no: no })
+                }}>
                 {gym.courts[no]}
               </BusyButton>
             ))}

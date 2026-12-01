@@ -3,7 +3,7 @@ import { Alert, Button, Input, Label, TextField } from '@heroui/react'
 import { api, errorText } from '../../api'
 import type { Config, DeviceState, SystemState } from '../../api'
 import type { App } from '../../state'
-import { applyTheme, useThemePreference } from '../theme'
+import { useThemePreference } from '../theme'
 import type { Theme } from '../theme'
 import { BusyButton, Chip, Dot, Panel, useAction } from '../ui'
 import { KeyIcon, PlugIcon, SyncIcon } from '../icons'
@@ -127,7 +127,7 @@ function ThemeChoice({ value, onChange }: { value: Theme; onChange: (theme: Them
     <div className="flex gap-1.5">
       {(['dark', 'light'] as const).map((theme) => (
         <Button key={theme} size="sm" variant={value === theme ? 'primary' : 'secondary'}
-          onPress={() => { onChange(theme); applyTheme(theme) }}>
+          onPress={() => onChange(theme)}>
           {theme === 'dark' ? '深色' : '浅色'}
         </Button>
       ))}

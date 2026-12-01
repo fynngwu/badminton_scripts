@@ -1,13 +1,9 @@
 /** 预约规则派生：可选的开始/结束时刻、空闲时段、场地排序。 */
-import type { RefreshResult, Rules, VenueConfig } from '../api'
-import { fmtMin, hm2min, isTime } from './time'
+import type { RefreshResult, Rules } from '../api'
+import { fmtMin, hm2min } from './time'
 
 export const courtSort = (a: string, b: string) =>
   a.localeCompare(b, 'zh-Hans-CN', { numeric: true })
-
-export function courtName(venue: VenueConfig | null | undefined, no: string) {
-  return venue?.courts?.[no] || no
-}
 
 export function startOptions(rules: Rules): string[] {
   const [begin, end] = rules.open.map(hm2min)
@@ -33,9 +29,10 @@ export function endOptions(rules: Rules, start: string): string[] {
   return out
 }
 
-export function isFree(avail: Record<string, string> | undefined, time: string) {
-  if (!avail) return false
-  return avail[time] === '1'
+const isTime = (value: string) => /^\d{1,2}:\d{2}$/.test(value)
+
+function isFree(avail: Record<string, string> | undefined, time: string) {
+  return avail?.[time] === '1'
 }
 
 /** 一块场地上的连续空闲区间，按单笔最长时长切分为可直接预约的时段。 */

@@ -1,10 +1,10 @@
 /** 各页面共用的展示组件：面板、统计、状态标签、忙碌按钮、空状态、确认框。 */
 import { useState, type ComponentProps, type ReactNode } from 'react'
 import {
-  AlertDialog, Button, Card, Chip as HeroChip, EmptyState, Popover, Spinner,
+  AlertDialog, Button, Card, Chip as HeroChip, EmptyState, Spinner,
 } from '@heroui/react'
 import { errorText } from '../api'
-import { RefreshIcon } from './icons'
+import type { Config } from '../api'
 
 export type Tone = 'success' | 'warning' | 'danger' | 'accent' | 'default'
 
@@ -126,37 +126,6 @@ export function Empty({ title, children, action }: {
   )
 }
 
-/** 行内说明：点一下看解释，手机上没有悬停。 */
-export function Hint({ tip }: { tip: ReactNode }) {
-  return (
-    <Popover>
-      <Button isIconOnly size="sm" variant="ghost" aria-label="查看说明"
-        className="size-5 min-w-5 shrink-0 text-muted">
-        <RefreshIcon className="size-3.5" />
-      </Button>
-      <Popover.Content className="max-w-xs">
-        <Popover.Dialog>
-          <p className="whitespace-pre-line text-sm leading-6">{tip}</p>
-        </Popover.Dialog>
-      </Popover.Content>
-    </Popover>
-  )
-}
-
-export function Field({ label, children, hint }: {
-  label: ReactNode
-  children: ReactNode
-  hint?: ReactNode
-}) {
-  return (
-    <div className="flex flex-col gap-1">
-      <span className="text-xs font-medium text-muted">{label}</span>
-      {children}
-      {hint && <span className="text-[11px] text-muted">{hint}</span>}
-    </div>
-  )
-}
-
 interface Ask {
   title: ReactNode
   body: ReactNode
@@ -210,4 +179,35 @@ export function useAction(notify: (kind: 'ok' | 'warn' | 'err', text: string) =>
     }
   }
   return { busy, run }
+}
+
+/** 尚未生成业务配置时的引导：说明原因，并指向系统设置完成设备与凭证初始化。 */
+export function SetupGuide({ config, system, onOpenSettings }: {
+  config: Config | null
+  system: { syncing: boolean; setup_error: string }
+  onOpenSettings: () => void
+}) {
+  const syncing = system.syncing || !!config?.syncing
+  const title = syncing ? '正在生成场馆配置'
+    : config?.error ? '配置文件读取失败'
+    : system.setup_error ? '配置同步失败'
+    : config?.ready ? '场馆配置不完整' : '尚未生成场馆配置'
+  const detail = config?.error || system.setup_error
+    || '先「自动获取 Token」，Server 会查询账号、场馆与场地并自动生成配置。'
+  return (
+    <Panel
+      title={title}
+      desc={detail}
+      actions={<Button variant="primary" size="sm" onPress={onOpenSettings}>前往系统设置</Button>}
+      contentClassName="flex flex-col gap-2"
+    >
+      <div className="flex flex-wrap gap-2">
+        <Chip tone={syncing ? 'warning' : 'default'}>{syncing ? '正在同步' : '等待初始化'}</Chip>
+        <Chip tone="default">{config?.venue_order.length || 0} 个场馆</Chip>
+      </div>
+      <p className="text-xs text-muted">
+        系统设置中可以查看采集端连接、自动获取 Token、手工填写 Token 并同步配置；生成配置后各页面自动恢复。
+      </p>
+    </Panel>
+  )
 }

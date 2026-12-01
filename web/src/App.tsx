@@ -39,10 +39,15 @@ export function App() {
 
   return (
     <ThemeContext.Provider value={preference}>
-      <Layout page={page} onNavigate={setPage} config={app.config} connected={app.connected}>
-        {page === 'reservation' && <Reservation app={app} venue={venue} notify={notify} />}
-        {page === 'tasks' && <Tasks app={app} venue={venue} notify={notify} />}
-        {page === 'orders' && <Orders app={app} notify={notify} />}
+      <Layout page={page} onNavigate={setPage} config={app.config} connected={app.connected}
+        current={venue.current} onVenueChange={venue.select}>
+        {page === 'reservation' && (
+          <Reservation app={app} venue={venue} notify={notify} onOpenSettings={() => setPage('settings')} />
+        )}
+        {page === 'tasks' && (
+          <Tasks app={app} venue={venue} notify={notify} onOpenSettings={() => setPage('settings')} />
+        )}
+        {page === 'orders' && <Orders app={app} notify={notify} onOpenSettings={() => setPage('settings')} />}
         {page === 'settings' && <Settings app={app} notify={notify} onReload={load} />}
         <LogPanel logs={app.logs} connected={app.connected} />
       </Layout>

@@ -1,34 +1,20 @@
-import { useMemo, useState } from 'react'
-import { Table, Tabs } from '@heroui/react'
+import { Table } from '@heroui/react'
 import { api, errorText } from '../../api'
 import type { Config, Order } from '../../api'
-import { today } from '../../lib'
 import type { App } from '../../state'
-import { BusyButton, Chip, Dot, Empty, Panel, useAction, useConfirm } from '../ui'
+import { BusyButton, Chip, Dot, Empty, Panel, SetupGuide, useAction, useConfirm } from '../ui'
 
-type Scope = 'active' | 'history'
-
-/** 订单管理：有效订单、历史订单、取消与未确认订单核对。 */
-export function Orders({ app, notify }: {
+/** 订单管理：服务端只返回有效订单，这里提供刷新、取消与未确认订单核对。 */
+export function Orders({ app, notify, onOpenSettings }: {
   app: App
   notify: (kind: 'ok' | 'warn' | 'err', text: string) => void
+  onOpenSettings: () => void
 }) {
   const { busy, run } = useAction(notify)
-  const [scope, setScope] = useState<Scope>('active')
   const [confirmEl, ask] = useConfirm()
   const config: Config | null = app.config
   const orders = app.orders
   const current = app.order
-
-  const { active, history } = useMemo(() => {
-    const day = today()
-    const active: Order[] = []
-    const history: Order[] = []
-    for (const order of orders.orders) {
-      ;(order.date >= day ? active : history).push(order)
-    }
-    return { active, history }
-  }, [orders.orders])
 
   const refresh = () => run('refresh', async () => {
     const result = await api.orders()
@@ -58,7 +44,9 @@ export function Orders({ app, notify }: {
   const venueName = (id: string) =>
     Object.values(config?.venues || {}).find((venue) => venue.id === id)?.name || id
 
-  const rows = scope === 'active' ? active : history
+  if (!config?.ready) {
+    return <SetupGuide config={config} system={app.system} onOpenSettings={onOpenSettings} />
+  }
 
   return (
     <>
@@ -79,59 +67,45 @@ export function Orders({ app, notify }: {
 
       <Panel
         title="我的预约"
-        desc={orders.ok ? `有效订单 ${active.length} 笔 · 历史 ${history.length} 笔` : orders.msg}
+        desc={orders.ok ? `有效订单 ${orders.orders.length} 笔` : orders.msg}
         actions={<BusyButton size="sm" variant="secondary" busy={busy === 'refresh'} onPress={() => void refresh()}>
           刷新订单
         </BusyButton>}
         contentClassName="flex flex-col gap-3"
       >
-        <Tabs selectedKey={scope} onSelectionChange={(key) => setScope(String(key) as Scope)}>
-          <Tabs.ListContainer>
-            <Tabs.List aria-label="订单范围">
-              <Tabs.Tab id="active">有效订单<Chip className="ml-1.5">{active.length}</Chip><Tabs.Indicator /></Tabs.Tab>
-              <Tabs.Tab id="history">历史订单<Chip className="ml-1.5">{history.length}</Chip><Tabs.Indicator /></Tabs.Tab>
-            </Tabs.List>
-          </Tabs.ListContainer>
-          <Tabs.Panel id={scope} className="pt-3">
-            {rows.length === 0 ? (
-              <Empty title={scope === 'active' ? '暂无有效预约' : '暂无历史订单'}>
-                {orders.ok ? '刷新订单后显示当前账号的有效预约' : orders.msg}
-              </Empty>
-            ) : (
-              <Table variant="secondary">
-                <Table.ScrollContainer>
-                  <Table.Content aria-label="订单列表" className="min-w-[560px]">
-                    <Table.Header>
-                      <Table.Column isRowHeader>日期</Table.Column>
-                      <Table.Column>场馆</Table.Column>
-                      <Table.Column>场地</Table.Column>
-                      <Table.Column>时段</Table.Column>
-                      <Table.Column className="text-right">操作</Table.Column>
-                    </Table.Header>
-                    <Table.Body>
-                      {rows.map((order) => (
-                        <Table.Row key={order.id} id={order.id}>
-                          <Table.Cell className="whitespace-nowrap font-mono text-xs">{order.date}</Table.Cell>
-                          <Table.Cell>{order.gym || venueName(order.gym_id)}</Table.Cell>
-                          <Table.Cell>{order.court}</Table.Cell>
-                          <Table.Cell className="whitespace-nowrap font-mono text-xs">{order.start}-{order.end}</Table.Cell>
-                          <Table.Cell className="text-right">
-                            {scope === 'active' && (
-                              <BusyButton size="sm" variant="danger-soft" busy={busy === `cancel:${order.id}`}
-                                onPress={() => cancel(order)}>
-                                取消预约
-                              </BusyButton>
-                            )}
-                          </Table.Cell>
-                        </Table.Row>
-                      ))}
-                    </Table.Body>
-                  </Table.Content>
-                </Table.ScrollContainer>
-              </Table>
-            )}
-          </Tabs.Panel>
-        </Tabs>
+        {orders.orders.length === 0 ? (
+          <Empty title="暂无有效预约">{orders.ok ? '刷新订单后显示当前账号的有效预约' : orders.msg}</Empty>
+        ) : (
+          <Table variant="secondary">
+            <Table.ScrollContainer>
+              <Table.Content aria-label="有效订单" className="min-w-[560px]">
+                <Table.Header>
+                  <Table.Column isRowHeader>日期</Table.Column>
+                  <Table.Column>场馆</Table.Column>
+                  <Table.Column>场地</Table.Column>
+                  <Table.Column>时段</Table.Column>
+                  <Table.Column className="text-right">操作</Table.Column>
+                </Table.Header>
+                <Table.Body>
+                  {orders.orders.map((order) => (
+                    <Table.Row key={order.id} id={order.id}>
+                      <Table.Cell className="whitespace-nowrap font-mono text-xs">{order.date}</Table.Cell>
+                      <Table.Cell>{order.gym || venueName(order.gym_id)}</Table.Cell>
+                      <Table.Cell>{order.court}</Table.Cell>
+                      <Table.Cell className="whitespace-nowrap font-mono text-xs">{order.start}-{order.end}</Table.Cell>
+                      <Table.Cell className="text-right">
+                        <BusyButton size="sm" variant="danger-soft" busy={busy === `cancel:${order.id}`}
+                          onPress={() => cancel(order)}>
+                          取消预约
+                        </BusyButton>
+                      </Table.Cell>
+                    </Table.Row>
+                  ))}
+                </Table.Body>
+              </Table.Content>
+            </Table.ScrollContainer>
+          </Table>
+        )}
       </Panel>
       {confirmEl}
     </>

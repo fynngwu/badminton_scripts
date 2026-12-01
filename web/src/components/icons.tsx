@@ -31,10 +31,8 @@ export const SunIcon = icon(['M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10z', 'M12 1v2',
   'M4.2 4.2l1.4 1.4', 'M18.4 18.4l1.4 1.4', 'M1 12h2', 'M21 12h2', 'M4.2 19.8l1.4-1.4', 'M18.4 5.6l1.4-1.4'])
 export const MoonIcon = icon(['M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z'])
 export const TerminalIcon = icon(['M4 17l6-5-6-5', 'M12 19h8'])
-export const RefreshIcon = icon(['M21 12a9 9 0 1 1-2.6-6.4', 'M21 3v6h-6'])
 export const ChevronDownIcon = icon(['M6 9l6 6 6-6'])
 export const ChevronRightIcon = icon(['M9 6l6 6-6 6'])
-export const SearchIcon = icon(['M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14z', 'M20 21l-4.3-4.3'])
 export const KeyIcon = icon(['M15 7a4 4 0 1 0 0 8 4 4 0 0 0 0-8z',
   'M11.5 10.5L3 19v2h3l1.5-1.5', 'M7 15l2 2'])
 export const SyncIcon = icon(['M3 12a9 9 0 0 1 15.5-6.2L21 8', 'M21 3v5h-5',
