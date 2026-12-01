@@ -81,9 +81,18 @@ export type RegisteredTask = {
   selected: boolean
 }
 
+export type VidStat = {
+  ok?: boolean
+  total_ms?: number
+  ts?: string
+  tid?: number
+  imp?: string
+  error?: string
+}
+
 export type Jobs = {
   venues: Record<string, VenueJobs>
-  vid: { running: boolean; count: number; stats: Array<Record<string, unknown>> }
+  vid: { running: boolean; count: number; stats: VidStat[] }
   scheduler: {
     registered: RegisteredTask[]
     selected: string | null
@@ -92,6 +101,7 @@ export type Jobs = {
   }
 }
 
+/** 一块场地在某一预约日期的查询结果；status 为平台原始状态码。 */
 export type RefreshResult = {
   venue: string
   gym: string
@@ -191,6 +201,7 @@ export type DeviceState = {
   token_set: boolean
   issued_at: string
   last_refresh: TokenRefreshOutcome | null
+  error?: string
 }
 
 export type Snapshot = {
@@ -211,6 +222,42 @@ export type SseEvent = {
   data: unknown
 }
 
+/** SSE 订阅的 topic；与 Server 的 EventBus 发布点一一对应。 */
+export type Topic =
+  | 'jobs' | 'log' | 'refresh.result' | 'refresh.reset' | 'config.updated'
+  | 'device.updated' | 'system.updated' | 'order.result' | 'order.state'
+  | 'orders.updated' | 'leak.found'
+
+export type ConfigPatch = {
+  venue?: string
+  offset_days?: number
+  token?: string
+  slot_start?: string
+  slot_end?: string
+  save_order_at?: string
+  court_no?: string
+  daily_restart?: boolean
+}
+
+export type ConfigResult = {
+  ok: boolean
+  msg?: string
+  venues?: Record<string, string>
+}
+
+export type JobResult = {
+  ok: boolean
+  msg?: string
+  started?: boolean
+  count?: number
+}
+
+export type OrderResult = {
+  ok: boolean
+  msg?: string
+}
+
+/** 前端共享状态：由 snapshot 整体建立，之后只由 SSE 事件更新。 */
 export type Store = {
   config: Config | null
   jobs: Jobs

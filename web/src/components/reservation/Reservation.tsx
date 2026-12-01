@@ -1,0 +1,93 @@
+import { Alert, Button } from '@heroui/react'
+import type { App } from '../../state'
+import type { VenueView } from '../../state'
+import { Chip, Dot, Panel, ToggleButton, useAction } from '../ui'
+import { Availability, ManualBooking, Occupancy } from './Availability'
+import { DatePicker, VenueTabs } from './VenueTabs'
+
+/** 场馆预约：场馆 / 日期切换、场地刷新、占用情况与手动预约。 */
+export function Reservation({ app, venue, notify }: {
+  app: App
+  venue: VenueView
+  notify: (kind: 'ok' | 'warn' | 'err', text: string) => void
+}) {
+  const { busy, run } = useAction(notify)
+  const { config, current, venue: gym, date, jobs, results } = venue
+  if (!config || !gym) return null
+  const refresh = jobs?.refresh || { running: false, date: '' }
+  const order = app.order
+
+  const reserve = (court: string, start: string, end: string) =>
+    run(`reserve:${court}-${start}-${end}`, () => venue.reserve(court, start, end))
+
+  return (
+    <>
+      {config.error && (
+        <Alert status="danger">
+          <Alert.Indicator />
+          <Alert.Content>
+            <Alert.Title>配置文件读取失败</Alert.Title>
+            <Alert.Description>{config.error}</Alert.Description>
+          </Alert.Content>
+        </Alert>
+      )}
+
+      <Panel contentClassName="flex flex-col gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <VenueTabs config={config} current={current} note={venue.background} onChange={venue.select} />
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="secondary" isDisabled={busy === 'offset'}
+              onPress={() => void run('offset', () => venue.shiftOffset())}>
+              下一日期
+            </Button>
+            <ToggleButton running={refresh.running} label="刷新场地" busy={busy === 'refresh'}
+              onPress={() => void run('refresh', () => venue.job('refresh', !refresh.running))} />
+          </div>
+        </div>
+        <DatePicker offset={gym.offset_days} targetDate={date}
+          onChange={(offset) => void run('offset', () => venue.changeOffset(offset))} />
+      </Panel>
+
+      {order.busy && (
+        <Alert status="warning">
+          <Alert.Indicator />
+          <Alert.Content>
+            <Alert.Title>全局下单进行中</Alert.Title>
+            <Alert.Description>
+              {config.venues[order.venue || '']?.name || order.venue}
+              {' '}{order.date} {order.name} {order.start}-{order.end}（{order.scope}/{order.phase}）
+            </Alert.Description>
+          </Alert.Content>
+        </Alert>
+      )}
+
+      <Panel title="场地状态" contentClassName="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Chip tone={refresh.running ? 'success' : 'default'}>{refresh.running ? '刷新中' : '未刷新'}</Chip>
+          <Chip>{results.length} / {Object.keys(gym.courts).length} 块已查询</Chip>
+          <Dot tone="default">{refresh.running ? `正在刷新 ${refresh.date}` : '刷新会逐场地查询并更新占用数据'}</Dot>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {Object.entries(gym.courts).sort(([a], [b]) => a.localeCompare(b, 'zh-Hans-CN', { numeric: true }))
+            .map(([no, name]) => {
+              const result = results.find((item) => item.court === no)
+              const free = result ? result.avail ? Object.values(result.avail).filter((status) => status === '1').length : 0 : 0
+              return (
+                <span key={no} className="flex items-center gap-1.5 rounded-md border border-separator px-2 py-1 text-xs">
+                  <span className="font-medium">{name}</span>
+                  {result
+                    ? <span className={free ? 'text-success' : 'text-muted'}>{free ? `${free} 格空闲` : '无空闲'}</span>
+                    : <span className="text-muted">未查询</span>}
+                  {result && <span className="text-[10px] text-muted">{result.ts}</span>}
+                </span>
+              )
+            })}
+        </div>
+      </Panel>
+
+      <Availability venue={gym} date={date} results={results} busy={busy} onReserve={reserve} />
+      <Occupancy venue={gym} results={results} />
+      <ManualBooking venue={gym} date={date} onReserve={reserve} />
+    </>
+  )
+}

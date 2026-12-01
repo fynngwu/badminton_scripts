@@ -1,0 +1,241 @@
+import { Label, ListBox, Select, Switch } from '@heroui/react'
+import type { AutoState, LeakRecord, LeakState, RefreshResult, RegisteredTask } from '../../api'
+import type { App } from '../../state'
+import type { VenueView } from '../../state'
+import { useAutoPlan } from '../../state'
+import { computeRuns, courtSort, endOptions, startOptions } from '../../lib'
+import { BusyButton, Chip, Dot, Panel, Stat, ToggleButton, useAction } from '../ui'
+
+/** 任务中心：自动预约配置、检漏控制、VID 状态与调度状态。 */
+export function Tasks({ app, venue, notify }: {
+  app: App
+  venue: VenueView
+  notify: (kind: 'ok' | 'warn' | 'err', text: string) => void
+}) {
+  const { busy, run } = useAction(notify)
+  const { venue: gym, jobs, current } = venue
+  const plan = useAutoPlan(gym)
+  if (!gym || !plan.draft) return null
+  const auto = jobs?.auto || { running: false, phase: 'idle', msg: '', applied: [] }
+  const leak = jobs?.leak
+  const scheduler = app.jobs.scheduler
+
+  const save = (patch: Partial<typeof plan.draft> = {}) => run('save', async () => {
+    await venue.savePlan({ ...plan.draft, ...patch })
+    plan.saved()
+    return '全自动参数已保存'
+  })
+
+  const toggleAuto = () => run('auto', async () => {
+    if (auto.running) return venue.job('auto', false)
+    if (!plan.draft?.court_no) return { kind: 'warn' as const, msg: '请先选择一个目标场地' }
+    await venue.savePlan(plan.draft)
+    plan.saved()
+    return venue.job('auto', true)
+  })
+
+  return (
+    <>
+      <Panel
+        title="自动预约"
+        desc="到点后只发送一次下单请求；错过触发时刻本次取消，不补单"
+        actions={<ToggleButton running={auto.running} label="全自动" busy={busy === 'auto'} onPress={() => void toggleAuto()} />}
+        contentClassName="flex flex-col gap-4"
+      >
+        <AutoStatus auto={auto} />
+        <div className="flex flex-wrap items-end gap-2">
+          <TimeSelect label="开始" value={plan.draft.slot_start} options={startOptions(gym.rules)}
+            onChange={(value) => plan.change('slot_start', value)} />
+          <TimeSelect label="结束" value={plan.draft.slot_end} options={endOptions(gym.rules, plan.draft.slot_start)}
+            onChange={(value) => plan.change('slot_end', value)} />
+          <div className="flex flex-col gap-1">
+            <span className="text-xs font-medium text-muted">触发时刻</span>
+            <input
+              aria-label="触发时刻"
+              className="h-9 w-28 rounded-field border border-separator bg-field px-2 font-mono text-sm"
+              value={plan.draft.save_order_at}
+              onChange={(event) => plan.change('save_order_at', event.target.value)}
+            />
+          </div>
+          <BusyButton size="sm" variant="secondary" busy={busy === 'save'} onPress={() => void save()}>
+            保存参数
+          </BusyButton>
+          <Switch
+            isSelected={plan.draft.daily_restart}
+            onChange={(value) => { plan.change('daily_restart', value); void save({ daily_restart: value }) }}
+          >
+            <Switch.Content>
+              <Switch.Control><Switch.Thumb /></Switch.Control>
+              <span className="text-sm">跨天自动启动</span>
+            </Switch.Content>
+          </Switch>
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <Label>目标场地</Label>
+          <div className="flex flex-wrap gap-1.5">
+            {Object.keys(gym.courts).sort(courtSort).map((no) => (
+              <BusyButton key={no} size="sm"
+                busy={plan.draft?.court_no === no && busy === 'save'}
+                variant={plan.draft?.court_no === no ? 'primary' : 'secondary'}
+                onPress={() => { plan.change('court_no', no); void save({ court_no: no }) }}>
+                {gym.courts[no]}
+              </BusyButton>
+            ))}
+          </div>
+        </div>
+
+        {auto.applied.length > 0 && (
+          <div className="flex flex-col gap-1 rounded-lg border border-separator p-2 text-xs">
+            {auto.applied.map((entry, index) => (
+              <span key={`${entry.court}-${index}`} className="flex flex-wrap gap-x-2 text-muted">
+                <span className="font-medium text-foreground">{entry.name}</span>
+                <span>{entry.result}</span>
+                {entry.scheduled_at && <span>触发 {entry.scheduled_at}</span>}
+                {entry.sent_at && <span>下单 {entry.sent_at}</span>}
+                {entry.elapsed_ms ? <span>{entry.elapsed_ms}ms</span> : null}
+                {entry.msg && <span className="w-full">{entry.msg}</span>}
+              </span>
+            ))}
+          </div>
+        )}
+      </Panel>
+
+      {gym.supports_leak && leak && (
+        <Panel
+          title="检漏"
+          desc="一轮并发查询全部场地，发现空位立即预约；有有效预约的日期自动跳过"
+          actions={<ToggleButton running={leak.running} label="检漏" busy={busy === 'leak'}
+            onPress={() => void run('leak', () => venue.job('leak', !leak.running))} />}
+          contentClassName="flex flex-col gap-3"
+        >
+          <LeakStatus leak={leak} found={app.leakFound[current]} />
+        </Panel>
+      )}
+
+      <Panel title="运行状态" contentClassName="flex flex-col gap-4">
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+          <Stat label="VID 缓存" value={app.jobs.vid.count} tone={app.jobs.vid.running ? 'success' : undefined}
+            hint={app.jobs.vid.running ? '池运行中' : '池未运行'} />
+          <Stat label="最近 solve" value={lastSolve(app.jobs.vid.stats)} />
+          <Stat label="已注册任务" value={scheduler.registered.length} />
+          <Stat label="当前 Operation" value={scheduler.operation.owner || '空闲'}
+            tone={scheduler.operation.owner ? 'warning' : 'success'}
+            hint={scheduler.operation.label || undefined} />
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <BusyButton size="sm" variant={app.jobs.vid.running ? 'danger' : 'secondary'}
+            busy={busy === 'vid'} onPress={() => void run('vid', () => venue.job('vid', !app.jobs.vid.running))}>
+            {app.jobs.vid.running ? '停止 VID' : '启动 VID'}
+          </BusyButton>
+          <Dot tone={app.connected ? 'success' : 'warning'}>{app.connected ? 'SSE 已连接' : 'SSE 未连接'}</Dot>
+        </div>
+        <CourtStatus venue={gym} results={venue.results} />
+        <div className="flex flex-wrap gap-1.5">
+          {scheduler.registered.length === 0 && <span className="text-xs text-muted">暂无注册任务</span>}
+          {scheduler.registered.map((task) => <TaskChip key={task.id} task={task} selected={scheduler.selected === task.id} />)}
+        </div>
+      </Panel>
+    </>
+  )
+}
+
+function AutoStatus({ auto }: { auto: AutoState }) {
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <Chip tone={auto.running ? 'success' : 'default'}>{auto.running ? auto.phase : '未运行'}</Chip>
+      <Dot tone={auto.running ? 'success' : 'default'}>{auto.msg || '等待启动'}</Dot>
+    </div>
+  )
+}
+
+function LeakStatus({ leak, found }: { leak: LeakState; found?: LeakRecord }) {
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <Chip tone={leak.running ? (leak.paused ? 'warning' : 'success') : 'default'}>
+          {leak.running ? (leak.paused ? '定时暂停' : '运行中') : '已停止'}
+        </Chip>
+        <Dot tone={leak.paused ? 'warning' : 'default'}>{leak.msg || '等待启动'}</Dot>
+      </div>
+      <div className="flex flex-wrap gap-1.5">
+        {leak.dates.map((date) => (
+          <Chip key={date} tone="accent">{date}</Chip>
+        ))}
+        {leak.dates.length === 0 && <span className="text-xs text-muted">当前没有目标日期</span>}
+      </div>
+      {found && (
+        <div className="flex flex-wrap gap-x-3 gap-y-1 rounded-lg border border-separator p-2 text-xs">
+          <span className="font-medium">{found.name}</span>
+          <span className="font-mono">{found.date} {found.start}-{found.end}</span>
+          <span className="text-muted">发现 {found.found_at || '-'}</span>
+          {found.sent_at && <span className="text-muted">下单 {found.sent_at}</span>}
+          {found.confirmed_at && <span className="text-muted">确认 {found.confirmed_at}</span>}
+          <Chip tone={found.result === 'ok' ? 'success' : found.result === 'pending' ? 'warning' : 'danger'}>
+            {found.result}
+          </Chip>
+          {found.msg && <span className="w-full text-muted">{found.msg}</span>}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function TaskChip({ task, selected }: { task: RegisteredTask; selected: boolean }) {
+  const tone = task.priority > 0 ? (selected ? 'success' : 'accent') : 'default'
+  return <Chip tone={tone}>{task.id} · P{task.priority}</Chip>
+}
+
+function lastSolve(stats: Array<{ ok?: boolean; total_ms?: number }>) {
+  const last = stats.at(-1)
+  if (!last) return '-'
+  return last.ok ? `${Math.round(last.total_ms || 0)}ms` : '失败'
+}
+
+function TimeSelect({ label, value, options, onChange }: {
+  label: string
+  value: string
+  options: string[]
+  onChange: (value: string) => void
+}) {
+  return (
+    <Select className="w-28" value={options.includes(value) ? value : null}
+      onChange={(next) => next != null && onChange(String(next))}>
+      <Label>{label}</Label>
+      <Select.Trigger><Select.Value /><Select.Indicator /></Select.Trigger>
+      <Select.Popover>
+        <ListBox>
+          {options.map((option) => (
+            <ListBox.Item key={option} id={option} textValue={option}>
+              {option}<ListBox.ItemIndicator />
+            </ListBox.Item>
+          ))}
+        </ListBox>
+      </Select.Popover>
+    </Select>
+  )
+}
+
+
+/** 目标日期的场地空闲概览：与场馆预约页共享同一份查询结果。 */
+function CourtStatus({ venue, results }: { venue: NonNullable<VenueView['venue']>; results: RefreshResult[] }) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <span className="text-xs text-muted">目标日期场地空闲（{venue.target_date}）</span>
+      <div className="flex flex-wrap gap-1.5">
+        {Object.entries(venue.courts).sort(([a], [b]) => courtSort(a, b)).map(([no, name]) => {
+          const result = results.find((item) => item.court === no)
+          const free = result ? computeRuns(result, venue.rules).length : 0
+          return (
+            <span key={no} className="flex items-center gap-1.5 rounded-md border border-separator px-2 py-1 text-xs">
+              <span className="font-medium">{name}</span>
+              <span className={free ? 'text-success' : 'text-muted'}>
+                {result ? (free ? `${free} 段可约` : '无空闲') : '未查询'}
+              </span>
+            </span>
+          )
+        })}
+      </div>
+    </div>
+  )
+}

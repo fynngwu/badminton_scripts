@@ -1,14 +1,9 @@
-import type { RefreshResult, Rules, VenueConfig } from './types'
+/** 预约规则派生：可选的开始/结束时刻、空闲时段、场地排序。 */
+import type { RefreshResult, Rules, VenueConfig } from '../api'
+import { fmtMin, hm2min, isTime } from './time'
 
-export const fmtMin = (minutes: number) =>
-  `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`
-
-export const hm2min = (value: string) => {
-  const [hour, minute] = value.split(':').map(Number)
-  return hour * 60 + minute
-}
-
-export const isTime = (value: string) => /^\d{1,2}:\d{2}$/.test(value)
+export const courtSort = (a: string, b: string) =>
+  a.localeCompare(b, 'zh-Hans-CN', { numeric: true })
 
 export function courtName(venue: VenueConfig | null | undefined, no: string) {
   return venue?.courts?.[no] || no
@@ -40,9 +35,10 @@ export function endOptions(rules: Rules, start: string): string[] {
 
 export function isFree(avail: Record<string, string> | undefined, time: string) {
   if (!avail) return false
-  return avail[time] === '1' || avail[String(Number(time.split(':')[0])) + ':' + time.split(':')[1]] === '1'
+  return avail[time] === '1'
 }
 
+/** 一块场地上的连续空闲区间，按单笔最长时长切分为可直接预约的时段。 */
 export function computeRuns(result: RefreshResult, rules: Rules) {
   const unit = rules.block || 30
   const maxSlots = Math.max(1, Math.floor((rules.max_minutes || 120) / unit))
@@ -76,38 +72,3 @@ export function isActivity(name: string | undefined) {
 export function isEvening(start: string) {
   return start >= '19:00' && start <= '21:30'
 }
-
-export function mergeBlocks(blocks: NonNullable<RefreshResult['blocks']>) {
-  const busy = blocks.filter((block) => block.status != null && block.status !== '1')
-  const out: Array<{
-    key: string; start: string; end: string; status: string
-    name?: string; type?: string
-  }> = []
-  for (const block of busy) {
-    const key = block.customerName || `__s${block.status}__`
-    const last = out.at(-1)
-    if (last && last.key === key && last.end === block.time) {
-      last.end = block.endTime
-      continue
-    }
-    out.push({
-      key, start: block.time, end: block.endTime, status: block.status,
-      name: block.customerName, type: block.type,
-    })
-  }
-  return out
-}
-
-export function groupByName<T extends { name?: string }>(spans: T[]) {
-  const map = new Map<string, { name: string; spans: T[] }>()
-  for (const span of spans) {
-    const key = span.name || '未知'
-    const group = map.get(key) || { name: key, spans: [] }
-    group.spans.push(span)
-    map.set(key, group)
-  }
-  return [...map.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'))
-}
-
-export const courtSort = (a: string, b: string) =>
-  a.localeCompare(b, 'zh-Hans-CN', { numeric: true })

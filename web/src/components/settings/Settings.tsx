@@ -1,0 +1,171 @@
+import { useState } from 'react'
+import { Alert, Button, Input, Label, TextField } from '@heroui/react'
+import { api, errorText } from '../../api'
+import type { Config, DeviceState, SystemState } from '../../api'
+import type { App } from '../../state'
+import { applyTheme, useThemePreference } from '../theme'
+import type { Theme } from '../theme'
+import { BusyButton, Chip, Dot, Panel, useAction } from '../ui'
+import { KeyIcon, PlugIcon, SyncIcon } from '../icons'
+
+const DEVICE_LABEL: Record<DeviceState['status'], string> = {
+  offline: '采集端离线',
+  online: '采集端在线',
+  refreshing: '采集端刷新中',
+}
+
+function hint(system: SystemState, tokenSet: boolean): string {
+  if (system.syncing) return '正在查询场馆与场地'
+  if (!tokenSet) return '尚未取得 Token'
+  return system.needs_sync ? '账号或场馆配置待同步' : '账号与场馆配置已就绪'
+}
+
+/** 系统设置：采集端连接、Token 获取、配置同步与主题。 */
+export function Settings({ app, notify, onReload }: {
+  app: App
+  notify: (kind: 'ok' | 'warn' | 'err', text: string) => void
+  onReload: () => Promise<void>
+}) {
+  const { busy, run } = useAction(notify)
+  const { theme, setTheme } = useThemePreference()
+  const config: Config | null = app.config
+  const system = app.system
+  const device = app.connected ? app.device : null
+  const tokenSet = config?.order.token_set ?? false
+
+  const fetchToken = () => run('token', async () => {
+    const result = await api.fetchToken()
+    // 取得新凭证后 Server 会自动同步配置；这里再拉一次状态，立即显示新场馆。
+    await onReload()
+    return { kind: result.ok ? 'ok' as const : 'err' as const, msg: result.msg }
+  })
+
+  const sync = () => run('sync', async () => {
+    const result = await api.syncConfig()
+    if (!result.ok) return { kind: 'err' as const, msg: result.msg || '同步失败' }
+    await onReload()
+    return result.msg || '配置已同步'
+  })
+
+  return (
+    <>
+      {config?.error && (
+        <Alert status="danger">
+          <Alert.Indicator />
+          <Alert.Content>
+            <Alert.Title>配置文件读取失败</Alert.Title>
+            <Alert.Description>{config.error}</Alert.Description>
+          </Alert.Content>
+        </Alert>
+      )}
+      {system.setup_error && (
+        <Alert status="danger">
+          <Alert.Indicator />
+          <Alert.Content>
+            <Alert.Title>配置同步失败</Alert.Title>
+            <Alert.Description>{system.setup_error}</Alert.Description>
+          </Alert.Content>
+        </Alert>
+      )}
+
+      <Panel
+        title="采集端连接"
+        desc="主服务主动连接 Windows 采集端；Token 只能经由采集端获取"
+        actions={<BusyButton size="sm" variant="secondary" busy={busy === 'token'}
+          isDisabled={device?.status !== 'online'} onPress={() => void fetchToken()}>
+          <KeyIcon className="size-4" />自动获取 Token
+        </BusyButton>}
+        contentClassName="flex flex-col gap-3"
+      >
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+          <span className="flex items-center gap-1.5">
+            <PlugIcon className="size-4 text-muted" />
+            <Chip tone={device?.status === 'online' ? 'success' : device?.status === 'refreshing' ? 'warning' : 'default'}>
+              {device ? DEVICE_LABEL[device.status] : '采集端状态同步中'}
+            </Chip>
+          </span>
+          <Dot tone="default">{device?.device || '未配置采集端地址'}</Dot>
+          <Dot tone={app.connected ? 'success' : 'warning'}>{app.connected ? 'SSE 已连接' : 'SSE 断开'}</Dot>
+        </div>
+        {device?.last_refresh && (
+          <p className={`text-xs ${device.last_refresh.ok ? 'text-success' : 'text-danger'}`}>
+            最近刷新：{device.last_refresh.msg}
+          </p>
+        )}
+        {device?.issued_at && <p className="text-xs text-muted">凭证签发：{device.issued_at}</p>}
+      </Panel>
+
+      <Panel
+        title="Token 与配置"
+        desc={hint(system, tokenSet)}
+        actions={<BusyButton size="sm" variant="secondary" busy={busy === 'sync'}
+          isDisabled={!tokenSet} onPress={() => void sync()}>
+          <SyncIcon className="size-4" />同步配置
+        </BusyButton>}
+        contentClassName="flex flex-col gap-3"
+      >
+        <TokenForm tokenSet={tokenSet} notify={notify} onSaved={onReload} />
+        <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted">
+          <span>账号配置{config?.ready ? '已就绪' : '未生成'}</span>
+          <span>{config?.venue_order.length || 0} 个场馆</span>
+          {system.syncing && <span className="text-warning">正在同步</span>}
+        </div>
+      </Panel>
+
+      <Panel title="外观" desc="深色为默认主题；选择保存在本浏览器" contentClassName="flex flex-col gap-3">
+        <ThemeChoice value={theme} onChange={setTheme} />
+        <p className="text-xs text-muted">
+          低亮度中性灰背景、细边框与紧凑间距，状态色只表达运行、警告与失败。
+        </p>
+      </Panel>
+    </>
+  )
+}
+
+function ThemeChoice({ value, onChange }: { value: Theme; onChange: (theme: Theme) => void }) {
+  return (
+    <div className="flex gap-1.5">
+      {(['dark', 'light'] as const).map((theme) => (
+        <Button key={theme} size="sm" variant={value === theme ? 'primary' : 'secondary'}
+          onPress={() => { onChange(theme); applyTheme(theme) }}>
+          {theme === 'dark' ? '深色' : '浅色'}
+        </Button>
+      ))}
+    </div>
+  )
+}
+
+function TokenForm({ tokenSet, notify, onSaved }: {
+  tokenSet: boolean
+  notify: (kind: 'ok' | 'warn' | 'err', text: string) => void
+  onSaved: () => Promise<void>
+}) {
+  const [token, setToken] = useState('')
+  const [busy, setBusy] = useState(false)
+  const save = async () => {
+    if (!token.trim()) return
+    setBusy(true)
+    try {
+      const result = await api.patchConfig({ token: token.trim() })
+      if (!result.ok) throw new Error(result.msg || 'Token 保存失败')
+      setToken('')
+      notify('ok', 'Token 已保存')
+      await onSaved()
+    } catch (error) {
+      notify('err', errorText(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="flex flex-wrap items-end gap-2">
+      <TextField className="min-w-64 flex-1" value={token} onChange={setToken}>
+        <Label>手工填写 Token</Label>
+        <Input placeholder={tokenSet ? '已配置（粘贴新 Token 覆盖）' : '粘贴 Token'} />
+      </TextField>
+      <BusyButton variant="secondary" busy={busy} isDisabled={!token.trim()} onPress={() => void save()}>
+        保存 Token
+      </BusyButton>
+    </div>
+  )
+}
