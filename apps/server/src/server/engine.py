@@ -384,7 +384,7 @@ class Engine:
             jobs["leak"] = {
                 "running": self.runtime.scheduler.registered(f"watch:{venue}"),
                 "msg": state.leak.msg, "dates": leak_dates(),
-                **_round_json(state.leak.round),
+                **self._round_json(state.leak.round),
             }
         return jobs
 
