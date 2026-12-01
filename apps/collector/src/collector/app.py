@@ -2,7 +2,7 @@
 
     采集端只负责本机 Windows 操作：托管 mitmdump、保存捕获到的凭证，并在本机设备
     通道上响应主服务下发的刷新请求。连接由主服务发起；采集端不读主服务的配置，
-    不保存凭证到磁盘，也不主动连接任何主服务。
+    不保存凭证到磁盘，也不主动连接任何主服务。设备通道只绑定本机 Tailscale 地址。
 
     运行态只有一份：credential 是唯一的完整凭证，connection 是唯一的 Server 连接，
     ready 表示该连接已完成握手、可以（且只应）接收刷新请求。凭证与连接状态都只在
@@ -14,7 +14,9 @@ import argparse
 import asyncio
 import json
 import logging
-from ipaddress import ip_address
+import shutil
+import subprocess
+from dataclasses import replace
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from time import monotonic
@@ -27,7 +29,7 @@ from protocol.messages import (
 )
 
 from collector.capture import Capture, TokenUpdate
-from collector.settings import CONFIG_NAME, Settings, data_dir, trusted_sources
+from collector.settings import Settings, data_dir
 from collector.window import refresh
 
 
@@ -36,10 +38,9 @@ log = logging.getLogger("collector")
 LOG_NAME = "collector.log"
 CLOSE_BUSY = 4409
 CLOSE_PROTOCOL_MISMATCH = 4000
-CLOSE_UNTRUSTED = 4403
 HANDSHAKE_TIMEOUT = 5.0
 SEND_TIMEOUT = 5.0
-LOOPBACK = "127.0.0.1"
+TAILSCALE_EXE = "tailscale.exe"
 
 
 class Collector:
@@ -50,20 +51,11 @@ class Collector:
         # 采集只提供两种凭证更新；初始化与否由本地的 credential 决定。
         self.capture = Capture(settings, mitm=mitm, on_update=self.accept)
         self.refresh_window = refresh
-        # 受信任的设备来源：监听所有网卡时，本机路由加上本机自动化配置的网卡地址
-        # 各自决定哪些来源可信；受信任来源之外的连接不进入任何业务处理。
-        self.trusted_sources = None if settings.device_host == LOOPBACK else trusted_sources()
 
         self.credential: Credential | None = None
         self.connection: ServerConnection | None = None
         self.ready = False
         self.send_lock = asyncio.Lock()
-
-    def is_trusted(self, peer: str) -> bool:
-        """对端是否受信任：只监听回环时由本机路由决定，否则按受信任来源匹配。"""
-        if self.trusted_sources is None:
-            return True
-        return any(ip_address(peer) in network for network in self.trusted_sources)
 
     async def run(self) -> None:
         try:
@@ -83,16 +75,8 @@ class Collector:
 
     # ── Server 连接 ────────────────────────────────────────
     async def session(self, ws: ServerConnection) -> None:
-        """主服务唯一的连接：握手、同步当前凭证，然后响应刷新请求。
-
-            设备通道监听所有网卡（主服务按 Tailscale 地址拨号），因此只接受来自
-            本机或本机 Tailscale 子网的对端；其它来源直接关闭，不进入握手。
-        """
+        """主服务唯一的连接：握手、同步当前凭证，然后响应刷新请求。"""
         peer = ws.remote_address[0]
-        if not self.is_trusted(peer):
-            log.warning("[device] 拒绝设备通道连接：来自非受信任地址 %s", peer)
-            await ws.close(CLOSE_UNTRUSTED, "untrusted peer")
-            return
         if self.connection is not None:
             log.warning("[device] 拒绝第二个主服务连接：%s", peer)
             await ws.close(CLOSE_BUSY, "Collector busy")
@@ -214,19 +198,36 @@ def setup_logging(folder: Path) -> None:
                         datefmt="%Y-%m-%d %H:%M:%S")
 
 
+def tailscale_ipv4() -> str:
+    """本机 Tailscale IPv4 地址：设备通道只在这个地址上监听，访问权限交给 Tailscale ACL。
+
+        采集端不与主服务共用主机，因此必须监听 Tailscale 地址才能被主服务拨号；
+        取不到地址时直接报错，而不是退回监听所有网卡。
+    """
+    exe = shutil.which(TAILSCALE_EXE)
+    if exe is None:
+        raise SystemExit("未找到 tailscale.exe：请先安装并登录 Tailscale 后重试")
+    try:
+        completed = subprocess.run([exe, "ip", "-4"], capture_output=True, text=True,
+                                   timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"无法读取本机 Tailscale 地址（tailscale ip -4）：{exc}") from None
+    address = completed.stdout.strip()
+    if not address:
+        raise SystemExit("tailscale ip -4 没有返回地址：请确认 Tailscale 已连接后重试")
+    return address
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m collector.app",
                                      description="场馆预约助手采集端（仅 Windows）")
     parser.add_argument("--data-dir", default="",
-                        help="数据目录，存放 collector.toml 与日志（默认当前目录）")
+                        help="数据目录，存放 collector.log（默认当前目录）")
     args = parser.parse_args()
     folder = data_dir(args.data_dir)
     setup_logging(folder)
-    # 全新安装直接使用默认配置；只有数据目录里存在 collector.toml 时才读取它。
-    config_file = folder / CONFIG_NAME
-    settings = Settings.from_file(config_file) if config_file.is_file() else Settings()
-    log.info("[collector] 配置：%s；设备通道 %s:%d；mitm %s:%d；凭证接收 127.0.0.1:%d",
-             config_file if config_file.is_file() else "默认值",
+    settings = replace(Settings(), device_host=tailscale_ipv4())
+    log.info("[collector] 设备通道 %s:%d；mitm %s:%d；凭证接收 127.0.0.1:%d",
              settings.device_host, settings.device_port,
              settings.mitm_host, settings.mitm_port, settings.inbox_port)
     try:

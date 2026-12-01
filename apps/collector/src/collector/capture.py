@@ -183,22 +183,27 @@ def _listening(host: str, port: int) -> bool:
 
 
 def _spawn(settings) -> subprocess.Popen:
-    """按当前解释器所在目录找到 mitmdump，加载 mitm_addon 并指定投递端口。"""
+    """按当前解释器所在目录找到 mitmdump，加载 mitm_addon 并指定投递端口。
+
+        mitmdump 只把它加载的脚本当作模块导入，工具函数不进入 mitmproxy 的插件机制；
+        addon 入口是显式声明的，按原文件路径加载。
+    """
     exe = Path(sys.executable).with_name("mitmdump.exe")
     if not exe.is_file():
         raise OSError(f"未找到 {exe}；请重新安装采集端依赖")
     command = [str(exe), "--listen-host", settings.mitm_host,
-               "--listen-port", str(settings.mitm_port), "-s", str(ADDON)]
+               "--listen-port", str(settings.mitm_port), "-s", str(ADDON),
+               "--set", f"scripts={ADDON}"]
     log.info("[mitm] 启动命令: %s", " ".join(command))
     return subprocess.Popen(
         command, cwd=str(ADDON.parent), stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
-        env={**os.environ, "COLLECTOR_INBOX_PORT": str(settings.inbox_port)},
+        env=os.environ,
         creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 def _forward(pipe) -> None:
-    """转发 mitmdump 的标准输出：只保留监听状态、告警与错误。
+    """转发 mitmdump 的标准输出：插件状态（[TOKEN]）、监听状态、告警与错误。
 
         子进程的输出与日志都走这根管道；凭证与用户资料不进入日志，而是由插件
         投递到本地接收端，因此这里只按行过滤状态与问题信息。
@@ -206,7 +211,12 @@ def _forward(pipe) -> None:
     try:
         for raw in iter(pipe.readline, b""):
             text = raw.decode("utf-8", errors="replace").rstrip()
-            if "listening at" in text or "Error" in text or "WARNING" in text:
+            if (
+                "[TOKEN]" in text
+                or "listening at" in text
+                or "Error" in text
+                or "WARNING" in text
+            ):
                 log.info("[mitm] %s", text)
     except (OSError, ValueError) as read_failed:
         log.warning("[mitm] 读取输出失败: %s", read_failed)

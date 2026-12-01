@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import time
 from typing import Any
 
@@ -30,7 +29,7 @@ from collector.settings import INBOX_TIMEOUT, Settings, inbox_url
 log = logging.getLogger("mitm")
 
 TOKEN_API = "/api/blade-app/qywx/getUserIdByCode"
-INBOX = inbox_url(os.environ.get("COLLECTOR_INBOX_PORT", str(Settings.inbox_port)))
+INBOX = inbox_url(Settings.inbox_port)
 # 采集端用户字段 → 平台用户资料字段。
 USER_FIELDS = {"id": "code", "customer_id": "id", "name": "name", "tel": "tel"}
 
@@ -97,9 +96,14 @@ def deliver(update: dict) -> None:
     """把投递体 POST 到采集端的本地接收端；失败只记日志，等下一次捕获。"""
     try:
         response = _inbox.post(INBOX, json=update)
+        # 采集端拒绝时会回状态与原因；只记录状态码，不携带投递体。
         response.raise_for_status()
+    except httpx.HTTPStatusError as rejected:
+        log.warning("[TOKEN] 投递失败：%s 返回 %d", update["kind"],
+                    rejected.response.status_code)
+        return
     except httpx.HTTPError as failed:
-        log.warning("[TOKEN] 投递失败：%s", failed)
+        log.warning("[TOKEN] 投递失败：%s（%s）", update["kind"], type(failed).__name__)
         return
     log.info("[TOKEN] 已投递 %s", update["kind"])
 
