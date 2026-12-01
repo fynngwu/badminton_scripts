@@ -167,17 +167,17 @@ function Scheduler({ jobs, connected, busy, run, venue }: {
   return (
     <Panel
       title="任务调度"
-      desc="同一时刻只有一个任务持有执行权；一次性操作优先级 100，全自动临界阶段 50，检漏模式 10；优先级降序、同级按注册顺序排队"
+      desc="非抢占：同一时刻只执行一个任务，执行中的任务自然结束后才选择下一个；一次性操作优先级 100，全自动临界阶段 50，检漏模式 10；优先级降序、同级按注册顺序"
       contentClassName="flex flex-col gap-4"
     >
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
         <Stat label="注册任务" value={tasks.length} />
-        <Stat label="持有执行权" value={holder?.name || '空闲'}
+        <Stat label="当前任务" value={holder?.name || '空闲'}
           tone={holder ? 'warning' : 'success'}
-          hint={holder ? holder.id : '没有任务持有执行权'} />
-        <Stat label="等待/暂停"
-          value={tasks.filter((task) => task.state === 'ready' || task.state === 'paused').length}
-          hint="等待执行与暂停后恢复的任务按调度顺序排队" />
+          hint={holder ? holder.id : '没有正在执行的任务'} />
+        <Stat label="排队中"
+          value={tasks.filter((task) => task.state === 'ready').length}
+          hint="已到期的任务按优先级排队，当前任务结束后执行" />
         <Stat label="SSE" value={connected ? '已连接' : '未连接'} tone={connected ? 'success' : 'warning'} />
       </div>
 
@@ -193,14 +193,11 @@ function Scheduler({ jobs, connected, busy, run, venue }: {
               <div key={task.id}
                 className={`grid grid-cols-[minmax(0,2.2fr)_minmax(0,1fr)_4.5rem_6.5rem] items-center gap-2 rounded-lg border px-2 py-1.5 text-xs ${
                   task.state === 'executing' ? 'border-warning/50 bg-warning-soft'
-                    : task.state === 'handoff' || task.state === 'paused'
-                      ? 'border-warning/30' : 'border-separator'}`}>
+                    : task.state === 'stopping' ? 'border-warning/30' : 'border-separator'}`}>
                 <div className="flex min-w-0 flex-col">
                   <span className="truncate font-medium">{task.name}</span>
-                  {(task.hint || task.description) && (
-                    <span className="truncate text-[11px] text-muted">
-                      {[task.hint, task.description].filter(Boolean).join(' · ')}
-                    </span>
+                  {task.description && (
+                    <span className="truncate text-[11px] text-muted">{task.description}</span>
                   )}
                 </div>
                 <span className="truncate font-mono text-[11px] text-muted">{task.id}</span>
@@ -280,11 +277,9 @@ const FINISH_REASON: Record<FinishReason, { label: string; className: string }> 
 }
 
 const TASK_STATE: Record<TaskState, { label: string; tone: 'success' | 'warning' | 'danger' | 'accent' | 'default' }> = {
+  waiting: { label: '等待到期', tone: 'default' },
+  ready: { label: '排队中', tone: 'accent' },
   executing: { label: '执行中', tone: 'warning' },
-  handoff: { label: '交接中', tone: 'warning' },
-  ready: { label: '等待执行', tone: 'accent' },
-  paused: { label: '已暂停', tone: 'accent' },
-  waiting: { label: '尚未到期', tone: 'default' },
   stopping: { label: '停止中', tone: 'danger' },
 }
 

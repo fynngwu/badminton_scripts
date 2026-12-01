@@ -48,8 +48,7 @@ apps/server/src/server/
 │   ├── settings.py        config.toml 解析（parse_config）、原子写入、整树替换、授权采集端
 │   └── state.py           Runtime：Config / Venues / Scheduler / VenueState / token / EventBus 的根
 ├── tasks/
-│   ├── task.py            Task 抽象基类：优先级、暂停/停止、让出通知（yield_event）、run()、
-│   │                      finish(reason)、等待结果
+│   ├── task.py            Task 抽象基类：优先级、停止标记、run()、finish(reason)、等待结果
 │   ├── scheduler.py       Scheduler：50ms 周期调度、优先级选择、执行权切换、任务快照
 │   ├── auto.py            AutoTask：自动预约（计划快照 + 临界阶段 + 精确触发）
 │   ├── watch.py           WatchTask：检漏模式（逐日期并发查询 + 发现即预约）
@@ -80,7 +79,7 @@ web/src/                                     React 前端：SSE 唯一实时源�
 Runtime（state.py）
 ├── Config            用户意图：User、每个场馆的 offset_days 与 AutoConfig（目标场地、时段、触发时刻、跨天开关）
 ├── Venues            客观事实：每场馆的 Venue（id、名称、BookingRules）与 Courts（编号、服务端 ID、可用时段）
-├── Scheduler         任务运行态：tasks（注册顺序）、current、worker（唯一执行中的 asyncio.Task）、history
+├── Scheduler         任务运行态：tasks（注册顺序）、current（正在执行的任务）、history
 ├── VenueState        每场馆的自动预约与检漏进度
 ├── Orders            Operations 持有：服务端订单列表与唯一的 current_order（在途 OrderAttempt）
 ├── token             会话凭证（内存）
@@ -109,8 +108,8 @@ Runtime（state.py）
 | `LeakRound` | 检漏整轮查询进度：`date`（当前查询日期）、`total`（本次查询场地总数，来自实际配置）、`done`（已返回）、`ok`、`failed`；查询中数量 = `total - done` |
 | `Order` | 服务端订单：`id`、`target`、`date`、`venue_name`、`court_name`；`matches()` 按场馆 + 日期 + 时段匹配，双方都有 `court_id` 时严格比较 ID，否则回退名称 |
 | `OrderAttempt` | 一次下单的独立快照：`scope`（manual/auto/leak）、`venue`、`target`、`date`、`court_no/name`、`phase`（preparing/sending/unconfirmed/result）、`sent_at`、`returned_at`、`link_id`、`result` |
-| `Operation` | `execute`、`last_called_at`；`__call__(due_at, *args, **kwargs)` 返回实际结果或 `SKIPPED`；业务返回 `executed=False` 表示因取消而没有执行，时间戳恢复原值 |
-| `Task` | `id`、`name`、`ops`、`priority`（实时优先级）、`completed`、`stop_requested`、`paused`、`entered`（是否取得过执行权）、`yield_event`（让出执行权通知）、`result`、`error`、`reason`（success / failed / skipped / stopped / missed）、`update_priority()`、`enter()` / `exit()`（取得 / 让出执行权，清除 / 设置 `yield_event`）、`stop()`、`should_yield()`、`run()`、`_run()`、`finish(result, error, reason=...)`、`wait()`、`describe()` |
+| `Operation` | `execute`、`last_called_at`；`__call__(due_at, *args, **kwargs)` 返回实际结果或 `SKIPPED`；开始执行即记录时间戳 |
+| `Task` | `id`、`name`、`ops`、`priority`（实时优先级）、`completed`、`stop_requested`、`result`、`error`、`reason`（success / failed / skipped / stopped / missed）、`update_priority()`、`stop()`、`run()`、`_run()`、`finish(result, error, reason=...)`、`wait()`、`describe()` |
 
 ## 5. 通信接口
 
@@ -137,12 +136,11 @@ Runtime（state.py）
 | 字段 | 含义 |
 |---|---|
 | `tasks[]` | 全部当前注册任务，按 `priority` 降序、相同优先级按注册顺序（稳定排序）：`id`、`name`、`priority`（调度器实际用于排序的实时值）、`state`、`hint`、`description` |
-| `state` | `executing`（持有执行权）、`handoff`（已让出执行权，worker 尚未安全结束）、`ready`（优先级大于 0，按顺序等待执行）、`paused`（曾经取得执行权、为更高优先级任务让出，之后恢复）、`waiting`（优先级 0，尚未到期）、`stopping`（已提交停止请求，等待安全退出；有停止请求时优先于 `executing` / `handoff` 显示） |
-| `hint` | 暂停原因，例如「等待 [场馆] 全自动 结束」 |
+| `state` | `executing`（正在执行）、`ready`（已到期，优先级大于 0，按顺序排队）、`waiting`（尚未到期，优先级 0）、`stopping`（已提交停止请求，本次执行结束后注销；优先于其他状态显示） |
 | `holder` | 当前持有执行权的任务 `id` 与 `name`，空闲时为 `null` |
 | `history` | 全部已注销任务的结束记录：`{任务 ID: {result, error, reason}}`，保留最近 50 条；`reason` 由任务自己给出（`success` / `failed` / `skipped` / `stopped` / `missed`），`result` 为 Operation 的实际返回值，被时间戳去重（`skipped`）时为 `null` |
 
-注册、执行权切换与注销都会立即发布一次 `jobs` 事件（`Scheduler.on_change` → `Engine.publish_jobs`），短任务因此在面板上仍然可见；1s 粒度的状态发布仍然保留。从未取得过执行权的任务即使优先级大于 0 也是 `ready`，不会被误标为 `paused`。
+注册、开始执行与注销都会立即发布一次 `jobs` 事件（`Scheduler.on_change` → `Engine.publish_jobs`），短任务因此在面板上仍然可见；1s 粒度的状态发布仍然保留。`state` 完全由任务自身字段与 `current` 派生，不另存副本。
 
 `description` 由各任务的 `Task.describe()` 给出：检漏为整轮进度与目标日期，自动为计划、临界时刻与阶段，ActionTask 为操作对象。
 
@@ -171,7 +169,7 @@ Runtime（state.py）
 - **上报**：`accept()` 在持有 `send_lock` 时直接上报；连接断开或上报失败时关闭该连接，保留已更新的本地凭证，主服务重连后先同步当前完整凭证。
 - **刷新**：`refresh_request` 到达后只做一次窗口操作（`window.refresh()`，内部线程串行、预算 7s），然后回答 `refresh_result`；等待窗口期间不影响凭证上报。
 
-主服务只把完整凭证保存在内存中。首次取得凭证且尚无完整业务配置时，`Engine` 在单个异步任务里调用 `setup.sync_config()` 查询场馆与场地并生成 `config.toml`，随后热重载并发布 `config.updated`；这两类查询使用 `Operations.authenticated_request`，与业务请求共用同一套鉴权恢复，不再有第二套 Token 失效处理。同一账号的 Token 刷新只更新内存凭证；账号变化时先等待旧账号任务安全结束，再同步新账号配置。凭证获取与配置同步是相互独立的结果。
+主服务只把完整凭证保存在内存中。首次取得凭证且尚无完整业务配置时，`Engine` 在单个异步任务里调用 `setup.sync_config()` 查询场馆与场地并生成 `config.toml`，随后热重载并发布 `config.updated`；这两类查询使用 `Operations.authenticated_request`，与业务请求共用同一套鉴权恢复，不再有第二套 Token 失效处理。同一账号的 Token 刷新只更新内存凭证。账号在运行期间固定：同步时发现凭证账号与现有配置账号不一致，直接拒绝并提示重新初始化后重启服务，不做热切换。配置同步只允许一个在途任务（`request_sync()` 共享同一个 `asyncio.Task`），自动初始化、凭证上报与手动同步都调用它。
 
 ### 5.4 主服务 → 预约网站（`utils/http.py`）
 
@@ -204,47 +202,35 @@ async def recover_token(self, failed_token):
     if runtime.token and runtime.token != failed_token:      return {"ok": True}
     return {"ok": False, ...}
 
-async def authenticated_request(self, send, *, account,
-                                should_stop=lambda: False):
+async def authenticated_request(self, send, *, account):
     result = None
     for _ in range(2):
-        if should_stop():                        return result or cancelled_error(...)
-        if account != 当前凭证账号:                 return result or auth_error("账号已变化")
-        if not runtime.token:                            # 没有 Token：先取一次
-            outcome = await refresh_token(time.time())
-            if not runtime.token:                          # 仍未取得：操作失败，不重试
-                reason = "获取已跳过" if outcome is SKIPPED else outcome.get("msg")
-                return result or auth_error(f"Token 获取失败：{reason}")
-            if should_stop():                    return result or cancelled_error(...)
-            if account != 当前凭证账号:             return result or auth_error("账号已变化")
+        if not runtime.token:
+            await refresh_token(time.time())             # 并发失败共享同一次获取
         token = runtime.token                            # 本次实际发送的 Token 快照
+        if not token:                          return result or auth_error("未取得 Token")
+        if account != 当前凭证账号:               return result or auth_error("账号不一致，请重启服务")
         reply = await send(token)
-        if reply.get("sent") is False:                   # 没有发出：停止 / 获取失败 / 账号变化
-            return result if result is not None else reply
-        result = {**reply, "sent": True}                 # 真正发送过：带本次发送结果
+        if reply.get("sent") is False:         return result or reply
+        result = reply
         if not is_auth_fail(result):                     break
         recovered = await recover_token(token)           # 恢复失败时的那个 Token
-        if not recovered["ok"]:                          break   # 第二次拒绝也先恢复，再返回
+        if not recovered["ok"]:                          break
     return result
 ```
 
-- **单一入口**：场地查询 `_query_court`、订单列表 / 详情 / 取消 `_order_api`、预约 `_save_order`、配置同步中的场馆与场地列表（`setup.collect_venues` 使用 Engine 传入的同一个入口）全部经 `authenticated_request`。业务函数只发送请求并解析业务响应，不再自行判断鉴权失败或调用 Token 恢复。
-- **统一循环**：每一次发送都是同一套流程——检查停止与账号、取当前 Token 快照、发送、判断鉴权失败、恢复凭证、重发。每个原始请求最多发送两次；第二次仍被拒绝时同样执行 Token 恢复，然后返回本次失败结果。`should_stop` 默认值统一为始终返回 False 的函数。
-- **单次业务请求层级**：恢复与重发只发生在一次请求内部，不重新执行整个 Operation，已经成功的子操作不会被重复执行。
-- **Token 快照**：每次发送都用局部变量保存实际使用的 Token，鉴权失败时恢复的是这个 Token；绝不用响应到达时的 `runtime.token` 判断哪个 Token 失效。若等待响应期间其他请求已换成新 Token，`recover_token` 发现后直接复用。
-- **停止与账号**：每次实际发送前都检查任务是否停止、账号是否一致；等待 Token 获取完成后重新检查一次。没有请求发出时直接返回原因，不设计额外的恢复流程。
-- **`sent`**：本入口只有真正发出请求时才返回 `sent=True`（值即本次发送的结果）；没有发出时返回 `sent=False` 的结果对象，查询类的 `get_order_once()` / `order_request_once()` 不返回 `sent`，因此成功的查询不再被误标为未发送。
-- **`cancelled`**：只有任务主动停止或被抢占、请求没有发出时才为 `True`；`save_order_once()` 限流等待期间的停止也返回 `cancelled=True`。Token 获取失败与账号变化属于操作失败，不带 `cancelled`。
-- **保留已发送结果**：第一次已发送、第二次未发送（被停止）时返回第一次的已发送结果与其 `sent_at`，本次调用的时间戳不会被误判为未执行。
-- **Token 获取失败**：未取得 Token 时返回 `auth_error("Token 获取失败：<原因>")`（`sent=False`、不带 `cancelled`），属于操作失败而不是取消；`refresh_token()` 的 `SKIPPED` 只在没有实际取到时才进入该分支，原因记为「获取已跳过」。
-- **写请求**：`saveOrder` 的每次发送（包括鉴权重发）都在 `save_order_once()` 内遵守同一个 4 秒最小间隔，间隔不足就等待后发送，自动模式没有特殊分支。
-- **取消订单**：不再有 `recover=False` 的特例，订单详情与取消走同一条路径；取消结果仍按订单核对语义处理。
-- **统一 Token 获取**：主动刷新（页面「自动获取 Token」的 ActionTask）、AutoTask 的提前获取、鉴权恢复与首次初始化都调用 `refresh_token(due_at)`，实际获取只有 `_token_operation`。同时发生的鉴权失败等待同一个 `_token_fetch`，不会各自请求采集端。
+- **单一入口**：场地查询 `_query_court`、订单列表 / 详情 / 取消 `_order_api`、预约 `_save_order`、配置同步中的场馆与场地列表（`setup.collect_venues` 使用 Engine 传入的同一个入口）全部经 `authenticated_request`。业务函数只发送请求并解析业务响应，不自行判断鉴权失败或调用 Token 恢复。
+- **单次业务请求层级**：恢复与重发只发生在一次请求内部，不重新执行整个 Operation。
+- **Token 快照**：每次发送都用局部变量保存实际使用的 Token，鉴权失败时恢复的是这个 Token；绝不用响应到达时的 `runtime.token` 判断哪个 Token 失效。等待响应期间其他请求已换成新 Token 时，`recover_token` 发现后直接复用。
+- **鉴权层不处理任务生命周期**：请求入口不感知任务是否停止、是否被抢占；任务应当继续还是结束由 Task 自己决定。
+- **`sent`**：只有下单的 `save_order_once()` 维护该字段并统一标记 `sent=True`（含网络异常与鉴权失败）；查询类结果不带 `sent`，也不会被误标为未发送。
+- **写请求**：`saveOrder` 的每次发送（包括鉴权重发）都在 `save_order_once()` 内遵守同一个 4 秒最小间隔，间隔不足就等待后发送，所有模式没有例外。发送前不做停止检查：已经开始的下单自然完成。
+- **取消订单**：订单详情与取消走同一条路径；取消结果仍按订单核对语义处理。
+- **统一 Token 获取**：主动刷新（页面「自动获取 Token」的 ActionTask）、AutoTask 的提前获取、鉴权恢复与首次初始化都调用 `refresh_token(due_at)`，实际获取只有 `_token_operation`。同时发生的鉴权失败等待同一个 `_token_fetch`。
 - **不递归**：采集端凭证捕获 `CollectorLink.request_refresh()` 是原始请求，不经过 `authenticated_request`。
-- **账号变化**：`Operations.bind(account=...)` 注入当前凭证账号（没有凭证时退回配置账号）；旧账号的请求不会用新账号凭证重发。
+- **账号固定**：`Operations.bind(account=...)` 注入当前凭证账号；账号不一致时直接返回错误，不会用新账号凭证重发。
 - **关闭**：`Operations.shutdown()` 取消并回收共享的 Token 获取任务。
 - 日志统一为 `[鉴权] Token 获取成功/失败：<原因>`、`[鉴权] Token 恢复成功/失败：<原因>`、`[鉴权] Token 已由其他请求恢复，直接复用`。
-- 采集端凭证捕获流程（`CollectorLink.request_refresh`）、单 Operation 调度架构与 14 次 / 8.7 秒 GET 限流均不变。
 
 ## 6. Operation、Task 与 Scheduler
 
@@ -260,95 +246,83 @@ class Operation:
 
     async def __call__(self, due_at, *args, **kwargs):
         now = time.time()
-        if now < due_at:                   return SKIPPED
-        if self.last_called_at >= due_at:  return SKIPPED
-        previous = self.last_called_at
-        self.last_called_at = now          # 与判断之间没有异步等待
-        result = await self.execute(*args, **kwargs)
-        if result.get("executed") is False:      # 明确因取消而没有执行
-            self.last_called_at = previous       # 恢复原时间戳
-        return result
+        if now < due_at or self.last_called_at >= due_at:
+            return SKIPPED
+        self.last_called_at = now
+        return await self.execute(*args, **kwargs)
 ```
 
-- **全局去重**：每个 Operation 只有一个 `last_called_at`，不区分场馆、场地、任务与预约目标。同一 `due_at` 之后的新调用一律返回 `SKIPPED`，因此并发查询必须使用不同的 `due_at`（检漏整轮就是如此），而是否会抑制并发由 Operation 自己的实现决定，不由时间戳决定。
-- **时间戳**：统一使用 Unix 时间戳（`time.time()`）；`due_at` 是计划执行的绝对时刻。时间戳在开始执行前写入；成功、失败、结果未确认与异常（含超时）都保留本次时间戳，只有业务明确返回 `executed=False` 时才恢复原值，因此恢复执行的任务不会因为先前的取消被错误去重。
-- **执行的判定**：`reserve` 在本次调用没有发出过任何请求时返回 `executed=False`（等待期间被停止或被抢占），其余结果都表示已经执行。`executed = bool(order.sent_at) or kind == "uncertain"`，在订单核对**之前**求值：核对可能把 `uncertain` 改写为 `ok` / `error`，但未确认订单本身已经执行，必须保留 Operation 时间戳。
-- **未发送的分类**：同一 `sent=False` 按原因区分——任务主动停止或被抢占（`cancelled=True`）为 `cancelled` 并恢复时间戳；Token 获取失败与账号变化为 `error`，属于操作失败，保留本次时间戳。
-- **返回值**：`SKIPPED` 是一个独立对象，与实际执行的成功、失败结果（包括 `None`）区分；文案统一为「操作已跳过」，不会宣称预约已经执行。
-- **业务重试在内部**：鉴权恢复后的重发、未确认订单核对都在 Operation 内由统一鉴权入口完成；每个原始请求最多重发一次。
+- **全局去重**：每个 Operation 只有一个 `last_called_at`，不区分场馆、场地、任务与预约目标。同一 `due_at` 之后的调用一律返回 `SKIPPED`；并发查询必须使用不同的 `due_at`（检漏整轮就是如此）。
+- **时间戳**：统一使用 Unix 时间戳（`time.time()`）；`due_at` 是计划执行的绝对时刻。只要开始执行就保留本次时间戳，业务结果（成功、失败、未确认、异常）都不会回滚。
+- **返回值**：`SKIPPED` 是一个独立对象，与实际执行的成功、失败结果（包括 `None`）区分；文案统一为「操作已跳过」。
+- **业务重试在内部**：鉴权恢复后的重发、未确认订单核对都在 Operation 内完成；每个原始请求最多重发一次。
 - 全局清单：`_token_operation`（实际 Token 获取）、`start_vid_pool`、`stop_vid_pool`、`refresh_courts`、`scan_courts`、`reserve`、`refresh_orders`、`cancel_order`。Token 与单场地的 HTTP 查询分别是 `Operations.refresh_token()` / `_query_court()` 内部工具，不额外占用 `due_at`。
-- **全部刷新**：`refresh_courts` 先探测首个场地，成功后直接使用该结果并并发刷新其余场地；探测最多 `PROBE_MAX_TRIES = 2` 次（包含首次），两次都失败即结束本次刷新。
-- **检漏扫描**：外部 `due_at` 只决定一轮是否执行；一个日期的全部场地 `asyncio.create_task` 并发查询（时间戳不会阻止同一轮的多场地并发），按完成顺序处理，首个可预约场地立即返回为答案。等待结果为「查询完成」与 `yield_event` 的竞速：收到让出执行权通知后不再处理新结果，取消并回收全部剩余查询子任务。查询总量受 `utils/http.py` 的 14 次 / 8.7 秒 GET 共享限流约束。
-- 全局下单最小间隔 4 秒（`utils/http.py`）对所有实际发送一致：间隔不足就等待剩余时间，等待期间任务被停止则不发送（`sent=False`，Operation 恢复时间戳）。
+- **全部刷新**：`refresh_courts` 先探测首个场地，成功后并发刷新其余场地；探测最多 `PROBE_MAX_TRIES = 2` 次。
+- **检漏扫描**：外部 `due_at` 只决定一轮是否执行；一个日期的全部场地并发查询，按完成顺序处理，首个可预约场地立即返回为答案，其余查询协程取消并回收。查询总量受 14 次 / 8.7 秒 GET 共享限流约束。
+- **结果落地**：查询结果直接写入对应 `Court`（成功 `update`，失败 `clear`），同时更新场馆 `rules` 并发布 `refresh.result`；任务运行期间不修改场馆与场地结构，因此不做 ID 比对。
 
 ### 6.2 Task
 
 ```python
 class Task(ABC):
     def __init__(self, task_id, name, ops): ...
-        # priority=0, completed=False, stop_requested=False, paused=True,
-        # entered=False, yield_event=asyncio.Event(), result=None, reason=None
+        # priority=0, completed=False, stop_requested=False, result=None, reason=None
 
     @abstractmethod
     def update_priority(self): ...
 
-    def enter(self):  self.paused = False; self.entered = True; self.yield_event.clear()
-    def exit(self):   self.paused = True;  self.yield_event.set()
-    def stop(self):   self.stop_requested = True; self.priority = 0; self.exit()
-    def should_yield(self):  return self.paused or self.stop_requested
+    def stop(self):  self.stop_requested = True; self.priority = 0
 
     async def run(self):
-        if self.completed or self.should_yield():  return
         try:    await self._run()
         except Exception as exc:  log.exception(...); self.finish(error=str(exc), reason="failed")
 
     def finish(self, result=None, error=None, *, reason):
         self.result, self.error, self.reason = result, error, reason
         self.completed, self.priority = True, 0
+        # 叫醒 wait() 的 HTTP 调用方（共享 Future，用 shield 等待）
 ```
 
-- 基类统一异常处理、完成状态、暂停与停止；`finish()` 同时叫醒 `wait()` 的 HTTP 调用方，各任务不再各自维护 `Future`。
-- **结束原因**：`reason` 取 `success` / `failed` / `skipped` / `stopped` / `missed`，由任务在结束处显式给出，前端直接展示，不自行推断。
-- **让出执行权通知**：`exit()` 设置 `yield_event`，`enter()` 清除。等待外部只读结果的任务（检漏的并发查询）同时监听查询完成与该事件，收到通知后取消剩余查询、安全退出，再归还执行权；已发出的写请求与未确认订单核对不受影响。
-- **`entered`**：只用于调度面板区分「从未执行过的排队任务」与「为更高优先级任务让出的暂停任务」。
+- 基类统一异常处理、完成状态与结果 Future；`finish()` 叫醒所有 `wait()` 的 HTTP 调用方。
+- **停止**：`stop()` 只做标记。未开始的任务下一轮调度直接注销；执行中的任务本次执行自然结束后注销，不会中途打断。
+- **结束原因**：`reason` 取 `success` / `failed` / `skipped` / `stopped` / `missed`，由任务在结束处显式给出，前端直接展示。
 - 任务之间不互相判断运行状态，也不调用 Scheduler 的方法；互斥只存在于订单层（`Operations.current_order`）。
-- 所有已注册任务每个周期都更新优先级；任务只能由 `finish()` / `stop()` 退出竞争，是否注销由 Scheduler 决定。
 
 | 任务 | 任务 ID | 优先级 | 行为 |
 |---|---|---:|---|
-| `AutoTask` | `auto:<venue>` | 0 / 50 | 触发时刻前 `CRITICAL_LEAD`（120s）起为 50；其余时间为 0，不与检漏竞争 |
+| `AutoTask` | `auto:<venue>` | 0 / 50 | 触发时刻前 `CRITICAL_LEAD`（120s）起为 50；其余时间为 0 |
 | `ActionTask` | `reserve:*`、`refresh:*`、`orders:*`、`cancel:*`、`token:*`、`vid:*` | 100 | 所有一次性用户操作固定 100；完成后注销 |
 | `WatchTask` | `watch:<venue>` | 0 / 10 | 到达下一轮查询时刻为 10，等待下一轮期间为 0；仅羽毛球 |
 
-优先级由 Task 自己计算，Scheduler 只比较数值；优先级 0 的任务不参与执行权竞争，相同优先级按注册顺序。ActionTask（100）可以抢占 AutoTask（临界阶段 50）与 WatchTask（10），被暂停的任务在一次性操作结束后恢复。
+优先级由 Task 自己计算，Scheduler 只比较数值；优先级 0 的任务不参与执行权竞争，相同优先级按注册顺序。
 
 ### 6.3 Scheduler
 
 ```python
 async def schedule(self):
     while True:
-        await sleep_until_next_tick()              # 单调时钟 20Hz，跳过已错过周期
-        self._collect_finished_worker()
+        self._remove_finished_tasks()
         for task in self.tasks.values():
             task.update_priority()
-        self._remove_finished_tasks()
-        target = self._highest_priority_task()     # 优先级 > 0，相同优先级按注册顺序
-        if target is not self.current:
-            if self.current and not self.current.paused:  self.current.exit()
-            if self.worker and not self.worker.done():  continue
-            self.current = target
-            if target:  target.enter()
-        if self.worker and not self.worker.done():  continue
-        if self.current:
-            self.worker = asyncio.create_task(self.current.run())
+        self.current = max((task for task in self.tasks.values()
+                            if task.priority > 0 and not task.stop_requested
+                            and not task.completed),
+                           key=lambda task: task.priority, default=None)
+        if self.current is not None:
+            self._changed()
+            await self.current.run()          # 非抢占：一次执行自然结束
+            self.current = None
+            self._remove_finished_tasks()
+            self._changed()
+        await asyncio.sleep(0.05)
 ```
 
-- **全局唯一执行权**：同一时刻只有一个 Task 的 `run()` 在飞。`run()` 由 Scheduler 创建为 `asyncio.Task`（`worker`），任务在内部 `await` Operation。
-- **交接**：旧任务先 `exit()`（暂停并让出执行权）；它的 worker 未安全结束时新任务不会 `enter()`，也不会被启动。
-- **注销**：`completed`，或 `stop_requested` 且 worker 已结束的任务在同一周期注销；结束记录（`result` / `error` / `reason`）进入 `history`。暂停的任务保持注册，之后可以恢复。
-- **快照发布**：`register()`、`stop()`、`_unregister()` 与执行权切换通过 `on_change` 通知 Engine 立即发布一次 `jobs` 事件，短任务不会因为 1s 的状态发布间隔而完全不可见。
+- **非抢占式**：Scheduler 只负责选择下一个任务。已经开始执行的 `run()` 不因其他任务注册、优先级变化或停止请求而中断；期间到达的高优先级任务在下一次选择时执行。
+- **唯一执行**：`run()` 直接在调度协程里 `await`，不创建独立 worker，也没有执行权交接。业务 Operation 因此始终串行执行。
+- **注册顺序**：`tasks` 是普通 dict，插入顺序即注册顺序；`max()` 取第一个最大值，因此同优先级先注册先执行。
+- **注销**：已完成或已停止的任务在选择前注销；正在执行的那个任务只在本次 `run()` 返回后注销。结束记录（`result` / `error` / `reason`）进入 `history`。
+- **快照发布**：`register()`、`stop()`、开始执行与注销通过 `on_change` 通知 Engine 立即发布一次 `jobs` 事件。
 - **不包含任务分支**：Scheduler 只比较数值，不判断 AutoTask / WatchTask / ActionTask。
-- 任务快照（`snapshot()`）见 5.1；订单历史、订单核对、VID 池状态都不属于 Scheduler。
 
 ### 6.4 AutoTask（精确预约）
 
@@ -359,57 +333,45 @@ def update_priority(self):
     else:                                      self.priority = 0
 
 async def _run(self):
-    if now() >= trigger:                       结束：错过触发时刻（reason=missed）
     if stop_requested:                         结束：已停止（reason=stopped）
-    token = await ops.refresh_token(trigger - TOKEN_LEAD)          # 提前量 120s
-    if token 不是 SKIPPED 且没有可用 Token:       结束（reason=failed）
-    if stop_requested / 被抢占:                 结束（stopped）或等待恢复
-    vid = await ops.start_vid_pool(trigger - VID_LEAD)             # 提前量 30s
-    if now() < trigger - ORDER_LEAD:            临界阶段，等待下一次调度
-    result = await ops.reserve(trigger - ORDER_LEAD, target,      # trigger_at=trigger
-                               scope="auto", should_stop=self.should_yield)
-    result is SKIPPED → 操作已跳过（reason=skipped）
+    if now() >= trigger:                       结束：错过触发时刻（reason=missed）
+    await ops.refresh_token(trigger - TOKEN_LEAD)          # 提前量 120s；失败只记录警告
+    await ops.start_vid_pool(trigger - VID_LEAD)           # 提前量 30s
+    if now() < trigger - ORDER_LEAD:           返回调度器，等待下一次调度
+    result = await ops.reserve(trigger - ORDER_LEAD, target, trigger_at=trigger, scope="auto")
+    记录结果并结束本次自动预约
 ```
 
 - 计划快照（`AutoPlan`：目标场地、日期、触发时刻）在任务创建时冻结。
-- `due_at` 由 `trigger_at` 换算：Token 为触发前 120s，VID 池为触发前 30s，下单为触发前 0.2s；Operation 内的 `due_at` 判断取代了 `_token_attempted`、`_vid_attempted`、`_token_due()`、`_vid_due()` 等重复状态。
-- **生命周期**：Token 刷新失败但仍有旧 Token 时记录警告并继续计划；没有任何 Token 时结束任务（`failed`）。暂停（被更高优先级任务抢占）只让出执行权，不结束任务；停止、错过触发时刻与正常完成分别使用 `stopped`、`missed`、`success` / `failed`，所有真正结束的路径都调用 `finish()`。
-- **抢占恢复**：下单 Operation 因抢占没有发出请求时返回 `executed=False` 并恢复时间戳，恢复执行后同一 `due_at` 仍可真正执行；已经发出的请求无论结果如何都保留时间戳并走完订单核对。
-- 下单 Operation 内先在 `ORDER_LEAD` 前取 VID，再等待到触发时刻发出请求；触发偏差与各时间点记录在日志中。到了触发时刻才获得执行机会时，本次取消，不补单。
-- 临界阶段内没有到期 Operation 时 `_run()` 什么都不做，但优先级保持 50；ActionTask（100）仍可抢占，检漏因此暂停。
+- `due_at` 由 `trigger_at` 换算：Token 为触发前 120s，VID 池为触发前 30s，下单为触发前 0.2s。
+- **生命周期**：Token 提前获取失败但仍有旧 Token 时记录警告并继续计划；到点时由统一鉴权入口尝试获取并返回失败。停止、错过触发时刻与正常完成分别使用 `stopped`、`missed`、`success` / `failed`。
+- **一次执行一个阶段**：每次 `_run()` 推进已经到期的阶段后返回 Scheduler。临界阶段内没有到期 Operation 时 `_run()` 立即返回，但优先级保持 50，因此检漏查询（10）在这一窗口内自然排在它之后。
+- **不补单**：到了触发时刻才获得执行机会时本次取消；已经开始的下单即使遇到限流也等待后发送，并走完订单核对。
 
 ### 6.5 WatchTask（检漏模式）
 
 ```python
 def update_priority(self):
     if self.completed or self.stop_requested:  self.priority = 0
-    elif self.scan_due():                      self.priority = 10
+    elif time.time() >= self.next_scan_at:     self.priority = 10
     else:                                      self.priority = 0
 
 async def _run(self):
     orders = await ops.refresh_orders(now())
-    if should_yield():  return
-    if orders is SKIPPED:  self.plan_next_scan(); return
-    if self.already_booked():  self.finish(reason="success"); return
+    if orders is SKIPPED or not orders["ok"]:  self.plan_next_scan(); return
     for date in self.target_dates():
-        if should_yield():  return
-        result = await ops.scan_courts(now(), venue, date,
-                                       yield_event=self.yield_event)
-        if result is SKIPPED:  self.plan_next_scan(); return
-        if should_yield():  return
+        result = await ops.scan_courts(now(), venue, date)
         if result["found"]:
-            order = await ops.reserve(now(), result["target"],
-                                      should_stop=self.should_yield, scope="leak")
-            if order is SKIPPED:  self.plan_next_scan(); return
-            if order and order.ok:  self.finish(order, reason="success"); return
+            await self._reserve(result["target"], result["found"])
+            return
     self.plan_next_scan()
 ```
 
 - 目标日期：最近三天内（20 点后多看一天）的周二与周四，已有有效预约的日期跳过；每块场地取 18:00–20:00 起算、尚未开始的第一个两小时时段。
 - 一轮 = 订单核对 + 逐目标日期并发查询；`LeakRound` 记录当前日期、场地总数、已完成、成功与失败，由 Operation 以 `leak.scan` 事件推送。
-- **只读阶段的抢占**：并发查询等待同时监听查询完成与 `yield_event`。收到让出执行权通知后取消剩余查询、等待它们安全结束，再归还执行权；已经发出的写请求与未确认订单核对不被打断。
-- 自动任务进入临界阶段（优先级 50）时检漏排不到执行权，任务面板显示为「已暂停」；自动任务结束或注销后，检漏在同一周期内恢复（优先级 10）。
-- 前端仍以中文「检漏模式」显示。
+- **查询被去重或失败**：本轮没有可用结果，直接等待下一轮（`SKIPPED` 不派生额外状态）。
+- **发现即预约**：找到目标后立即下单；预约成功即结束任务（`success`），失败则记录结果并等待下一轮。剩余查询协程在该轮结束时取消并回收。
+- **非抢占**：一轮执行结束才返回调度器；自动任务进入临界阶段（优先级 50）时，检漏的下一轮自然排在它之后。
 
 ### 6.6 ActionTask（一次性用户操作）
 
@@ -465,7 +427,7 @@ class ActionTask(Task):
 - 顶部 `VenueTabs` 只切换页面显示的场馆，选择存在于该浏览器会话中，服务端不保存。
 - 每个组件的请求都显式携带 `venue`；另一个场馆的 SSE 事件只更新后台数据。
 - 场馆预约页（`Reservation.tsx`）的手动预约只有一条交互流程：刷新场地 → 可抢场地（`Availability`）→ 点击具体场地与时段 → `POST /api/reserve` → 注册 `ActionTask(ops.reserve)`。不提供场地/时段手工表单，也没有独立的手动模式面板。
-- 任务中心（`Tasks.tsx`）以全自动为最上方主面板；其下为检漏模式（整轮进度 `并发查询中 done/total` 与场地总数、已完成、查询中、成功、失败）、任务调度面板与目标日期场地空闲概览。所有场馆共用同一个 `jobs.scheduler`；任务调度面板直接按快照顺序展示全部注册任务（名称、ID、实时优先级、目标详情与状态：执行中 / 交接中 / 等待执行 / 已暂停 / 尚未到期 / 停止中）、执行权持有者、历史结果，不自行重新排序。VID 池单独展示，启动/停止作为一次性操作参与调度。
+- 任务中心（`Tasks.tsx`）以全自动为最上方主面板；其下为检漏模式（整轮进度 `并发查询中 done/total` 与场地总数、已完成、查询中、成功、失败）、任务调度面板与目标日期场地空闲概览。所有场馆共用同一个 `jobs.scheduler`；任务调度面板直接按快照顺序展示全部注册任务（名称、ID、实时优先级、目标详情与状态：执行中 / 排队中 / 等待到期 / 停止中）、当前任务、历史结果，不自行重新排序。VID 池单独展示，启动/停止作为一次性操作参与调度。
 - 历史记录直接展示后端给出的结束原因（成功 / 失败 / 已跳过 / 已停止 / 错过计划时刻），再附错误、消息、订单号与下单时间；`skipped` 显示为「操作已跳过」，不推断为成功。
 - 全自动与检漏按钮按调度快照中的 `state === 'stopping'` 显示「停止中」并禁止重复启动；服务端在旧任务安全注销前返回「正在停止，请稍候」，不会回报启动成功。
 - Vite 将页面构建到 `apps/server/src/server/web_dist`，静态资源随 Server wheel 分发，由 FastAPI 提供。
@@ -473,6 +435,7 @@ class ActionTask(Task):
 ## 10. 已知边界
 
 - 只服务单用户、单账号、单采集端；不做多用户、多机、队列、数据库或微服务。
+- **非抢占式优先级调度**：任务按优先级依次执行，一次执行开始后自然完成；用户主动避免在自动预约临界阶段进行其他操作。低概率的操作冲突允许失败，出现实际问题后再针对优化。
 - 普通故障用重启解决，不追求企业级高可用。
 - 检漏的两轮间隔（10s）与下单前取 VID 的行为是固定业务参数，不读取配置文件。
 - 采集端与窗口操作只能在 Windows 实机验证。

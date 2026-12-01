@@ -83,11 +83,10 @@ export type VenueJobs = {
 }
 
 /**
- * 当前注册任务的状态：执行中 / 交接中（已让出执行权，正在安全结束）/
- * 等待执行（优先级大于 0，按调度顺序排队）/ 暂停（为更高优先级任务让出，之后恢复）/
- * 尚未到期（优先级 0）/ 停止中。
+ * 当前注册任务的状态：等待到期（优先级 0）/ 已到期排队中（优先级大于 0）/
+ * 正在执行（调度器只在任务自然结束后才选择下一个）/ 停止中（执行结束后注销）。
  */
-export type TaskState = 'executing' | 'handoff' | 'ready' | 'paused' | 'waiting' | 'stopping'
+export type TaskState = 'waiting' | 'ready' | 'executing' | 'stopping'
 
 export type RegisteredTask = {
   id: string
@@ -95,8 +94,6 @@ export type RegisteredTask = {
   /** 实时优先级（调度器实际用于排序的值）。 */
   priority: number
   state: TaskState
-  /** 暂停原因；持有执行权的任务为空。 */
-  hint: string
   description: string
 }
 
