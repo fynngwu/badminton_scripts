@@ -1,7 +1,7 @@
 """服务端订单与本次任务的订单快照。"""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 
 from server.structures.common import ReservationTarget
@@ -49,7 +49,6 @@ class OrderAttempt:
     court_no: str
     court_name: str
     phase: str = "preparing"
-    attempt_at: datetime = field(default_factory=datetime.now)
     vid: str = ""
     link_id: str = ""
     sent_at: str = ""
