@@ -1,15 +1,14 @@
-import { useMemo, useState, type ReactNode } from 'react'
-import { Button, Chip, Label, ListBox, Select } from '@heroui/react'
+import { useMemo, type ReactNode } from 'react'
+import { Chip } from '@heroui/react'
 import type { RefreshResult, VenueConfig } from '../../api'
 import {
-  computeRuns, courtSort, duration, endOptions, groupByName, hm2min, isActivity, isEvening, mergeBlocks,
-  startOptions,
+  computeRuns, courtSort, duration, groupByName, isActivity, isEvening, mergeBlocks,
 } from '../../lib'
-import { BusyButton, Dot, Empty, Panel } from '../ui'
+import { BusyButton, Empty, Panel } from '../ui'
 
 const fmtDuration = (minutes: number) => `${Math.floor(minutes / 60)} 小时${minutes % 60 ? ` ${minutes % 60} 分` : ''}`
 
-/** 可抢场地：按空闲时长排序，点一次提交一笔手动预约。 */
+/** 可抢场地：按空闲时长排序，点具体场地与时段即提交一笔手动预约。 */
 export function Availability({ venue, date, results, busy, onReserve }: {
   venue: VenueConfig
   date: string
@@ -156,69 +155,5 @@ function Group({ title, tone = 'default', children }: {
       <Chip size="sm" variant="soft" color={tone}>{title}</Chip>
       <div className="flex flex-wrap gap-1.5">{children}</div>
     </div>
-  )
-}
-
-/** 手动预约：任意场地 + 任意合法时段；默认取第一个场地与规则内的第一个时段。 */
-export function ManualBooking({ venue, date, onReserve }: {
-  venue: VenueConfig
-  date: string
-  onReserve: (court: string, start: string, end: string) => Promise<void>
-}) {
-  const courts = Object.keys(venue.courts).sort(courtSort)
-  const [court, setCourt] = useState(courts[0] || '')
-  const [start, setStart] = useState(venue.auto.slot_start)
-  const [end, setEnd] = useState(venue.auto.slot_end)
-  const valid = hm2min(end) > hm2min(start) && endOptions(venue.rules, start).includes(end)
-
-  return (
-    <Panel title="手动预约" desc={`${date} · ${fmtDuration(venue.rules.max_minutes)}上限`} contentClassName="flex flex-wrap items-end gap-2">
-      <Select className="w-32" value={court || null}
-        onChange={(value) => value != null && setCourt(String(value))}>
-        <Label>场地</Label>
-        <Select.Trigger><Select.Value /><Select.Indicator /></Select.Trigger>
-        <Select.Popover>
-          <ListBox>
-            {courts.map((no) => (
-              <ListBox.Item key={no} id={no} textValue={venue.courts[no]}>
-                {venue.courts[no]}<ListBox.ItemIndicator />
-              </ListBox.Item>
-            ))}
-          </ListBox>
-        </Select.Popover>
-      </Select>
-      <TimeField label="开始" value={start} options={startOptions(venue.rules)}
-        onChange={(value) => { setStart(value); if (!endOptions(venue.rules, value).includes(end)) setEnd(endOptions(venue.rules, value)[0] || end) }} />
-      <TimeField label="结束" value={end} options={endOptions(venue.rules, start)} onChange={setEnd} />
-      <Button variant="primary" onPress={() => void onReserve(court, start, end)}
-        isDisabled={!court || !valid}>
-        提交预约
-      </Button>
-      <Dot tone="default">手动预约与全自动共用全局下单队列，同一时刻只发送一笔请求</Dot>
-    </Panel>
-  )
-}
-
-function TimeField({ label, value, options, onChange }: {
-  label: string
-  value: string
-  options: string[]
-  onChange: (value: string) => void
-}) {
-  return (
-    <Select className="w-28" value={options.includes(value) ? value : null}
-      onChange={(next) => next != null && onChange(String(next))}>
-      <Label>{label}</Label>
-      <Select.Trigger><Select.Value /><Select.Indicator /></Select.Trigger>
-      <Select.Popover>
-        <ListBox>
-          {options.map((option) => (
-            <ListBox.Item key={option} id={option} textValue={option}>
-              {option}<ListBox.ItemIndicator />
-            </ListBox.Item>
-          ))}
-        </ListBox>
-      </Select.Popover>
-    </Select>
   )
 }

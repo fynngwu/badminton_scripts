@@ -2,10 +2,10 @@ import { Alert, Button } from '@heroui/react'
 import type { App } from '../../state'
 import type { VenueView } from '../../state'
 import { Chip, Dot, Panel, SetupGuide, ToggleButton, useAction } from '../ui'
-import { Availability, ManualBooking, Occupancy } from './Availability'
+import { Availability, Occupancy } from './Availability'
 import { DatePicker } from './DatePicker'
 
-/** 场馆预约：场馆 / 日期切换、场地刷新、占用情况与手动预约。 */
+/** 场馆预约：场馆 / 日期切换、场地刷新、可抢场地（点击即手动预约）与占用情况。 */
 export function Reservation({ app, venue, notify, onOpenSettings }: {
   app: App
   venue: VenueView
@@ -92,7 +92,6 @@ export function Reservation({ app, venue, notify, onOpenSettings }: {
 
       <Availability venue={gym} date={date} results={results} busy={busy} onReserve={reserve} />
       <Occupancy venue={gym} results={results} />
-      <ManualBooking venue={gym} date={date} onReserve={reserve} />
     </>
   )
 }
