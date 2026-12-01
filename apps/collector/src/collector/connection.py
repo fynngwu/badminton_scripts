@@ -1,7 +1,7 @@
 """采集端到主服务的设备连接。
 
     采集端主动连接主服务的 WebSocket（与页面共用同一个监听端口），
-    处理主服务下发的刷新请求，断线后自动重连，并把在线状态交给采集端入口。
+    处理主服务下发的刷新请求，断线后自动重连。
 """
 from __future__ import annotations
 
@@ -26,10 +26,13 @@ PING_INTERVAL = 20.0
 
 
 class ServerConnection:
-    def __init__(self, url: str, device: str, refresh) -> None:
+    def __init__(self, url: str, device: str, refresh,
+                 reportable, mark_reported) -> None:
         self.url = url
         self.device = device
         self.refresh = refresh
+        self.reportable = reportable
+        self.mark_reported = mark_reported
         self.connected = False
         self._websocket = None
         self._tasks: list[asyncio.Task] = []
@@ -45,7 +48,6 @@ class ServerConnection:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks = []
-        await self._close()
 
     async def _maintain(self) -> None:
         while True:
@@ -58,7 +60,7 @@ class ServerConnection:
                     log.info("[device] 已连接主服务 %s", self.url)
                     await websocket.send(json.dumps(hello(self.device).to_dict()))
                     async for raw in websocket:
-                        await self._dispatch(raw, websocket)
+                        await self._dispatch(raw)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -66,10 +68,10 @@ class ServerConnection:
             finally:
                 self._websocket = None
                 self.connected = False
-                log.warning("[device] 与主服务的连接已断开，%.0fs 后重连", RECONNECT_DELAY)
+            log.warning("[device] 与主服务的连接已断开，%.0fs 后重连", RECONNECT_DELAY)
             await asyncio.sleep(RECONNECT_DELAY)
 
-    async def _dispatch(self, raw: str, websocket) -> None:
+    async def _dispatch(self, raw: str) -> None:
         try:
             envelope = json.loads(raw)
             kind = MessageType(envelope.get("type"))
@@ -85,16 +87,17 @@ class ServerConnection:
         started = time.monotonic()
         log.info("[device] 收到刷新请求 %s（%d 轮，每轮最多 %.1fs）",
                  request_id, rounds, wait)
-        credential: Credential | None = None
         try:
             credential = await self.refresh(wait, rounds)
         except Exception as exc:
             log.error("[device] 刷新请求 %s 处理失败：%r", request_id, exc)
+            credential = None
             reason = f"采集端刷新失败：{exc}"
         else:
             reason = "" if credential is not None else "刷新失败，未捕获新凭证"
         elapsed_ms = int((time.monotonic() - started) * 1000)
         if credential is not None:
+            self.mark_reported(credential)
             await self._send(credential_report(credential))
         await self._send(refresh_result(request_id, credential is not None,
                                         reason, rounds, elapsed_ms))
@@ -111,19 +114,12 @@ class ServerConnection:
         except Exception as exc:
             log.warning("[device] 发送消息失败：%s", exc)
 
-    async def _close(self) -> None:
-        websocket = self._websocket
-        if websocket is not None:
-            await websocket.close()
-
-    def _reportable(self) -> Credential | None:
-        return self.refresh.reportable()
-
     async def _credential_loop(self) -> None:
         while True:
             await asyncio.sleep(1.0)
-            credential = self._reportable()
-            if credential is None or not self.connected:
+            if not self.connected:
                 continue
-            if self.refresh.take_reported(credential):
+            credential = self.reportable()
+            if credential is not None:
+                self.mark_reported(credential)
                 await self._send(credential_report(credential))

@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Thread
 
 from protocol.messages import Credential
 
@@ -27,6 +29,7 @@ NAV_TITLE = "场地预约"
 SEARCH_TITLE = "请输入搜索的场馆"
 OPERATION_BUDGET = 5.0
 PROCESS_TIMEOUT = 7.0
+CONFIG_PATH = Path(os.environ.get("COLLECTOR_CONFIG") or Path.cwd() / "collector.toml")
 
 
 @dataclass(frozen=True)
@@ -55,24 +58,53 @@ class Settings:
         )
 
 
-async def trigger_window_refresh() -> bool:
-    started = time.monotonic()
-    try:
-        sent = await asyncio.wait_for(
-            asyncio.to_thread(refresh_window, RESERVATION_HOST, NAV_TITLE,
-                              SEARCH_TITLE, OPERATION_BUDGET),
-            timeout=PROCESS_TIMEOUT)
-    except asyncio.TimeoutError:
-        log.warning("[refresh] 窗口操作超过 %.0fs 未返回", PROCESS_TIMEOUT)
-        return False
-    log.info("[refresh] 窗口操作完成 sent=%s (%.0fms)", sent, (time.monotonic() - started) * 1000)
-    return sent
+class WindowWorker:
+    """串行执行本机窗口操作。
+
+        window.refresh 自带操作预算并负责释放输入独占；这里只再加一道进程级超时。
+        线程必须是守护线程：超时后采集端仍能立即退出，而不是被卡住的窗口操作拖住。
+    """
+
+    def __init__(self) -> None:
+        self._thread: Thread | None = None
+
+    @property
+    def busy(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    async def run(self) -> bool:
+        if self.busy:
+            log.warning("[refresh] 上一次窗口操作仍在进行，跳过本次刷新")
+            return False
+        outcome: dict = {}
+        self._thread = Thread(target=self._work, args=(outcome,),
+                              name="window-refresh", daemon=True)
+        started = time.monotonic()
+        self._thread.start()
+        while self._thread.is_alive() and time.monotonic() - started < PROCESS_TIMEOUT:
+            await asyncio.sleep(0.05)
+        if self._thread.is_alive():
+            log.warning("[refresh] 窗口操作超过 %.0fs 未返回", PROCESS_TIMEOUT)
+            return False
+        sent = bool(outcome.get("sent"))
+        log.info("[refresh] 窗口操作完成 sent=%s (%.0fms)",
+                 sent, (time.monotonic() - started) * 1000)
+        return sent
+
+    def _work(self, outcome: dict) -> None:
+        try:
+            outcome["sent"] = refresh_window(RESERVATION_HOST, NAV_TITLE,
+                                             SEARCH_TITLE, OPERATION_BUDGET)
+        except Exception as exc:
+            log.error("[refresh] 窗口操作异常：%r", exc)
+            outcome["sent"] = False
 
 
-async def refresh_credential(inbox: CredentialInbox, wait: float, rounds: int) -> Credential | None:
+async def refresh_credential(inbox: CredentialInbox, worker: WindowWorker,
+                            wait: float, rounds: int) -> Credential | None:
     for round_no in range(1, rounds + 1):
         log.info("[refresh] 第 %d/%d 轮：触发窗口刷新，最多等待 %.1fs", round_no, rounds, wait)
-        await trigger_window_refresh()
+        await worker.run()
         credential = await inbox.wait_for_change(wait)
         if credential is not None:
             return credential
@@ -95,10 +127,13 @@ def setup_logging() -> None:
 
 
 async def run(settings: Settings) -> None:
+    url = server_websocket(settings)
     inbox = CredentialInbox("127.0.0.1", settings.inbox_port)
     proxy = MitmProxy(settings.mitm_host, settings.mitm_port)
-    connection = ServerConnection(server_websocket(settings), settings.device,
-                                  inbox.wait_for_change)
+    worker = WindowWorker()
+    connection = ServerConnection(url, settings.device,
+                                  lambda wait, rounds: refresh_credential(inbox, worker, wait, rounds),
+                                  inbox.pending, inbox.mark_reported)
     if not await proxy.ensure():
         log.error("[mitm] 未能就绪，凭证捕获不可用")
     log.info("[collector] 本地就绪：mitm %s:%d，凭证接收 127.0.0.1:%d",
@@ -107,6 +142,7 @@ async def run(settings: Settings) -> None:
     try:
         await asyncio.Event().wait()
     finally:
+        log.info("[collector] 正在停止：关闭设备连接、凭证接收与 mitmdump")
         await connection.stop()
         inbox.stop()
         proxy.stop()
@@ -114,7 +150,7 @@ async def run(settings: Settings) -> None:
 
 def main() -> None:
     setup_logging()
-    settings = Settings.from_file(Path(__file__).resolve().parents[2] / "collector.toml")
+    settings = Settings.from_file(CONFIG_PATH)
     try:
         asyncio.run(run(settings))
     except KeyboardInterrupt:

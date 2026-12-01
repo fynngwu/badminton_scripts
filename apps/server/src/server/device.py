@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, field
 
 from fastapi import WebSocket
+from starlette.websockets import WebSocketDisconnect
 
 from protocol.messages import Credential, MessageType, refresh_request
 
@@ -81,6 +82,9 @@ class CollectorLink:
                 await self._dispatch(envelope)
         except asyncio.CancelledError:
             raise
+        except WebSocketDisconnect as closed:
+            if closed.code != 1000:
+                log.warning("采集端连接异常断开（code=%s）", closed.code)
         except Exception as exc:
             log.warning("采集端连接异常终止：%r", exc)
         finally:

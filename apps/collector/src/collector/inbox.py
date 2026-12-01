@@ -12,7 +12,7 @@ import asyncio
 import json
 import logging
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Event, Thread
 
 from protocol.messages import Credential
 
@@ -49,9 +49,15 @@ class CredentialInbox:
         self.reported_token = ""
         self._received: asyncio.Queue = asyncio.Queue()
         self._loop = asyncio.get_running_loop()
+        self._stopping = Event()
         self._server = ThreadingHTTPServer((host, port), _Handler)
         self._server.sink = self._receive
-        Thread(target=self._server.serve_forever, daemon=True).start()
+        self._thread = Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        # poll_interval：shutdown() 从事件循环线程调用，serve_forever 必须定期检查停止标志。
+        self._server.serve_forever(poll_interval=0.1)
 
     def _receive(self, credential: Credential) -> None:
         self._loop.call_soon_threadsafe(self._received.put_nowait, credential)
@@ -84,5 +90,9 @@ class CredentialInbox:
             return credential
 
     def stop(self) -> None:
+        if self._stopping.is_set():
+            return
+        self._stopping.set()
         self._server.shutdown()
         self._server.server_close()
+        self._thread.join(timeout=2.0)
