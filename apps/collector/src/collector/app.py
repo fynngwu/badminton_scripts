@@ -12,12 +12,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib
 import json
 import logging
 import os
-import tomllib
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from time import monotonic
@@ -30,55 +29,20 @@ from protocol.messages import (
 )
 
 from collector.capture import Capture, TokenUpdate
+from collector.settings import CONFIG_NAME, Settings, data_dir
 
 
 log = logging.getLogger("collector")
 
-CONFIG_NAME = "collector.toml"
 LOG_NAME = "collector.log"
 CLOSE_BUSY = 4409
 CLOSE_PROTOCOL_MISMATCH = 4000
 HANDSHAKE_TIMEOUT = 5.0
 SEND_TIMEOUT = 5.0
 
-
-def data_dir(explicit: Path | None) -> Path:
-    chosen = explicit or os.environ.get("COLLECTOR_DATA_DIR") or Path.cwd()
-    return Path(chosen).expanduser().resolve()
-
-
-@dataclass(frozen=True)
-class Settings:
-    mitm_host: str = "127.0.0.1"
-    mitm_port: int = 8080
-    inbox_port: int = 8765
-    device_host: str = "0.0.0.0"
-    device_port: int = 8766
-
-    @classmethod
-    def from_file(cls, path: Path) -> Settings:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-        mitm = data.get("mitm") or {}
-        device = data.get("device") or {}
-        try:
-            settings = cls(
-                mitm_host=str(mitm.get("host") or "127.0.0.1"),
-                mitm_port=int(mitm.get("port") or 8080),
-                inbox_port=int(mitm.get("inbox_port") or 8765),
-                device_host=str(device.get("host") or "0.0.0.0"),
-                device_port=int(device.get("port") or 8766),
-            )
-        except (TypeError, ValueError) as exc:
-            raise SystemExit(f"collector.toml 端口配置无效（[mitm] / [device] port）：{exc}") from None
-        if not 1 <= settings.device_port <= 65535:
-            raise SystemExit(f"collector.toml [device] port 超出范围：{settings.device_port}")
-        return settings
-
-
-def _window_refresh() -> Callable[[], Awaitable[bool]]:
-    from collector.window import refresh
-
-    return refresh
+# 窗口刷新入口：window.py 依赖 Windows 库，在启动时才解析，
+# 让采集端的其余部分能在非 Windows 上运行（联调设备链路、查看日志）。
+WINDOW_REFRESH = "collector.window:refresh"
 
 
 class Collector:
@@ -88,8 +52,9 @@ class Collector:
         self.settings = settings
         # 采集只提供两种凭证更新；初始化与否由本地的 credential 决定。
         self.capture = Capture(settings, mitm=mitm, on_update=self.accept)
-        # 窗口操作依赖 Windows 库：在启动时确定入口，缺少依赖在启动阶段暴露。
-        self.refresh_window: Callable[[], Awaitable[bool]] = _window_refresh()
+        module, _, name = WINDOW_REFRESH.partition(":")
+        self.refresh_window: Callable[[], Awaitable[bool]] = getattr(
+            importlib.import_module(module), name)
 
         self.credential: Credential | None = None
         self.connection: ServerConnection | None = None
@@ -106,6 +71,9 @@ class Collector:
                 log.info("[device] 设备通道已就绪：ws://%s:%d/device（等待主服务连接）",
                          self.settings.device_host, self.settings.device_port)
                 await asyncio.Future()
+        except RuntimeError as exc:
+            # 本地捕获无法就绪时采集端无从工作：明确报错并由进程退出。
+            raise SystemExit(f"采集端未就绪：{exc}") from None
         finally:
             await self.capture.stop()
 
@@ -136,7 +104,7 @@ class Collector:
                 if message.type is not MessageType.REFRESH_REQUEST:
                     log.warning("[device] 收到主服务不处理的消息：%s", message.type)
                     continue
-                await self.on_refresh_request(ws, message.id)
+                await self.refresh_once(ws, message.id)
 
         except ConnectionClosed as exc:
             log.info("[device] 主服务连接已断开：%s", exc)
@@ -163,7 +131,7 @@ class Collector:
             return False
         return True
 
-    async def on_refresh_request(self, ws: ServerConnection, request_id: str) -> None:
+    async def refresh_once(self, ws: ServerConnection, request_id: str) -> None:
         """一次刷新请求只做一次窗口操作，并回答是否成功发出刷新快捷键。"""
         log.info("[device] 收到刷新请求 %s", request_id)
         started = monotonic()
@@ -173,16 +141,14 @@ class Collector:
             # 窗口操作的未预期异常只影响这一次请求，不能把主服务连接一起断掉。
             log.exception("[device] 刷新请求 %s 执行异常", request_id)
             ok = False
-        message = refresh_result(
-            request_id, ok, "" if ok else "窗口刷新失败",
-            elapsed_ms=int((monotonic() - started) * 1000),
-        )
+        elapsed_ms = int((monotonic() - started) * 1000)
         log.log(logging.INFO if ok else logging.WARNING,
                 "[device] 刷新请求 %s 结束：%s（%dms）", request_id,
-                "已发送刷新快捷键" if ok else "窗口刷新失败", message.payload["elapsed_ms"])
+                "已发送刷新快捷键" if ok else "窗口刷新失败", elapsed_ms)
         try:
             async with self.send_lock:
-                await send(ws, message)
+                await send(ws, refresh_result(request_id, ok,
+                                              "" if ok else "窗口刷新失败", elapsed_ms))
         except (ConnectionClosed, OSError, TimeoutError) as exc:
             # 连接已不可用：关闭它，主服务重连后再发起新的刷新请求。
             log.warning("[device] 发送刷新结果失败：%s", exc)
@@ -244,7 +210,7 @@ def main() -> None:
     parser.add_argument("--no-mitm", action="store_true",
                         help="不起动 mitmdump，只提供设备通道（本机联调设备链路用）")
     args = parser.parse_args()
-    folder = data_dir(Path(args.data_dir) if args.data_dir else None)
+    folder = data_dir(args.data_dir)
     setup_logging(folder)
     if not args.no_mitm and os.name != "nt":
         log.error("[collector] 采集端只在 Windows 运行：窗口刷新依赖 pywin32/pywinauto；"

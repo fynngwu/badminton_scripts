@@ -61,12 +61,11 @@ apps/server/src/server/
 └── ../../config.example.toml
 
 apps/collector/src/collector/
-├── app.py                 入口：读取 collector.toml，装配 inbox / mitmdump / 设备通道 / 窗口刷新
-├── device_server.py       DeviceServer：本机监听 WebSocket，校验握手、响应刷新请求、上报完整凭证
-├── inbox.py               CredentialInbox：本进程内 HTTP 接收 mitmdump 投递的凭证（127.0.0.1:8765）
-├── mitm_addon.py          mitmproxy 插件：过滤预约域名的响应，捕获 Token 与同会话的用户资料并投递
-├── mitmdump.py            MitmProxy：拉起/停止 mitmdump 子进程，端口占用即报错
-├── window.py              企业微信窗口刷新（pywin32 / pywinauto），可单独作为 worker 运行
+├── app.py                 入口与运行态：Collector（唯一凭证、唯一 Server 连接、凭证上报、刷新应答）、日志
+├── capture.py             Capture：托管 mitmdump 子进程与本机 HTTP 接收端，对外只有 start / stop
+├── mitm_addon.py          mitmproxy 独立插件：过滤预约域名的响应，解析并投递 Token 或完整凭证
+├── window.py              企业微信窗口刷新（pywin32 / pywinauto）与窗口线程管理，对外只有 refresh()
+├── settings.py            collector.toml 解析与数据目录
 └── ../../collector.example.toml
 
 packages/protocol/src/protocol/messages.py   两端共享的消息与数据结构
@@ -136,18 +135,24 @@ Runtime（state.py）
 
 | 消息 | 方向 | payload |
 |---|---|---|
-| `hello` | 两端 → 对方 | `protocol`（版本不一致时拒绝握手） |
-| `credential_report` | 采集端 → 主服务 | `token`、`issued_at`、`user`（`id` / `customer_id` / `name` / `tel`，均为字符串） |
-| `refresh_request` | 主服务 → 采集端 | `id`、`wait`（每轮秒数，默认 5）、`rounds`（默认 3） |
-| `refresh_result` | 采集端 → 主服务 | `id`、`ok`、`reason`、`attempts`、`elapsed_ms` |
+| `hello` | 两端 → 对方 | `protocol`（版本 2；不一致时拒绝握手） |
+| `credential_report` | 采集端 → 主服务 | 当前完整凭证：`token`、`issued_at`、`user`（`id` / `customer_id` / `name` / `tel`，均为字符串）；独立的凭证上报事件，不与刷新请求绑定 |
+| `refresh_request` | 主服务 → 采集端 | 只有 `id`：请求执行一次窗口刷新 |
+| `refresh_result` | 采集端 → 主服务 | `id`、`ok`（是否成功发出刷新快捷键）、`reason`、`elapsed_ms` |
 
-`Envelope.to_dict()` / `from_dict()` 是消息序列化边界。主服务按请求 ID 关联结果，且仅在本次收到新的凭证后确认成功。刷新等待上限涵盖每轮窗口操作、凭证等待及消息往返。连接断开、刷新失败或超时都会结束当前请求并记录原因。
+`Envelope.to_dict()` / `from_dict()` 是消息序列化边界。**刷新事务完全属于主服务**：`refresh_request` 时记下当时的 token（`token_before`），采集端只回答窗口操作是否完成，是否拿到新 Token 由之后的 `credential_report` 判断；两条消息可以按任意顺序到达。窗口刷新成功但 Token 未更新时继续等待，直到收到新 token 或 Server 超时；窗口刷新失败立即结束。同一时刻只有一个在途刷新，并发调用共享同一结果，等待上限为调用预算 + 窗口预算（7s）+ 消息往返余量（5s）。
 
 `CollectorLink` 由连接和在途请求派生 `offline`、`online`、`refreshing`，并保存最近一次刷新结果。HTTP 快照、`device.updated` 和 SSE 首帧使用同一状态；浏览器在 SSE 重新同步之前不允许发起自动获取。页面请求不会排队等待已有刷新，内部任务仍走同一刷新入口。
 
 ### 5.3 采集端内部
 
-`mitm_addon` 在 mitmdump 子进程里运行。Token 与用户资料只来自同一个已认证会话：用户资料取自 `getUserInfoByUserid` 成功响应，归属由该次请求的 `token` 决定；先收到 Token 时记录为待上报，同一会话的资料到达后再组成完整凭证。完整凭证 `POST` 到 `http://127.0.0.1:8765/credential`（可由 `COLLECTOR_INBOX` 覆盖），由 `CredentialInbox` 交给 `DeviceServer` 上报主服务；主服务每次重新连接后，采集端重发当前完整凭证。
+采集端运行态只有一份（`Collector`）：`credential` 是唯一完整凭证，`connection` 是唯一 Server 连接，`ready` 表示该连接已完成握手，`send_lock` 保证发送与连接初始化同步的顺序；凭证与连接状态只在 asyncio 主事件循环中修改。
+
+- **凭证更新**：采集只提供两种更新——完整 `Credential`（初始化）与 `TokenUpdate`（新 token + 签发时间）。`Collector.accept()` 是唯一入口：已有凭证时忽略再次初始化，新 token 相同时不改动；`credential` 为空即表示尚未初始化。是否接受初始化由采集端决定，mitm 插件不保存该状态。
+- **初始化与刷新两条路径**：`mitm_addon` 在 mitmdump 子进程里运行，目标域名与界面标题来自 `protocol.ReservationSite`。`getUserIdByCode` 响应只投递新 Token；其余响应按初始化处理——用户资料取自 `getUserInfoByUserid` 成功响应，归属由该次请求的 `token` 决定，响应回显的 token 必须与请求一致，资料齐全才投递完整凭证。
+- **投递**：投递体 `POST` 到 `http://127.0.0.1:8765/credential`（可由 `COLLECTOR_INBOX` 覆盖）。`Capture` 校验并转换为 `Credential` 或 `TokenUpdate`，经 `asyncio.run_coroutine_threadsafe` 交给事件循环，等待 `accept()` 完成后才回 HTTP；接收端关闭在线程中执行，不阻塞事件循环。`Capture` 不保存凭证、不判断初始化状态、不管理刷新任务。
+- **上报**：`accept()` 在持有 `send_lock` 时直接上报；连接断开或上报失败时关闭该连接，保留已更新的本地凭证，主服务重连后先同步当前完整凭证。
+- **刷新**：`refresh_request` 到达后只做一次窗口操作（`window.refresh()`，内部线程串行、预算 7s），然后回答 `refresh_result`；等待窗口期间不影响凭证上报。
 
 主服务只把完整凭证保存在内存中。首次取得凭证且尚无完整业务配置时，`Engine` 在单个异步任务里调用 `setup.sync_config()` 查询场馆与场地并生成 `config.toml`，随后热重载并发布 `config.updated`。同一账号的 Token 刷新只更新内存凭证；账号变化时先等待旧账号任务安全结束，再同步新账号配置。凭证获取与配置同步是相互独立的结果。
 

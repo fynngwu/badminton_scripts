@@ -33,6 +33,10 @@ collector.log*
 /packages/*/build/
 /dist/
 
+# 抓包记录（含真实 Token 与用户资料）
+*.har
+*.har.gz
+
 # 本地工作笔记
 .audit/
 .backup*/

@@ -43,6 +43,9 @@ class OrdersTaskManager:
         self._seq = itertools.count(1)
 
     async def submit(self, action: str, **kwargs) -> dict:
+        if not self.runtime.venues:
+            return {"ok": False, "msg": "尚未生成配置：请先自动获取 Token", "kind": "setup",
+                    "orders": []}
         suffix = next(self._seq)
         if action == "refresh":
             task_id = f"orders:refresh:{suffix}"

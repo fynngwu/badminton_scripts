@@ -1,11 +1,13 @@
 """Server-side Collector connection and in-memory credentials.
 
-    P6.2 反转连接方向：采集端在本机监听 WebSocket，主服务按 config.toml 中固定的
-    Tailscale 地址主动拨号。主服务因此不需要接受任何远程入站连接，采集端也不需要
-    知道主服务地址或端口。断线后按固定间隔重连，重连期间的获取请求立即失败而不是排队。
+    连接方向：采集端在本机监听 WebSocket，主服务按 config.toml 中固定的 Tailscale
+    地址主动拨号。主服务因此不需要接受任何远程入站连接，采集端也不需要知道主服务
+    地址或端口。断线后按固定间隔重连，重连期间的获取请求立即失败而不是排队。
 
-    刷新重试由主服务决定：每次发起都是一次窗口刷新。同一时刻只保留一个刷新请求，
-    并发调用共享同一个结果。
+    刷新事务完全由主服务管理：发出 refresh_request 时记下当时的 token，采集端只回答
+    窗口操作是否完成（refresh_result），是否拿到新 Token 由凭证上报（credential_report）
+    判断。两条消息可以按任意顺序到达；窗口刷新成功但 Token 尚未更新时继续等待，直到
+    收到新的 token 或 Server 超时。同一时刻只保留一个刷新事务，并发调用共享同一个结果。
 """
 from __future__ import annotations
 
@@ -23,8 +25,7 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, WebSocketException
 
 from protocol.messages import (
-    PROTOCOL_VERSION, WINDOW_REFRESH_BUDGET_SEC, Credential, Envelope, MessageType, UserInfo,
-    hello, refresh_request,
+    PROTOCOL_VERSION, Credential, Envelope, MessageType, UserInfo, hello, refresh_request,
 )
 from server.structures.job import EventBus
 from server.structures.settings import DeviceConfig
@@ -36,6 +37,10 @@ RECONNECT_DELAY = 3.0
 OPEN_TIMEOUT = 5.0
 HANDSHAKE_TIMEOUT = 5.0
 SEND_TIMEOUT = 5.0
+# 采集端窗口操作的进程级预算：实测窗口操作约 3~5s，超过 7s 仍未回答按失败处理。
+WINDOW_REFRESH_BUDGET_SEC = 7.0
+# 主服务等待整次刷新的额外余量：握手、消息往返与收发时机。
+REFRESH_SLACK_SEC = 5.0
 OFFLINE = "采集端未连接，无法获取 Token"
 DISCONNECTED = "采集端连接已断开，本次获取 Token 已结束"
 REFRESH_BUSY = "采集端正在刷新 Token"
@@ -68,10 +73,10 @@ class CredentialStore:
         if previous is not None and previous.token == credential.token:
             return False
         self.credential = credential
-        if previous is not None and previous.user.id != credential.user.id:
-            log.info("凭证已更新（来源 %s）：登录账号已变化", source)
-        else:
-            log.info("凭证已更新（来源 %s，签发 %s）", source, credential.issued_at)
+        # 只记录签发时间与变化类型：凭证内容与账号身份不写入日志。
+        changed = previous is not None and previous.user.id != credential.user.id
+        log.info("凭证已更新（来源 %s，签发 %s）%s", source, credential.issued_at,
+                 "：登录账号已变化" if changed else "")
         for listener in self._listeners:
             listener()
         return True
@@ -84,11 +89,15 @@ class RefreshOutcome(TypedDict):
 
 @dataclass
 class PendingRefresh:
+    """一次在途刷新：token_before 是发出请求前的快照，window_result 是采集端的回答。"""
+
     request_id: str
     outcome: asyncio.Future[RefreshOutcome]
     started: float
     timeout: float
-    credential_updated: bool = False
+
+    token_before: str
+    window_result: bool | None = None
 
 
 class CollectorLink:
@@ -179,11 +188,7 @@ class CollectorLink:
                 if pending is None:
                     await self.publish_state()
                 else:
-                    # 断线时结束在途刷新，_pending 必须清除，下一次刷新才能重新发起。
-                    outcome: RefreshOutcome = {"ok": False, "msg": DISCONNECTED}
-                    if pending.outcome.done() and not pending.outcome.cancelled():
-                        outcome = pending.outcome.result()
-                    await self._finish_refresh(pending, outcome)
+                    await self._finish_refresh(pending, {"ok": False, "msg": DISCONNECTED})
                 log.info("[设备] 采集端连接已断开：%s", self.config.url)
 
     @staticmethod
@@ -193,38 +198,48 @@ class CollectorLink:
 
     # ── messages ───────────────────────────────────────────
     async def _dispatch(self, envelope: Envelope) -> None:
-        payload = envelope.payload
-        pending = self._pending
         if envelope.type is MessageType.HELLO:
-            log.debug("[设备] 采集端重复握手：%s", payload.get("protocol"))
+            log.debug("[设备] 采集端重复握手：%s", envelope.payload.get("protocol"))
         elif envelope.type is MessageType.CREDENTIAL_REPORT:
             try:
-                credential = Credential.from_dict(payload)
+                credential = Credential.from_dict(envelope.payload)
             except ValueError as invalid:
                 log.warning("[设备] 采集端上报的凭证无效，已忽略：%s", invalid)
                 return
-            if self.store.update(credential, "采集端"):
-                if pending is not None:
-                    pending.credential_updated = True
-                await self.publish_state()
+            await self.on_credential_report(credential)
         elif envelope.type is MessageType.REFRESH_RESULT:
-            if pending is None or pending.request_id != envelope.id or pending.outcome.done():
-                return
-            if payload.get("ok") is True:
-                outcome: RefreshOutcome = ({"ok": True, "msg": "Token 已更新"} if pending.credential_updated
-                                           else {"ok": False, "msg": "采集端未上报新凭证"})
-            else:
-                reason = payload.get("reason")
-                outcome = {"ok": False, "msg": reason if isinstance(reason, str) and reason
-                           else "刷新失败，采集端未捕获新凭证"}
-            await self._finish_refresh(pending, outcome)
+            await self.on_refresh_result(envelope)
         else:
             log.warning("[设备] 采集端发来主服务不处理的消息：%s", envelope.type)
+
+    async def on_credential_report(self, credential: Credential) -> None:
+        """采集端上报当前完整凭证：写入凭证存储，再检查在途刷新是否已拿到新 Token。"""
+        if self.store.update(credential, "采集端"):
+            await self.publish_state()
+        await self.try_finish_refresh()
+
+    async def on_refresh_result(self, message: Envelope) -> None:
+        """采集端的窗口操作结果；只接受当前刷新事务的回答。"""
+        pending = self._pending
+        if pending is None or pending.request_id != message.id:
+            return
+        pending.window_result = message.payload.get("ok") is True
+        await self.try_finish_refresh()
+
+    async def try_finish_refresh(self) -> None:
+        """凭证上报与窗口结果都到达后决定刷新是否成功；未拿到新 Token 时继续等待。"""
+        pending = self._pending
+        if pending is None or pending.window_result is None:
+            return
+        if self.store.token != pending.token_before:
+            await self._finish_refresh(pending, {"ok": True, "msg": "Token 已更新"})
+        elif pending.window_result is False:
+            await self._finish_refresh(pending, {"ok": False, "msg": "窗口刷新失败"})
 
     async def _finish_refresh(self, pending: PendingRefresh, outcome: RefreshOutcome) -> None:
         """结束一次刷新：清除在途请求、结束 Future、记录结果并广播状态。
 
-            结果、超时、发送失败与断线都走这里，任何情况下 _pending 都不会残留。
+            成功、失败、超时、发送失败与断线都走这里，任何情况下 _pending 都不会残留。
         """
         if not pending.outcome.done():
             pending.outcome.set_result(outcome)
@@ -236,38 +251,38 @@ class CollectorLink:
                 "[设备] 采集端刷新结束（%s，%.0fms）：%s", pending.request_id, elapsed, outcome["msg"])
         await self.publish_state()
 
+    def _server_timeout(self, pending: PendingRefresh) -> float:
+        """整次刷新的等待上限：调用方的预算、采集端窗口预算与消息往返余量之和。"""
+        return pending.timeout + WINDOW_REFRESH_BUDGET_SEC + REFRESH_SLACK_SEC
+
     async def request_refresh(self, timeout: float | None = None) -> RefreshOutcome:
         """请求一次窗口刷新；已有刷新在等待时返回同一个结果。"""
         timeout = self.default_timeout if timeout is None else timeout
         pending = self._pending
-        if pending is not None and pending.outcome.done():
-            # 上一次刷新已结束但未清理：先收尾，避免下一次调用拿到旧结果。
-            await self._finish_refresh(pending, pending.outcome.result())
-            pending = None
-        if pending is None:
-            connection = self._connection
-            if connection is None:
-                return {"ok": False, "msg": OFFLINE}
-            pending = PendingRefresh(uuid4().hex, asyncio.get_running_loop().create_future(),
-                                     time.monotonic(), timeout=timeout)
-            self._pending = pending
-            await self.publish_state()
-            log.info("[设备] 请求采集端刷新（%s，最多等待 %.1fs）", pending.request_id, timeout)
-            try:
-                await self._send(connection, refresh_request(pending.request_id, timeout))
-            except TimeoutError:
-                await self._finish_refresh(pending, {"ok": False, "msg": "采集端刷新超时"})
-            except (ConnectionClosed, OSError) as exc:
-                await self._finish_refresh(pending, {"ok": False, "msg": f"{DISCONNECTED}（{exc}）"})
-        else:
+        if pending is not None:
+            # 已有在途刷新：沿用它的结果。已结束的请求只读取固定结果，不会误清理新事务。
             log.info("[设备] 刷新请求与 %s 合并", pending.request_id)
-        # 超时覆盖整个等待响应的过程：采集端窗口操作与等待新 Token 都在这个预算内。
+            return await asyncio.shield(pending.outcome)
+        connection = self._connection
+        if connection is None:
+            return {"ok": False, "msg": OFFLINE}
+        pending = PendingRefresh(uuid4().hex, asyncio.get_running_loop().create_future(),
+                                 time.monotonic(), timeout, self.store.token)
+        self._pending = pending
+        await self.publish_state()
+        log.info("[设备] 请求采集端刷新（%s，最多等待 %.1fs）", pending.request_id, timeout)
         try:
-            async with asyncio.timeout(timeout + WINDOW_REFRESH_BUDGET_SEC + 5.0):
+            async with asyncio.timeout(self._server_timeout(pending)):
+                await self._send(connection, refresh_request(pending.request_id))
+                # 超时覆盖整个等待过程：窗口操作、Token 签发与凭证上报都在这个预算内。
                 return await asyncio.shield(pending.outcome)
         except TimeoutError:
             await self._finish_refresh(pending, {"ok": False, "msg": "采集端刷新超时"})
             return {"ok": False, "msg": "采集端刷新超时"}
+        except (ConnectionClosed, OSError, TimeoutError) as exc:
+            await self._finish_refresh(pending, {"ok": False, "msg": f"{DISCONNECTED}（{exc}）"})
+            return {"ok": False, "msg": DISCONNECTED}
         finally:
-            if self._pending is pending and pending.outcome.done():
-                await self._finish_refresh(pending, pending.outcome.result())
+            # 发送失败、断线、调用方取消等异常路径：在途事务必须结束，下一次刷新才能重新发起。
+            if self._pending is pending:
+                await self._finish_refresh(pending, {"ok": False, "msg": "刷新已结束"})

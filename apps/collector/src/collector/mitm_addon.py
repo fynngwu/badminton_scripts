@@ -1,135 +1,141 @@
 """mitmproxy 插件：捕获平台的完整凭证，投递给采集端主进程。
 
-    初始化与刷新分成两个入口：
+    两条互相独立的路径：
 
-    - 初始化：复用原有采集机制。用户本人登录后的业务请求携带 userid 与 token，
-      同一次请求的用户资料响应给出身份字段；二者属于同一个已认证会话，
-      资料齐全后一次性投递完整凭证。
-    - 刷新：平台重新签发 Token 时 `getUserIdByCode` 的响应给出新 Token，只更新
-      Token 与签发时间，沿用初始化得到的用户资料。
+    - Token 更新：平台重新签发 Token 时 `getUserIdByCode` 的响应给出新 Token，只投递
+      Token 与签发时间；用户资料由采集端沿用初始化得到的值。
+    - 初始化：用户本人登录后的业务请求携带 userid 与 token，同一次请求的用户资料
+      响应给出身份字段；二者属于同一个已认证会话，资料齐全时投递完整凭证。
 
     普通业务请求携带的旧 Token 不参与刷新上报，不会覆盖已经捕获的新 Token。
+    是否接受初始化凭证由采集端决定，本插件不保存任何状态。凭证与用户资料只投递到
+    采集端回环地址，不写入日志。
 
     由采集端在本机拉起，不作为独立程序运行。
 """
 from __future__ import annotations
 
-import json
+import logging
 import os
-import sys
 import time
-import urllib.request
+from typing import Any
 
-RESERVATION_HOST = "reservation.sustech.edu.cn"
+import httpx
+
+from protocol.messages import ReservationSite
+
+
+log = logging.getLogger("mitm")
+
 TOKEN_API = "/api/blade-app/qywx/getUserIdByCode"
-PROFILE_API = "/api/blade-app/qywx/getUserInfoByUserid"
 INBOX = os.environ.get("COLLECTOR_INBOX", "http://127.0.0.1:8765/credential")
-
-# 初始化完成后置位（作用在 mitmdump 进程内）；之后只接受刷新入口。
-initialized = False
+DELIVER_TIMEOUT = 3.0
+# 采集端用户字段 → 平台用户资料字段。
+USER_FIELDS = {"id": "code", "customer_id": "id", "name": "name", "tel": "tel"}
 
 
 def running() -> None:
-    from mitmproxy import ctx
+    log.info("[TOKEN] 规则：目标主机 %s，投递 %s", ReservationSite.host, INBOX)
 
-    print(f"[collector] 规则: mode={ctx.options.mode} | 目标主机 {RESERVATION_HOST}",
-          file=sys.stderr, flush=True)
+
+def done() -> None:
+    log.info("[TOKEN] 插件已退出")
+    _inbox.close()
+
+
+# 投递只走本机回环：不读取环境变量里的代理设置。
+_inbox = httpx.Client(timeout=DELIVER_TIMEOUT, trust_env=False)
+
+
+def is_target_response(flow) -> bool:
+    """只处理目标域名上的成功响应。"""
+    return (flow.request.pretty_host == ReservationSite.host
+            and flow.response is not None
+            and flow.response.status_code == 200)
+
+
+def is_token_issuance_response(flow) -> bool:
+    """平台重新签发 Token 的响应。"""
+    return flow.request.path.split("?")[0] == TOKEN_API
+
+
+def parse_token_update(flow) -> dict | None:
+    """签发响应 → 投递体；只接受成功响应里非空的新 Token。"""
+    data = _success_data(flow)
+    token = data.get("token") if data is not None else None
+    if not isinstance(token, str) or not token:
+        return None
+    return {"kind": "token", "token": token, "issued_at": _stamp()}
+
+
+def parse_initial_credential(flow) -> dict | None:
+    """业务请求 + 用户资料响应 → 完整凭证投递体。
+
+        请求里的 token 与 userid 确定会话归属，响应必须回显同一个 Token（或没有回显），
+        用户资料的四个字段齐全才算可用资料。任一条件不满足就等待下一次响应。
+    """
+    token = str(flow.request.query.get("token") or "")
+    user_id = str(flow.request.query.get("userid") or "")
+    if not token or not user_id:
+        return None
+    data = _success_data(flow)
+    if data is None:
+        return None
+    user = _user_info(data)
+    if user is None:
+        log.info("[TOKEN] 用户资料不完整，等待下一次响应")
+        return None
+    echoed = data.get("token")
+    if isinstance(echoed, str) and echoed and echoed != token:
+        return None
+    return {"kind": "credential", "token": token, "issued_at": _stamp(), "user": user}
+
+
+def deliver(update: dict) -> None:
+    """把投递体 POST 到采集端的本地接收端；失败只记日志，等下一次捕获。"""
+    try:
+        _inbox.post(INBOX, json=update)
+    except httpx.HTTPError as failed:
+        log.warning("[TOKEN] 投递失败：%s", failed)
+        return
+    log.info("[TOKEN] 已投递 %s", update["kind"])
+
+
+def response(flow) -> None:
+    if not is_target_response(flow):
+        return
+
+    # 两条路径的相似结构直接展开：初始化必须始终可用（采集端重启后需要重新取得完整凭证）。
+    if is_token_issuance_response(flow):
+        update = parse_token_update(flow)
+    else:
+        update = parse_initial_credential(flow)
+
+    if update is not None:
+        deliver(update)
 
 
 def _stamp() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _text(value) -> str:
-    return "" if value is None else str(value)
-
-
-def _payload(flow) -> dict | None:
+def _success_data(flow) -> dict | None:
+    """成功响应里的 data；格式不符时返回 None。"""
     try:
         payload = flow.response.json()
     except (ValueError, AttributeError):
         return None
-    return payload if isinstance(payload, dict) else None
-
-
-def _user_from(data) -> dict | None:
-    """响应 data → 用户资料；初始化必需字段任一缺失就不是可用资料。"""
-    if not isinstance(data, dict):
+    if not isinstance(payload, dict) or payload.get("success") is not True:
         return None
-    user = {"id": _text(data.get("code")), "customer_id": _text(data.get("id")),
-            "name": _text(data.get("name")), "tel": _text(data.get("tel"))}
+    data = payload.get("data")
+    return data if isinstance(data, dict) else None
+
+
+def _user_info(data: dict) -> dict | None:
+    """平台用户资料 → 采集端字段；四个必需字段任一缺失就不是可用资料。"""
+    user = {name: _text(data.get(source)) for name, source in USER_FIELDS.items()}
     return user if all(user.values()) else None
 
 
-def _deliver(credentials: dict) -> bool:
-    request = urllib.request.Request(
-        INBOX, data=json.dumps(credentials).encode("utf-8"),
-        headers={"Content-Type": "application/json"}, method="POST")
-    stamp = time.strftime("%H:%M:%S")
-    try:
-        with urllib.request.urlopen(request, timeout=3):
-            pass
-    except OSError as failed:
-        print(f"[{stamp}] [TOKEN] 投递失败: {failed}", file=sys.stderr, flush=True)
-        return False
-    print(f"[{stamp}] [TOKEN] 已交付凭证 {credentials['kind']}", file=sys.stderr, flush=True)
-    return True
-
-
-def parse_issued_token(flow) -> str | None:
-    """`getUserIdByCode` 成功响应里的新 Token。"""
-    payload = _payload(flow)
-    if not payload or payload.get("success") is not True:
-        return None
-    data = payload.get("data")
-    token = data.get("token") if isinstance(data, dict) else None
-    return token if isinstance(token, str) and token else None
-
-
-def deliver_new_token(token: str) -> None:
-    _deliver({"kind": "token", "token": token, "issued_at": _stamp()})
-
-
-def capture_new_token(flow) -> None:
-    token = parse_issued_token(flow)
-    if token:
-        deliver_new_token(token)
-
-
-def capture_initial_credentials(flow) -> None:
-    """原有初始化采集：同一次请求的 userid + token 与用户资料响应组成完整凭证。"""
-    global initialized
-    token = _text(flow.request.query.get("token"))
-    user_id = _text(flow.request.query.get("userid"))
-    if not token or not user_id:
-        return
-    payload = _payload(flow)
-    if not payload or payload.get("success") is not True:
-        return
-    data = payload.get("data")
-    user = _user_from(data)
-    if user is None:
-        print(f"[{time.strftime('%H:%M:%S')}] [TOKEN] 用户资料不完整，等待下一次响应",
-              file=sys.stderr, flush=True)
-        return
-    echoed = data.get("token")
-    if isinstance(echoed, str) and echoed and echoed != token:
-        # 响应里的 Token 与请求不一致说明会话已被替换，这份资料不属于该 Token。
-        return
-    if _deliver({"kind": "credential", "token": token, "issued_at": _stamp(), "user": user}):
-        # 投递成功才算初始化完成；失败时继续等待后续响应。
-        initialized = True
-
-
-def response(flow) -> None:
-    if flow.request.pretty_host != RESERVATION_HOST:
-        return
-    if flow.response is None or flow.response.status_code != 200:
-        return
-
-    path = flow.request.path.split("?")[0]
-
-    if path == TOKEN_API:
-        capture_new_token(flow)
-    elif not initialized:
-        capture_initial_credentials(flow)
+def _text(value: Any) -> str:
+    return "" if value is None else str(value)

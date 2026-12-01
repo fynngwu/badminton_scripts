@@ -21,6 +21,17 @@ from typing import Any
 PROTOCOL_VERSION = 2
 
 
+class ReservationSite(StrEnum):
+    """采集端操作的预约站点：mitm 过滤与窗口查找共用同一份定义。
+
+        窗口标题只用于定位，不是业务判断；界面文案来自站点本身，随站点一起维护。
+    """
+
+    host = "reservation.sustech.edu.cn"
+    nav_title = "场地预约"
+    search_title = "请输入搜索的场馆"
+
+
 class MessageType(StrEnum):
     HELLO = "hello"
     REFRESH_REQUEST = "refresh_request"

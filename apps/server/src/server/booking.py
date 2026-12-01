@@ -164,6 +164,9 @@ class Booking:
         from server.tasks.manual import ManualTask, manual_task_id
         from server.structures.job import ManualPlan
 
+        if not self.runtime.venues:
+            return {"accepted": False, "kind": "setup",
+                    "msg": "尚未生成配置：请先自动获取 Token"}
         gym = self.runtime.venue(venue)
         date = date or self.runtime.target_date(venue)
         if not self.runtime.token:

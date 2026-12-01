@@ -5,6 +5,7 @@ description = "Windows 凭证采集端：窗口刷新、mitmproxy 托管与凭�
 requires-python = ">=3.11"
 dependencies = [
     "badminton-protocol",
+    "httpx>=0.28",
     "websockets>=15",
     "mitmproxy; sys_platform == 'win32'",
     "pywinauto; sys_platform == 'win32'",
