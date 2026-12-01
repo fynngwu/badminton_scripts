@@ -19,7 +19,7 @@ from protocol.messages import Credential
 
 from server import paths, setup
 from server.device import CollectorLink, CredentialStore, RefreshOutcome
-from server.operations import Operations, SKIPPED
+from server.operations import Operations
 from server.setup import SetupError
 from server.structures import settings as config
 from server.structures.common import ReservationTarget
@@ -108,62 +108,44 @@ class VidPool:
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=6)
         self.stats: deque = deque(maxlen=30)
         self._solve_sem = asyncio.Semaphore(3)
+        # 唯一的运行状态：worker 存在即在运行。
         self._worker_task: asyncio.Task | None = None
-        self._lifecycle_lock = asyncio.Lock()
-        self._running = False
-        self._stopping = False
 
     @property
     def running(self) -> bool:
-        return self._running
+        return self._worker_task is not None
 
     def count(self) -> int:
         return self.queue.qsize()
 
     def state(self) -> dict:
-        return {"running": self._running, "count": self.count(),
+        return {"running": self.running, "count": self.count(),
                 "stats": list(self.stats)[-8:]}
 
     async def start(self) -> dict:
-        if self._stopping:
+        if self._worker_task is not None:
             return {"ok": True, "started": False, "count": self.count()}
-        async with self._lifecycle_lock:
-            if self._running or self._stopping:
-                return {"ok": True, "started": False, "count": self.count()}
-            size = max(1, int(self.tuning.vid_pool_size))
-            stagger = max(0.0, float(self.tuning.vid_pool_stagger))
-            interval_min = max(0.0, float(self.tuning.vid_pool_interval_min))
-            interval_max = max(interval_min, float(self.tuning.vid_pool_interval_max))
-            while not self.queue.empty():
-                try:
-                    self.queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-            self._running = True
-            self._worker_task = asyncio.create_task(
-                self._run(size, stagger, interval_min, interval_max), name="vid-pool")
-            log.info(
-                "VID 池启动: %d workers / 错峰 %.2fs / 间隔 %.1f-%.1fs / 有效期 %.1fs / 队列上限 %d",
-                size, stagger, interval_min, interval_max,
-                self.tuning.vid_max_age, self.queue.maxsize)
-            return {"ok": True, "started": True, "count": self.count()}
+        size = max(1, int(self.tuning.vid_pool_size))
+        stagger = max(0.0, float(self.tuning.vid_pool_stagger))
+        interval_min = max(0.0, float(self.tuning.vid_pool_interval_min))
+        interval_max = max(interval_min, float(self.tuning.vid_pool_interval_max))
+        while not self.queue.empty():
+            self.queue.get_nowait()
+        self._worker_task = asyncio.create_task(
+            self._run(size, stagger, interval_min, interval_max), name="vid-pool")
+        log.info(
+            "VID 池启动: %d workers / 错峰 %.2fs / 间隔 %.1f-%.1fs / 有效期 %.1fs / 队列上限 %d",
+            size, stagger, interval_min, interval_max,
+            self.tuning.vid_max_age, self.queue.maxsize)
+        return {"ok": True, "started": True, "count": self.count()}
 
     async def stop(self) -> dict:
-        if self._stopping:
-            return {"ok": True, "msg": "VID 池正在停止"}
-        self._stopping = True
-        try:
-            async with self._lifecycle_lock:
-                if not self._running:
-                    return {"ok": True, "msg": "VID 池已停止"}
-                self._running = False
-                worker = self._worker_task
-                self._worker_task = None
-                if worker is not None:
-                    worker.cancel()
-                    await asyncio.gather(worker, return_exceptions=True)
-        finally:
-            self._stopping = False
+        worker = self._worker_task
+        if worker is None:
+            return {"ok": True, "msg": "VID 池已停止"}
+        self._worker_task = None
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
         log.info("VID 池已停止")
         return {"ok": True, "msg": "VID 池已停止"}
 
@@ -216,18 +198,10 @@ class VidPool:
             await asyncio.sleep(random.uniform(interval_min, interval_max))
 
     def _put(self, vid: str):
-        item = (time.monotonic(), vid)
-        try:
-            self.queue.put_nowait(item)
-        except asyncio.QueueFull:
-            try:
-                self.queue.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
-            try:
-                self.queue.put_nowait(item)
-            except asyncio.QueueFull:
-                pass
+        # 队列已满时丢弃最旧的 VID：其余 worker 仍在持续补充。
+        if self.queue.full():
+            self.queue.get_nowait()
+        self.queue.put_nowait((time.monotonic(), vid))
 
     async def take(self, timeout: float = 5.0,
                    max_age: float | None = None) -> str | None:
@@ -248,10 +222,10 @@ class VidPool:
             log.warning("VID 过期丢弃 (存活 %.1fs > %.1fs)", age, limit)
 
     async def acquire(self) -> str:
-        vid = await self.take(timeout=1.5) if self._running else None
+        vid = await self.take(timeout=1.5) if self.running else None
         if vid:
             return vid
-        if self._running:
+        if self.running:
             log.info("VID 池暂无货，现解一个…")
         async with self._solve_sem:
             vid, _ = await get_vid_once(
@@ -288,11 +262,9 @@ class Engine:
         self._link_task: asyncio.Task | None = None
         self._config_task: asyncio.Task | None = None
         self._init_task: asyncio.Task | None = None
-        self._sync_requested = False
         # 正在查询业务数据并生成配置；只由同步任务改动。
         self.syncing = False
         self.setup_error = ""
-        self._last_sync: dict = {"ok": False, "msg": ""}
 
     # ── configuration ──────────────────────────────────────
     @property
@@ -670,11 +642,6 @@ class Engine:
         return result or {"ok": False, "kind": "skipped", "msg": "操作已跳过"}
 
     # ── lifecycle ──────────────────────────────────────────
-    async def _stop_all_jobs(self, timeout: float = 10.0) -> bool:
-        """请求所有任务停止并等待其安全结束；返回是否在期限内全部结束。"""
-        self.runtime.scheduler.stop_all()
-        return await self.runtime.scheduler.wait_idle(timeout)
-
     async def start(self):
         setup_logging()
         if not self.reload_config(force=True) and self.config_error:
@@ -691,7 +658,6 @@ class Engine:
         await self.runtime.scheduler.start()
 
     async def stop(self):
-        await self._stop_all_jobs()
         await self.runtime.scheduler.shutdown()
         await self.ops.shutdown()
         self.link.on_connected = None
@@ -802,16 +768,8 @@ class Engine:
 
     def _publish_credential(self) -> None:
         self.runtime.token = self.credentials.token
-
-        if not self.sync_required():
-            return
-
-        if self._config_task is not None and not self._config_task.done():
-            return
-
-        self._sync_requested = True
-        self._config_task = asyncio.create_task(
-            self._sync_loop(), name="config-sync")
+        if self.sync_required():
+            asyncio.ensure_future(self.request_sync(automatic=True))
 
     # ── first initialization ────────────────────────────────
     def _start_initialization(self) -> None:
@@ -828,9 +786,8 @@ class Engine:
 
     async def _initialize(self) -> None:
         """首次初始化：已有完整凭证时直接生成配置，否则自动获取 Token 后再生成。"""
-        if self.ready:
-            return
-        if self.credentials.credential is not None:
+        if self.ready or self.credentials.credential is not None:
+            # 已有完整凭证：直接生成业务配置（已就绪时 request_sync 立即返回）。
             log.info("[初始化] 已有完整凭证，直接生成业务配置")
             outcome = await self.request_sync(automatic=True)
             if not outcome.get("ok"):
@@ -841,10 +798,10 @@ class Engine:
         # 只发起一次刷新：采集端窗口操作不会因为 Server 重连而重来，失败原因已在
         # 刷新结果中说明，用户可以在页面点击「自动获取 Token」重试。
         result = await self.ops.refresh_token(time.time())
-        if result is SKIPPED or not result.get("ok"):
+        if result is None or not result.get("ok"):
             log.warning("[初始化] 自动获取 Token 失败：%s；"
                         "请在页面点击「自动获取 Token」重试",
-                        "操作已跳过" if result is SKIPPED else result.get("msg", ""))
+                        "操作已跳过" if result is None else result.get("msg", ""))
             return
         await self.request_sync(automatic=True)
 
@@ -864,50 +821,21 @@ class Engine:
         return self.credentials.credential is not None and not self.ready
 
     async def request_sync(self, automatic: bool = False) -> dict:
-        """请求同步配置；同步在 Engine 唯一的配置任务里执行，不阻塞消息接收循环。
-
-            已有同步在运行时不再启动第二个任务：用户请求会等待当前任务结束；
-            首次初始化触发的自动请求只做当前状态检查。
-        """
-        running = self._config_task
-        if running is not None and not running.done():
-            if automatic:
-                # 首次初始化的自动触发不追加请求：正在进行的同步已经是它需要的。
-                if not self.ready:
-                    self._sync_requested = True
-                return {"ok": True, "msg": "正在同步配置，请稍候"}
-            self._sync_requested = True
-            await asyncio.wait({running})
-            return self._last_sync
-        if automatic and not self.sync_required():
-            return {"ok": True, "msg": "配置已是最新"}
-        outcome: dict = {"ok": False, "msg": "配置同步失败"}
-
-        async def run() -> None:
-            nonlocal outcome
-            outcome = await self._sync_loop()
-
-        self._config_task = asyncio.create_task(run(), name="config-sync")
-        await asyncio.wait({self._config_task})
-        return outcome
-
-    async def _sync_loop(self) -> dict:
-        """执行一次同步；同步期间再收到的请求在本轮结束后再执行一次。"""
-        while True:
-            self._sync_requested = False
-            outcome = await self.sync_config()
-            if not self._sync_requested:
-                return outcome
+        """请求同步配置：只允许一个在途任务，未同步过时自动初始化也会调用它。"""
+        task = self._config_task
+        if task is None or task.done():
+            if automatic and not self.sync_required():
+                return {"ok": True, "msg": "配置已就绪"}
+            task = asyncio.create_task(self.sync_config(), name="config-sync")
+            self._config_task = task
+        # shield：调用方取消（如页面断开）不会取消共享的同步任务。
+        return await asyncio.shield(task)
 
     async def sync_config(self) -> dict:
-        """唯一的配置同步入口：用完整凭证查询场馆与场地，生成 config.toml 并重新加载。
-
-            首次初始化与用户主动同步都调用它；同一账号刷新 Token 不触发同步。
-        """
+        """唯一的配置同步入口：用完整凭证查询场馆与场地，生成 config.toml 并重新加载。"""
         credential = self.credentials.credential
         if credential is None:
-            self._last_sync = {"ok": False, "msg": "尚未取得完整凭证：请先自动获取 Token"}
-            return self._last_sync
+            return {"ok": False, "msg": "尚未取得完整凭证：请先自动获取 Token"}
         self.syncing = True
         self.setup_error = ""
         try:
@@ -920,7 +848,6 @@ class Engine:
             outcome = self._setup_failed(f"配置同步异常：{exc!r}")
         finally:
             self.syncing = False
-        self._last_sync = outcome
         if outcome["ok"]:
             self.reload_config(force=True)
             await self.runtime.bus.publish("config.updated", self.public_config())
@@ -930,14 +857,10 @@ class Engine:
     async def _collect_config(self, credential: Credential) -> dict:
         user_id = credential.user.id
         if self.runtime.venues and self.runtime.config.user.id != user_id:
-            # 身份已经变化：先停掉旧账号的任务，避免旧场馆继续预约。正在下单的
-            # 任务尚未安全结束时不能换成新账号的配置，本次同步失败并保留旧配置。
-            log.warning("[配置] 登录账号已变化，暂停旧账号的场馆配置与任务")
-            if not await self._stop_all_jobs():
-                task = self.runtime.scheduler.current
-                return self._setup_failed(
-                    f"旧账号的{task.name if task else '业务操作'}尚未结束"
-                    f"（{task.id if task else '未知任务'}），请稍后重新同步配置")
+            # 账号在运行期间固定：不支持的切换一律拒绝，也不改动现有配置。
+            return self._setup_failed(
+                f"凭证账号 {user_id} 与当前配置账号 {self.runtime.config.user.id} 不一致；"
+                f"请使用原账号的凭证，或重新初始化后重启服务")
         path = paths.config_path(paths.data_dir())
         try:
             # 场馆与场地查询走统一鉴权入口：鉴权失败由 Operations 恢复凭证并重发一次。
