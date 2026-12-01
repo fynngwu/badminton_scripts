@@ -83,7 +83,13 @@ If Tailscale is missing, not signed in, or lists no online Windows device, the S
 
 To use a different Collector, clear `[device] host` in `config.toml` and start the Server again.
 
-Account details, venues and courts are never typed by hand. Open the Server page, click `自动获取 Token`, and the Server asks the signed-in account for its venues and courts and writes the complete `config.toml`. Existing `[device]`, `offset_days` and `[venues.*.auto]` values are kept. `同步配置` regenerates it; a failed sync keeps the previous file and shows the reason in the log and the page.
+Account details, venues and courts are never typed by hand. After the Server completes the WebSocket handshake with the Collector, it initializes itself in the background, with no browser open and no button to click:
+
+1. If `config.toml` already has complete business configuration, nothing happens.
+2. If the Collector has already reported complete credentials, the Server queries the account's venues and courts and writes the complete `config.toml` without fetching a new Token.
+3. Otherwise the Server logs `尚无业务配置，自动获取 Token` and asks the Collector to refresh the Token once; the credentials it reports are then used as in step 2.
+
+Only one initialization runs at a time. If the Collector is offline at startup, the Server keeps re-dialing in the background and initializes on the first successful connection. A failed fetch is logged with its reason (for example `采集端未连接` or `获取 Token 超时`) and there is no automatic retry after it; click `自动获取 Token` on the page to try again, and `同步配置` to regenerate the business configuration from the current credentials. Existing `[device]`, `offset_days` and `[venues.*.auto]` values are kept; a failed sync keeps the previous file and shows the reason in the log and the page.
 
 ## Connectivity Check
 

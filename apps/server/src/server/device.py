@@ -114,6 +114,8 @@ class CollectorLink:
         self._last_refresh: RefreshOutcome | None = None
         self._errors = ""
         self._recent_errors: deque[str] = deque(maxlen=3)
+        # 每次握手成功后调用一次；初始化任务由 Engine 在这里启动。
+        self.on_connected: Callable[[], None] | None = None
 
     def state(self) -> dict:
         if self._connection is None:
@@ -172,6 +174,8 @@ class CollectorLink:
             log.info("[设备] 已连接采集端：%s", self.config.url)
             try:
                 await self.publish_state()
+                if self.on_connected is not None:
+                    self.on_connected()
                 while True:
                     try:
                         envelope = Envelope.from_dict(json.loads(await connection.recv()))

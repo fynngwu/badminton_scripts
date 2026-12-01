@@ -278,6 +278,7 @@ class Engine:
         self.credentials._listeners.append(self._publish_credential)
         self._link_task: asyncio.Task | None = None
         self._config_task: asyncio.Task | None = None
+        self._init_task: asyncio.Task | None = None
         self._sync_requested = False
         # 正在查询业务数据并生成配置；只由同步任务改动。
         self.syncing = False
@@ -522,23 +523,27 @@ class Engine:
             # 配置存在但无法解析时才拒绝启动；首次启动时 config.toml 可以不存在或只有 [device]。
             raise RuntimeError(self.config_error)
         if not self.runtime.venues:
-            log.info("[系统] 尚无完整业务配置：先获取 Token，由 Server 自动查询场馆并生成配置；"
-                     "此期间只提供设备管理、凭证获取与配置同步")
+            log.info("[系统] 尚无完整业务配置：采集端连接成功后由 Server 自动获取 Token、"
+                     "查询场馆并生成配置；此期间只提供设备管理、凭证获取与配置同步")
         log.info("[系统] 服务已启动")
         self._watch_task = asyncio.create_task(self._watch_config(), name="watch-config")
         self._state_task = asyncio.create_task(self._publish_state_changes(), name="state-publisher")
         self._link_task = asyncio.create_task(self.link.run(), name="collector-link")
+        self.link.on_connected = self._start_initialization
         await self.runtime.jobs.start()
 
     async def stop(self):
         await self._stop_all_jobs()
         await self.runtime.jobs.stop()
+        self.link.on_connected = None
         tasks = [task for task in (self._watch_task, self._state_task, self._link_task,
-                                   self._config_task)
+                                   self._config_task, self._init_task)
                  if task is not None]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self._init_task = None
+        self._config_task = None
         await self.vids.stop()
         await close_cffi_session()
 
@@ -617,6 +622,38 @@ class Engine:
         self._sync_requested = True
         self._config_task = asyncio.create_task(
             self._sync_loop(), name="config-sync")
+
+    # ── first initialization ────────────────────────────────
+    def _start_initialization(self) -> None:
+        """采集端握手成功后启动首次初始化；同一时间只保留一个初始化任务。
+
+            初始化在后台执行，不阻塞 WebSocket 消息接收循环。采集端重连时旧的初始化
+            任务可能仍在等待其离线结果或重试，这里不重复启动：它结束前不会触发刷新。
+        """
+        if self.ready:
+            return
+        if self._init_task is not None and not self._init_task.done():
+            return
+        self._init_task = asyncio.create_task(self._initialize(), name="initialization")
+
+    async def _initialize(self) -> None:
+        """首次初始化：已有完整凭证时直接生成配置，否则自动获取 Token 后再生成。"""
+        if self.ready:
+            return
+        if self.credentials.credential is not None:
+            log.info("[初始化] 已有完整凭证，直接生成业务配置")
+            outcome = await self.request_sync(automatic=True)
+            if not outcome.get("ok"):
+                log.warning("[初始化] 自动生成业务配置失败：%s；"
+                            "可在页面点击「同步配置」重试", outcome.get("msg", ""))
+            return
+        log.info("[初始化] 尚无业务配置，自动获取 Token")
+        # 只发起一次刷新：采集端窗口操作不会因为 Server 重连而重来，失败原因已在
+        # 刷新结果中说明，用户可以在页面点击「自动获取 Token」重试。
+        result = await self.fetch_token(only_if_idle=True)
+        if not result.get("ok"):
+            log.warning("[初始化] 自动获取 Token 失败：%s；"
+                        "请在页面点击「自动获取 Token」重试", result.get("msg", ""))
 
     # ── token ───────────────────────────────────────────────
     async def fetch_token(self, *, only_if_idle: bool = False) -> RefreshOutcome:

@@ -234,8 +234,8 @@ def _initial_config(template: str) -> str:
     marker = "[device]"
     device = template[template.index(marker):] if marker in template else ""
     return "\n".join([
-        "# Created by the launcher. Account and venues are filled in automatically",
-        "# after the first Token fetch; [device] points at the Windows Collector.",
+        "# Created by the launcher. [device] points at the Windows Collector; the",
+        "# account, Token and venues are filled in automatically once it connects.",
         "",
         "[order]",
         'token = ""',
@@ -384,11 +384,12 @@ def main() -> None:
         except OSError as exc:
             parser.error(f"Could not initialize {config_file}: {exc}")
         else:
-            print(f"Created {config_file}. Get a Token in the browser once; "
-                  "the Server then fills in the account and venues automatically.")
+            print(f"Created {config_file}. Once the Collector connects, the Server "
+                  "fetches the Token and fills in the account and venues by itself.")
     elif not config_file.is_file():
         print(f"{config_file} not found. The server starts without business configuration: "
-              "set [device] after the first start, then fetch a Token in the browser.")
+              "set [device] after the first start; the Token and venues are then fetched "
+              "automatically once the Collector connects.")
     configure_collector(config_file)
     try:
         listeners.run(app, args.host, args.port)
