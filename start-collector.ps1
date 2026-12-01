@@ -149,34 +149,30 @@ function Sync-Dependencies {
 }
 
 # ── 4. 端口 ─────────────────────────────────────────────────────────────
-# 只有路径或命令行属于本项目的进程才会被结束，其它占用者直接报错退出。
-function Test-ProjectProcess($process) {
-    $exe = ([string]$process.ExecutablePath).ToLowerInvariant()
-    $command = ([string]$process.CommandLine).ToLowerInvariant()
-    $root = $Root.ToLowerInvariant()
-    if ($exe -and ($exe.StartsWith("$root\.venv\") -or $exe.StartsWith("$root\.uv\"))) { return $true }
-    return ($command -and $command.Contains($root))
-}
-
+# 8080、8765、8766 是采集端的固定工作端口：占用它们的进程一律结束，不再区分归属。
 function Test-PortListening([int]$Port) {
     return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
 }
 
 function Release-Ports {
+    # PID → 它监听的采集端端口，用于结束前逐条记录并去重。
+    $owners = @{}
     foreach ($port in $CollectorPorts) {
-        $listeners = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
-        foreach ($listener in $listeners) {
+        foreach ($listener in @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) {
             $processId = $listener.OwningProcess
-            if (-not $processId -or $processId -eq $PID) { continue }
-            $process = Get-CimInstance Win32_Process -Filter "ProcessId = $processId" -ErrorAction SilentlyContinue
-            $name = if ($process) { $process.Name } else { 'unknown' }
-            if (-not $process -or -not (Test-ProjectProcess $process)) {
-                Fail "端口 $port 被 $name (PID $processId) 占用，且不属于本项目。请先关闭该程序后重试"
-            }
-            Step "端口 $port 被本项目旧进程占用：$name (PID $processId)，正在结束"
-            Stop-Process -Id $processId -Force
-            Wait-Process -Id $processId -Timeout 10 -ErrorAction SilentlyContinue
+            if (-not $processId) { continue }
+            if ($processId -eq $PID) { Fail "端口 $port 被启动脚本自身 (PID $PID) 占用，请先停止占用该端口的程序" }
+            if (-not $owners.ContainsKey($processId)) { $owners[$processId] = @() }
+            if ($owners[$processId] -notcontains $port) { $owners[$processId] += $port }
         }
+    }
+    foreach ($processId in $owners.Keys) {
+        $ports = $owners[$processId] -join ', '
+        $name = (Get-CimInstance Win32_Process -Filter "ProcessId = $processId" -ErrorAction SilentlyContinue).Name
+        if (-not $name) { $name = 'unknown' }
+        Step "结束占用端口 $ports 的进程：$name (PID $processId)"
+        Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+        Wait-Process -Id $processId -Timeout 10 -ErrorAction SilentlyContinue
     }
     $busy = @($CollectorPorts | Where-Object { Test-PortListening $_ })
     if ($busy.Count -gt 0) { Fail "端口清理失败，仍被占用：$($busy -join ', ')" }

@@ -41,7 +41,7 @@ The launcher checks the real state of each step, so repeated runs only do the wo
 1. Requires Clash Verge Rev and stops with a clear message when it is absent.
 2. Installs uv into `%USERPROFILE%\.local\bin` with the official installer when needed, then adds that directory to the user PATH and to the current process PATH.
 3. Runs `uv python install 3.11` and `uv sync --package badminton-collector`, letting uv decide what to install or update.
-4. Frees the Collector ports (8080, 8765, 8766). Processes left over from this project are stopped; any other program holding one of these ports stops the launcher with its name and PID.
+4. Frees the Collector ports (8080, 8765, 8766), which are reserved for the Collector. Every process listening on one of them is force-stopped, printed with its PID and ports; if a port is still in use afterwards, the launcher stops.
 5. Generates the mitmproxy CA into `%USERPROFILE%\.mitmproxy` when missing. The first time it is trusted, the launcher explains its purpose and asks for confirmation; only then does it request administrator rights and add the certificate to `LocalMachine\Root` with `certutil`.
 6. Injects the reservation proxy and rule into the Clash Verge global script `profiles\Script.js`. Existing proxy settings and script logic are preserved, the original file is backed up on first use, and Clash Verge restarts only when the script actually changed.
 7. Runs the Collector in the foreground. The Collector starts and stops mitmdump itself, needs no configuration file, and uses the fixed ports above: mitmproxy on `127.0.0.1:8080`, credential inbox on `127.0.0.1:8765`, and the device channel on `0.0.0.0:8766` for the Server to dial over Tailscale. Press `Ctrl+C` to stop it.
