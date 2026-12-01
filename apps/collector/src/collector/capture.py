@@ -24,14 +24,14 @@ from time import monotonic
 
 from protocol.messages import Credential
 
+from collector.settings import INBOX_PATH, INBOX_TIMEOUT
 
 log = logging.getLogger("collector")
 
 ADDON = Path(__file__).with_name("mitm_addon.py")
+LOOPBACK = "127.0.0.1"
 KIND_CREDENTIAL = "credential"
 KIND_TOKEN = "token"
-# 投递方在事件循环一侧最多等待的时间：比 Collector 的单次发送超时（5s）多 2 秒。
-RECEIVE_TIMEOUT = 7.0
 MITM_STARTUP_TIMEOUT = 12.0
 MITM_SHUTDOWN_GRACE = 3.0
 # mitmdump 自身启停与健康检查的最大开销；mitmdump 的启动判定另由 MITM_STARTUP_TIMEOUT 限定。
@@ -99,18 +99,18 @@ class Capture:
     def start_http_receiver(self) -> None:
         """在守护线程里监听回环端口；每个 POST 交回事件循环处理。"""
         try:
-            server = _Receiver(("127.0.0.1", self.settings.inbox_port), _Handler)
+            server = _Receiver((LOOPBACK, self.settings.inbox_port), _Handler)
         except OSError as exc:
             raise RuntimeError(
-                f"凭证接收端无法监听 127.0.0.1:{self.settings.inbox_port}：{exc}") from None
+                f"凭证接收端无法监听 {LOOPBACK}:{self.settings.inbox_port}：{exc}") from None
         server.receive = self.receive
         thread = threading.Thread(target=server.serve_forever, args=(0.1,),
                                   name="credential-inbox", daemon=True)
         thread.start()
         self.http_server = server
         self.http_thread = thread
-        log.info("[capture] 凭证接收已就绪：http://127.0.0.1:%d/credential",
-                 self.settings.inbox_port)
+        log.info("[capture] 凭证接收已就绪：http://%s:%d%s", LOOPBACK,
+                 self.settings.inbox_port, INBOX_PATH)
 
     async def stop_http_receiver(self) -> None:
         server, thread = self.http_server, self.http_thread
@@ -131,7 +131,7 @@ class Capture:
         if loop is None:
             raise RuntimeError("采集端尚未启动事件循环")
         future = asyncio.run_coroutine_threadsafe(self.on_update(update), loop)
-        future.result(timeout=RECEIVE_TIMEOUT)
+        future.result(timeout=INBOX_TIMEOUT)
 
     # ── mitmdump 子进程 ────────────────────────────────────
     async def start_mitmdump(self) -> None:
@@ -183,8 +183,8 @@ def _listening(host: str, port: int) -> bool:
 
 
 def _spawn(settings) -> subprocess.Popen:
-    """按当前解释器所在目录找到 mitmdump，加载 mitm_addon 并指定投递地址。"""
-    exe = Path(sys.executable).with_name("mitmdump.exe" if os.name == "nt" else "mitmdump")
+    """按当前解释器所在目录找到 mitmdump，加载 mitm_addon 并指定投递端口。"""
+    exe = Path(sys.executable).with_name("mitmdump.exe")
     if not exe.is_file():
         raise OSError(f"未找到 {exe}；请重新安装采集端依赖")
     command = [str(exe), "--listen-host", settings.mitm_host,
@@ -193,25 +193,16 @@ def _spawn(settings) -> subprocess.Popen:
     return subprocess.Popen(
         command, cwd=str(ADDON.parent), stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
-        env={**os.environ,
-             "COLLECTOR_INBOX": f"http://127.0.0.1:{settings.inbox_port}/credential"},
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-
-
-MITM_LAYER = logging.getLogger("mitm")
-
-
-class _MitmLogHandler(logging.Handler):
-    """mitmdump 里 mitm_addon 的日志（[TOKEN] …）转进采集端日志。"""
-
-    def emit(self, record: logging.LogRecord) -> None:
-        log.info("[mitm] %s", record.getMessage())
+        env={**os.environ, "COLLECTOR_INBOX_PORT": str(settings.inbox_port)},
+        creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 def _forward(pipe) -> None:
-    """转发 mitmdump 的标准输出：只保留监听、告警与错误；凭证与用户资料不进入日志。"""
-    MITM_LAYER.setLevel(logging.INFO)
-    MITM_LAYER.addHandler(_MitmLogHandler())
+    """转发 mitmdump 的标准输出：只保留监听状态、告警与错误。
+
+        子进程的输出与日志都走这根管道；凭证与用户资料不进入日志，而是由插件
+        投递到本地接收端，因此这里只按行过滤状态与问题信息。
+    """
     try:
         for raw in iter(pipe.readline, b""):
             text = raw.decode("utf-8", errors="replace").rstrip()
@@ -232,6 +223,13 @@ class _Receiver(ThreadingHTTPServer):
 
 class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
+        # 凭证只接受本机插件的投递：监听端口之外的来源与路径一律拒绝。
+        if self.path != INBOX_PATH or self.client_address[0] != LOOPBACK:
+            log.warning("[capture] 拒绝凭证投递：来源 %s，路径 %s",
+                        self.client_address[0], self.path)
+            self.send_response(404 if self.client_address[0] == LOOPBACK else 403)
+            self.end_headers()
+            return
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b"{}"
         status = 204

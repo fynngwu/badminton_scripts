@@ -36,7 +36,7 @@ The launcher checks the real state of each step, so repeated runs only do the wo
 4. Frees the Collector ports (8080, 8765, 8766). Processes left over from this project are stopped; any other program holding one of these ports stops the launcher with its name and PID.
 5. Generates the mitmproxy CA into `%USERPROFILE%\.mitmproxy` when missing. The first time it is trusted, the launcher explains its purpose and asks for confirmation; only then does it request administrator rights and add the certificate to `LocalMachine\Root` with `certutil`.
 6. Injects the reservation proxy and rule into the Clash Verge global script `profiles\Script.js`. Existing proxy settings and script logic are preserved, the original file is backed up on first use, and Clash Verge restarts only when the script actually changed.
-7. Runs the Collector in the foreground. The Collector starts and stops mitmdump itself; press `Ctrl+C` to stop it.
+7. Runs the Collector in the foreground. The Collector starts and stops mitmdump itself; press `Ctrl+C` to stop it. No `collector.toml` is needed: without one the Collector uses the defaults the launcher frees, and a `collector.toml` in the data directory replaces them.
 
 The first run needs administrator rights for step 5 only. Approving continues in a new elevated window, where the Collector also runs.
 

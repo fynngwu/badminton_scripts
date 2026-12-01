@@ -21,7 +21,7 @@ $ClashState  = Join-Path $Root '.setup-state\clash'
 $ClashBackup = Join-Path $ClashState 'Script.js.original'
 $ClashAbsent = Join-Path $ClashState 'Script.js.original_absent.flag'
 $ClashPath   = Join-Path $ClashState 'script_path.txt'
-$Addon       = Join-Path $Root 'apps\collector\src\collector\mitm_addon.py'
+$SiteFile    = Join-Path $Root 'packages\protocol\src\protocol\messages.py'
 $ClashFolder = 'io.github.clash-verge-rev.clash-verge-rev'
 $ProxyName   = 'MITM-Reservation'
 $BlockBegin  = '// BADMINTON_SETUP_BEGIN'
@@ -92,11 +92,11 @@ function Require-Clash {
     Fail '未检测到 Clash Verge Rev。请先安装并配置好 Clash Verge Rev（全局扩展脚本由本脚本注入）后重试'
 }
 
-# 预约域名与采集端 mitm_addon.RESERVATION_HOST 同源，避免两处漂移。
+# 预约域名与采集端 mitm 过滤同源：都来自 protocol.ReservationSite.host，避免两处漂移。
 function Read-ReservationHost {
-    $match = [regex]::Match((Get-Content -LiteralPath $Addon -Raw -Encoding UTF8),
-        '(?m)^RESERVATION_HOST\s*=\s*"([^"]+)"')
-    if (-not $match.Success) { Fail "无法从 $Addon 读取 RESERVATION_HOST" }
+    $match = [regex]::Match((Get-Content -LiteralPath $SiteFile -Raw -Encoding UTF8),
+        '(?m)^\s*host\s*=\s*"([^"]+)"')
+    if (-not $match.Success) { Fail "无法从 $SiteFile 读取 ReservationSite.host" }
     return $match.Groups[1].Value
 }
 

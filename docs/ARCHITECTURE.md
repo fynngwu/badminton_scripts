@@ -65,7 +65,7 @@ apps/collector/src/collector/
 ├── capture.py             Capture：托管 mitmdump 子进程与本机 HTTP 接收端，对外只有 start / stop
 ├── mitm_addon.py          mitmproxy 独立插件：过滤预约域名的响应，解析并投递 Token 或完整凭证
 ├── window.py              企业微信窗口刷新（pywin32 / pywinauto）与窗口线程管理，对外只有 refresh()
-├── settings.py            collector.toml 解析与数据目录
+├── settings.py            collector.toml 解析（缺省用默认值）、数据目录、投递地址与超时、受信任来源
 └── ../../collector.example.toml
 
 packages/protocol/src/protocol/messages.py   两端共享的消息与数据结构
@@ -150,7 +150,7 @@ Runtime（state.py）
 
 - **凭证更新**：采集只提供两种更新——完整 `Credential`（初始化）与 `TokenUpdate`（新 token + 签发时间）。`Collector.accept()` 是唯一入口：已有凭证时忽略再次初始化，新 token 相同时不改动；`credential` 为空即表示尚未初始化。是否接受初始化由采集端决定，mitm 插件不保存该状态。
 - **初始化与刷新两条路径**：`mitm_addon` 在 mitmdump 子进程里运行，目标域名与界面标题来自 `protocol.ReservationSite`。`getUserIdByCode` 响应只投递新 Token；其余响应按初始化处理——用户资料取自 `getUserInfoByUserid` 成功响应，归属由该次请求的 `token` 决定，响应回显的 token 必须与请求一致，资料齐全才投递完整凭证。
-- **投递**：投递体 `POST` 到 `http://127.0.0.1:8765/credential`（可由 `COLLECTOR_INBOX` 覆盖）。`Capture` 校验并转换为 `Credential` 或 `TokenUpdate`，经 `asyncio.run_coroutine_threadsafe` 交给事件循环，等待 `accept()` 完成后才回 HTTP；接收端关闭在线程中执行，不阻塞事件循环。`Capture` 不保存凭证、不判断初始化状态、不管理刷新任务。
+- **投递**：插件的投递体 `POST` 到 `http://127.0.0.1:8765/credential`（接收端口由 `COLLECTOR_INBOX_PORT` 传入）。接收端只绑定回环地址，只接受回环来源与 `/credential` 路径；`Capture` 校验并转换为 `Credential` 或 `TokenUpdate`，经 `asyncio.run_coroutine_threadsafe` 交给事件循环，等待 `accept()` 完成后才回 HTTP。发送方与接收方共用 `INBOX_TIMEOUT`（7s）：请求在时限内没有 2xx 应答即按投递失败处理。接收端关闭在线程中执行，不阻塞事件循环。`Capture` 不保存凭证、不判断初始化状态、不管理刷新任务。mitmdump 的标准输出与日志都经管道转发，只保留监听状态、告警与错误。
 - **上报**：`accept()` 在持有 `send_lock` 时直接上报；连接断开或上报失败时关闭该连接，保留已更新的本地凭证，主服务重连后先同步当前完整凭证。
 - **刷新**：`refresh_request` 到达后只做一次窗口操作（`window.refresh()`，内部线程串行、预算 7s），然后回答 `refresh_result`；等待窗口期间不影响凭证上报。
 
@@ -204,7 +204,7 @@ async def schedule():
 ## 8. 配置
 
 - 主服务的 Linux 和 Windows 启动脚本从仓库根目录运行 `uv run --package badminton-server`，只同步主服务及其依赖。默认数据目录是脚本目录，监听回环地址；缺少配置时从模板初始化并提示编辑后重试，不覆盖现有配置。主服务写 `logs/debug.log`。若 `tailscale ip -4` 返回有效的 Tailnet IPv4，同时绑定该地址（不绑定 LAN 或通配地址）。Tailnet 只开放页面、静态资源、健康检查和只读状态；完整接口仅限回环。Tailnet 的访问策略由 Tailscale ACL 管理。
-- 采集端部署方式不变，数据目录由 `--data-dir` 指定（默认当前工作目录），读取 `collector.toml`、写 `collector.log`。
+- 采集端是 Windows 专用程序，数据目录由 `--data-dir` 指定（默认当前工作目录），写 `collector.log`。`collector.toml` 不存在时直接使用默认值（mitm 127.0.0.1:8080、凭证接收 127.0.0.1:8765、设备通道 0.0.0.0:8766），存在时按文件解析；端口与启动脚本 `start-collector.ps1` 的端口一致。设备通道需要按 Tailscale 地址被拨号，因此监听所有网卡，但只接受本机网卡所在子网内的对端，其它来源的连接在握手前关闭；凭证接收端只绑定回环地址。
 - 主服务配置结构：`[user]`、`[order].token`、`[venues.<key>]`（`id`、`name`、`icon`、`offset_days`）、`[venues.<key>.auto]`（`slot_start`、`slot_end`、`save_order_at`、`court_no`、`daily_restart`）、`[venues.<key>.courts]`。
 - `key` 只能是 `badminton` 或 `tennis`；场地编号与 ID 一律为字符串。
 - 写入是"读 → 改 → 解析校验 → 原子替换"，并保留 mtime 以免触发二次热重载；写入失败不会留下半截文件。

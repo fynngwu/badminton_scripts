@@ -24,12 +24,13 @@ import httpx
 
 from protocol.messages import ReservationSite
 
+from collector.settings import INBOX_TIMEOUT, Settings, inbox_url
+
 
 log = logging.getLogger("mitm")
 
 TOKEN_API = "/api/blade-app/qywx/getUserIdByCode"
-INBOX = os.environ.get("COLLECTOR_INBOX", "http://127.0.0.1:8765/credential")
-DELIVER_TIMEOUT = 3.0
+INBOX = inbox_url(os.environ.get("COLLECTOR_INBOX_PORT", str(Settings.inbox_port)))
 # 采集端用户字段 → 平台用户资料字段。
 USER_FIELDS = {"id": "code", "customer_id": "id", "name": "name", "tel": "tel"}
 
@@ -44,7 +45,8 @@ def done() -> None:
 
 
 # 投递只走本机回环：不读取环境变量里的代理设置。
-_inbox = httpx.Client(timeout=DELIVER_TIMEOUT, trust_env=False)
+# 发送方与接收方共用 INBOX_TIMEOUT：接收端没有在这个时限内应答，这次投递就按失败处理。
+_inbox = httpx.Client(timeout=INBOX_TIMEOUT, trust_env=False)
 
 
 def is_target_response(flow) -> bool:
@@ -94,7 +96,8 @@ def parse_initial_credential(flow) -> dict | None:
 def deliver(update: dict) -> None:
     """把投递体 POST 到采集端的本地接收端；失败只记日志，等下一次捕获。"""
     try:
-        _inbox.post(INBOX, json=update)
+        response = _inbox.post(INBOX, json=update)
+        response.raise_for_status()
     except httpx.HTTPError as failed:
         log.warning("[TOKEN] 投递失败：%s", failed)
         return

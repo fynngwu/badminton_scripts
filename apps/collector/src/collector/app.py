@@ -12,11 +12,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import importlib
 import json
 import logging
-import os
-from collections.abc import Awaitable, Callable
+from ipaddress import ip_address
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from time import monotonic
@@ -29,7 +27,8 @@ from protocol.messages import (
 )
 
 from collector.capture import Capture, TokenUpdate
-from collector.settings import CONFIG_NAME, Settings, data_dir
+from collector.settings import CONFIG_NAME, Settings, data_dir, trusted_sources
+from collector.window import refresh
 
 
 log = logging.getLogger("collector")
@@ -37,12 +36,10 @@ log = logging.getLogger("collector")
 LOG_NAME = "collector.log"
 CLOSE_BUSY = 4409
 CLOSE_PROTOCOL_MISMATCH = 4000
+CLOSE_UNTRUSTED = 4403
 HANDSHAKE_TIMEOUT = 5.0
 SEND_TIMEOUT = 5.0
-
-# 窗口刷新入口：window.py 依赖 Windows 库，在启动时才解析，
-# 让采集端的其余部分能在非 Windows 上运行（联调设备链路、查看日志）。
-WINDOW_REFRESH = "collector.window:refresh"
+LOOPBACK = "127.0.0.1"
 
 
 class Collector:
@@ -52,14 +49,21 @@ class Collector:
         self.settings = settings
         # 采集只提供两种凭证更新；初始化与否由本地的 credential 决定。
         self.capture = Capture(settings, mitm=mitm, on_update=self.accept)
-        module, _, name = WINDOW_REFRESH.partition(":")
-        self.refresh_window: Callable[[], Awaitable[bool]] = getattr(
-            importlib.import_module(module), name)
+        self.refresh_window = refresh
+        # 受信任的设备来源：监听所有网卡时，本机路由加上本机自动化配置的网卡地址
+        # 各自决定哪些来源可信；受信任来源之外的连接不进入任何业务处理。
+        self.trusted_sources = None if settings.device_host == LOOPBACK else trusted_sources()
 
         self.credential: Credential | None = None
         self.connection: ServerConnection | None = None
         self.ready = False
         self.send_lock = asyncio.Lock()
+
+    def is_trusted(self, peer: str) -> bool:
+        """对端是否受信任：只监听回环时由本机路由决定，否则按受信任来源匹配。"""
+        if self.trusted_sources is None:
+            return True
+        return any(ip_address(peer) in network for network in self.trusted_sources)
 
     async def run(self) -> None:
         try:
@@ -79,8 +83,16 @@ class Collector:
 
     # ── Server 连接 ────────────────────────────────────────
     async def session(self, ws: ServerConnection) -> None:
-        """主服务唯一的连接：握手、同步当前凭证，然后响应刷新请求。"""
+        """主服务唯一的连接：握手、同步当前凭证，然后响应刷新请求。
+
+            设备通道监听所有网卡（主服务按 Tailscale 地址拨号），因此只接受来自
+            本机或本机 Tailscale 子网的对端；其它来源直接关闭，不进入握手。
+        """
         peer = ws.remote_address[0]
+        if not self.is_trusted(peer):
+            log.warning("[device] 拒绝设备通道连接：来自非受信任地址 %s", peer)
+            await ws.close(CLOSE_UNTRUSTED, "untrusted peer")
+            return
         if self.connection is not None:
             log.warning("[device] 拒绝第二个主服务连接：%s", peer)
             await ws.close(CLOSE_BUSY, "Collector busy")
@@ -207,21 +219,18 @@ def main() -> None:
                                      description="场馆预约助手采集端（仅 Windows）")
     parser.add_argument("--data-dir", default="",
                         help="数据目录，存放 collector.toml 与日志（默认当前目录）")
-    parser.add_argument("--no-mitm", action="store_true",
-                        help="不起动 mitmdump，只提供设备通道（本机联调设备链路用）")
     args = parser.parse_args()
     folder = data_dir(args.data_dir)
     setup_logging(folder)
-    if not args.no_mitm and os.name != "nt":
-        log.error("[collector] 采集端只在 Windows 运行：窗口刷新依赖 pywin32/pywinauto；"
-                  "非 Windows 上仅 --no-mitm 可用于联调设备链路")
-        raise SystemExit(2)
+    # 全新安装直接使用默认配置；只有数据目录里存在 collector.toml 时才读取它。
     config_file = folder / CONFIG_NAME
-    if not config_file.is_file():
-        parser.error(f"{config_file} 不存在：请先复制 collector.example.toml 并填写")
-    settings = Settings.from_file(config_file)
+    settings = Settings.from_file(config_file) if config_file.is_file() else Settings()
+    log.info("[collector] 配置：%s；设备通道 %s:%d；mitm %s:%d；凭证接收 127.0.0.1:%d",
+             config_file if config_file.is_file() else "默认值",
+             settings.device_host, settings.device_port,
+             settings.mitm_host, settings.mitm_port, settings.inbox_port)
     try:
-        asyncio.run(Collector(settings, mitm=not args.no_mitm).run())
+        asyncio.run(Collector(settings).run())
     except KeyboardInterrupt:
         log.info("[collector] 收到中断，退出")
 
