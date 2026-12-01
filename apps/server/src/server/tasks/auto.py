@@ -215,11 +215,12 @@ def auto_state(runtime, venue: str) -> dict:
     }
 
 
-def stop_auto(runtime, venue: str) -> None:
+def stop_auto(runtime, venue: str) -> dict:
     task = runtime.jobs.registered.get(f"auto:{venue}")
     if task is None or task.completed:
-        return
+        return {"ok": True, "msg": "自动模式已停止"}
     runtime.jobs.request_stop(task.id)
     state = runtime.jobs.state(venue).auto
     state.phase = "stopped"
     state.msg = "已手动停止"
+    return {"ok": True, "msg": state.msg}

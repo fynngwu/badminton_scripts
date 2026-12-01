@@ -149,14 +149,14 @@ class VidPool:
                 self.tuning.vid_max_age, self.queue.maxsize)
             return {"ok": True, "started": True, "count": self.count()}
 
-    async def stop(self):
+    async def stop(self) -> dict:
         if self._stopping:
-            return
+            return {"ok": True, "msg": "VID 池正在停止"}
         self._stopping = True
         try:
             async with self._lifecycle_lock:
                 if not self.running:
-                    return
+                    return {"ok": True, "msg": "VID 池已停止"}
                 self.runtime.jobs.vid_running = False
                 worker = self._worker_task
                 self._worker_task = None
@@ -166,6 +166,7 @@ class VidPool:
         finally:
             self._stopping = False
         log.info("VID 池已停止")
+        return {"ok": True, "msg": "VID 池已停止"}
 
     async def _run(self, size, stagger, interval_min, interval_max):
         tasks = [

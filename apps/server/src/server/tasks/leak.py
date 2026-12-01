@@ -305,9 +305,10 @@ def leak_state(jobs, tuning, venue: str) -> dict:
     }
 
 
-async def stop_leak(runtime, venue: str) -> None:
+async def stop_leak(runtime, venue: str) -> dict:
     task = runtime.jobs.registered.get(f"leak:{venue}")
     if task is None or task.completed:
-        return
+        return {"ok": True, "msg": "检漏已停止"}
     runtime.jobs.request_stop(task.id)
     runtime.jobs.state(venue).leak.msg = "已停止"
+    return {"ok": True, "msg": "检漏已停止"}

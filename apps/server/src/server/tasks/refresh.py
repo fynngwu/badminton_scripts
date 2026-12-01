@@ -106,5 +106,6 @@ class RefreshTaskManager:
                         RefreshPlan(venue, date), self.tuning))
         return {"ok": True, "total": len(pool)}
 
-    async def stop_refresh(self, venue: str) -> None:
+    async def stop_refresh(self, venue: str) -> dict:
         self.runtime.jobs.request_stop(f"refresh:{venue}")
+        return {"ok": True, "msg": "场地刷新已停止"}
