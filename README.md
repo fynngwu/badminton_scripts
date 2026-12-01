@@ -20,33 +20,33 @@
 
 ## Collector (Windows)
 
+Prerequisite: install and configure **Clash Verge Rev** yourself. The launcher does not install it.
+
 Double-click `start-collector.cmd` in the project root, or run it from a terminal:
 
 ```powershell
 .\start-collector.cmd
 ```
 
-It works on a fresh Windows 10/11 install and checks the real state of every step, so rerunning it skips whatever is already set up:
+The launcher checks the real state of each step, so repeated runs only do the work that is still missing:
 
-1. Installs uv, Python 3.11 and the workspace dependencies with uv.
-2. Creates `.collector\collector.toml` from `apps\collector\collector.example.toml` when it is missing; an existing file is kept.
-3. Installs Clash Verge Rev with winget when it is absent, then starts it once and waits for its profile directory to initialize. A new machine usually needs a subscription first: import it in Clash Verge, then choose `已配置，继续` when the script asks.
-4. Generates the mitmproxy CA when missing. Before trusting it the script explains what it does and asks for confirmation; the administrator prompt that follows is only for adding the CA to `LocalMachine\Root`. Decline and nothing is changed.
-5. Adds the reservation domain to the Clash Verge global script `profiles\Script.js`. An existing script is wrapped, never replaced, and its original content is backed up.
-6. Runs the Collector in the foreground. The Collector starts and stops mitmdump itself; press `Ctrl+C` to stop it.
+1. Requires Clash Verge Rev and stops with a clear message when it is absent.
+2. Installs uv into `%USERPROFILE%\.local\bin` with the official installer when needed, then adds that directory to the user PATH and to the current process PATH.
+3. Runs `uv python install 3.11` and `uv sync --package badminton-collector`, letting uv decide what to install or update.
+4. Frees the Collector ports (8080, 8765, 8766). Processes left over from this project are stopped; any other program holding one of these ports stops the launcher with its name and PID.
+5. Generates the mitmproxy CA into `%USERPROFILE%\.mitmproxy` when missing. The first time it is trusted, the launcher explains its purpose and asks for confirmation; only then does it request administrator rights and add the certificate to `LocalMachine\Root` with `certutil`.
+6. Injects the reservation proxy and rule into the Clash Verge global script `profiles\Script.js`. Existing proxy settings and script logic are preserved, the original file is backed up on first use, and Clash Verge restarts only when the script actually changed.
+7. Runs the Collector in the foreground. The Collector starts and stops mitmdump itself; press `Ctrl+C` to stop it.
 
-The first run needs administrator rights for step 4 only. Approving continues in a new elevated window, where the Collector also runs.
+The first run needs administrator rights for step 5 only. Approving continues in a new elevated window, where the Collector also runs.
 
-Options:
+To undo the Clash change, run:
 
-| Option | Effect |
-| --- | --- |
-| `-Check` | Print the current state and exit without installing, changing or starting anything. |
-| `-InstallCert` | Confirm the CA trust again after it was declined earlier. |
-| `-Resync` | Force `uv sync` even when dependencies look up to date. |
-| `-RestoreClash` | Restore the Clash global script exactly as it was before the first run and exit. |
+```powershell
+.\start-collector.cmd -RestoreClash
+```
 
-To undo the Clash change, run `.\start-collector.cmd -RestoreClash` and restart Clash Verge if it does not restart on its own. The original script stays in `.setup-state\clash\`. To remove the CA later, delete the `mitmproxy` entry whose thumbprint matches `.setup-state\ca_thumbprint.txt` from the Windows trusted root certificates.
+This restores the global script exactly as it was before the first run and restarts Clash Verge when needed. The original file is kept in `.setup-state\clash\`. To remove the CA later, delete the `mitmproxy` entry from the Windows trusted root certificates.
 
 ## Configuration
 
