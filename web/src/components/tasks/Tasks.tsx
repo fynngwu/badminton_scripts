@@ -162,11 +162,22 @@ export function Tasks({ app, venue, notify, onOpenSettings }: {
   )
 }
 
+/** 自动任务阶段的展示名称；critical 表示已取得最高优先级并独占调度。 */
+const AUTO_PHASE: Record<string, string> = {
+  init: '初始化', critical: '临界阶段', fetching_token: '获取 Token', ordering: '下单中',
+  waiting: '等待下单', done: '已结束', stopped: '已停止', idle: '未运行',
+}
+
 function AutoStatus({ auto }: { auto: AutoState }) {
+  const critical = auto.phase === 'critical'
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <Chip tone={auto.running ? 'success' : 'default'}>{auto.running ? auto.phase : '未运行'}</Chip>
-      <Dot tone={auto.running ? 'success' : 'default'}>{auto.msg || '等待启动'}</Dot>
+      <Chip tone={!auto.running ? 'default' : critical ? 'warning' : 'success'}>
+        {auto.running ? (AUTO_PHASE[auto.phase] || auto.phase) : '未运行'}
+      </Chip>
+      <Dot tone={!auto.running ? 'default' : critical ? 'warning' : 'success'}>
+        {auto.msg || '等待启动'}
+      </Dot>
     </div>
   )
 }

@@ -28,6 +28,7 @@ class RefreshTask(Task):
 
     def update_priority(self) -> None:
         self.priority = self.PRIORITY if time.monotonic() >= self._next_action else 0
+        self.normal_priority = self.priority
 
     def run(self) -> None:
         label = f"刷新 {self.runtime.venue_label(self.plan.venue)}"

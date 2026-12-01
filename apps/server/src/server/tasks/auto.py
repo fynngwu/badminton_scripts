@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from server.structures.job import AutoPlan, Task
 from server.utils.timefmt import format_stamp
@@ -28,10 +28,16 @@ async def sleep_until(target: datetime) -> None:
 
 
 class AutoTask(Task):
-    ORDER_WINDOW = 0.2
-    ORDER_PRIORITY = 110
-    TOKEN_PRIORITY = 90
-    VID_PRIORITY = 85
+    """全自动任务：优先级只由时间决定，执行阶段由 run() 按到期顺序推进。
+
+        开放时刻前 CRITICAL_LEAD 秒起进入临界阶段，取得最高优先级并独占调度权：
+        期间即使没有可启动的 Operation 也保持最高优先级，其他任务不会获得执行权。
+    """
+
+    ORDER_LEAD = 0.2
+    CRITICAL_LEAD = 120.0
+    CRITICAL_PRIORITY = 110
+    NORMAL_PRIORITY = 20
 
     def __init__(self, runtime, booking, tuning,
                  fetch_token, start_vid_pool, venue: str):
@@ -46,45 +52,80 @@ class AutoTask(Task):
         plan = self.state.plan
         assert plan is not None
         self.plan: AutoPlan = plan
+        self.trigger_at = plan.trigger_at
         self.trigger_dt = parse_hms(plan.trigger_at)
         self.vid_lead = max(1, int(tuning.vid_pool_lead_sec))
         self.token_lead = max(0, int(tuning.token_refresh_lead_sec))
         self._token_attempted = False
         self._vid_attempted = False
 
+    @property
+    def critical_start(self) -> datetime:
+        return self.trigger_dt - timedelta(seconds=self.CRITICAL_LEAD)
+
     def update_priority(self) -> None:
-        remain = (self.trigger_dt - datetime.now()).total_seconds()
-        self.priority = 0
-        if remain <= 0:
-            self.state.phase = "done"
-            self.state.msg = "自动模式: 错过触发时刻，本次取消"
-            log.warning("%s %s（迟到 %.0fms）", self.tag, self.state.msg, -remain * 1000)
-            self.finish()
-        elif remain <= self.ORDER_WINDOW:
-            self.priority = self.ORDER_PRIORITY
-        elif self.token_lead and not self._token_attempted and remain <= self.token_lead:
-            self.priority = self.TOKEN_PRIORITY
-        elif not self._vid_attempted and not self.runtime.jobs.vid_running \
-                and remain <= self.vid_lead:
-            self.priority = self.VID_PRIORITY
+        self.normal_priority = self.NORMAL_PRIORITY
+        now = datetime.now()
+        if self.completed or self.stop_requested:
+            self.priority = 0
+        elif now >= self.critical_start:
+            self.priority = self.CRITICAL_PRIORITY
+            if now < self.trigger_dt:
+                self.state.msg = (f"临界阶段：{self.critical_start.strftime('%H:%M:%S')}"
+                                  f"–{self.trigger_at} 独占调度")
+        else:
+            self.priority = self.NORMAL_PRIORITY
+            self.state.msg = (f"等待临界阶段（{self.critical_start.strftime('%H:%M:%S')} 起），"
+                              f"触发时刻 {self.trigger_at}")
 
     def run(self) -> None:
-        self.update_priority()
-        if self.priority == 0:
+        now = datetime.now()
+        if now >= self.trigger_dt:
+            # 到达触发时刻才获得执行机会：本次取消，不补单。
+            self.state.phase = "done"
+            self.state.msg = "自动模式: 错过触发时刻，本次取消"
+            log.warning("%s %s（迟到 %.0fms）", self.tag, self.state.msg,
+                        (now - self.trigger_dt).total_seconds() * 1000)
+            self.finish()
             return
-        if self.priority == self.TOKEN_PRIORITY:
-            self._token_attempted = True
-            self.runtime.jobs.start_operation(self.id, self._fetch_token(), "自动获取 Token")
-        elif self.priority == self.VID_PRIORITY:
-            self._vid_attempted = True
-            self.runtime.jobs.start_operation(self.id, self._start_vid_pool(), "启动 VID 池")
-        else:
+        if self._token_due(now):
+            if self._start_operation(self._fetch_token(), "自动获取 Token"):
+                self._token_attempted = True
+        elif self._vid_due(now):
+            if self._start_operation(self._start_vid_pool(), "启动 VID 池"):
+                self._vid_attempted = True
+        elif now >= self.trigger_dt - timedelta(seconds=self.ORDER_LEAD):
             self.state.phase = "waiting"
             self.state.msg = f"等待下单（{self.trigger_dt.strftime('%H:%M:%S.%f')[:-3]}）"
             log.info("%s 自动模式: %s（目标 %s %s-%s）", self.tag, self.state.msg,
                      self.plan.court_name, self.plan.target.start, self.plan.target.end)
-            self.runtime.jobs.start_operation(
-                self.id, self._order(), f"自动预约 {self.venue} {self.plan.court_name}")
+            self._start_operation(
+                self._order(), f"自动预约 {self.venue} {self.plan.court_name}")
+        else:
+            # 临界阶段但尚未到任何操作时刻：保持最高优先级，等待下一调度周期。
+            self.state.phase = "critical"
+            self.state.msg = f"临界阶段：{self.critical_start.strftime('%H:%M:%S')} 起独占调度"
+
+    def _start_operation(self, coroutine, label: str) -> bool:
+        """启动阶段 Operation；Operation 仍被占用时本周期跳过，下个周期再试。"""
+        try:
+            self.runtime.jobs.start_operation(self.id, coroutine, label)
+        except RuntimeError as exc:
+            log.debug("%s 暂不启动 %s：%s", self.tag, label, exc)
+            return False
+        return True
+
+    def _token_due(self, now: datetime) -> bool:
+        if self._token_attempted or not self.token_lead:
+            return False
+        due = self.trigger_dt - timedelta(seconds=self.token_lead)
+        return now >= due and now < self.trigger_dt - timedelta(seconds=self.ORDER_LEAD)
+
+    def _vid_due(self, now: datetime) -> bool:
+        if self._vid_attempted or self.runtime.jobs.vid_running:
+            return False
+        due = self.trigger_dt - timedelta(seconds=self.vid_lead)
+        return now >= due and now < self.trigger_dt - timedelta(seconds=self.ORDER_LEAD)
 
     async def _fetch_token(self) -> dict:
         if self.stop_requested:
@@ -172,7 +213,8 @@ class AutoTask(Task):
         return {**result, "entry": entry}
 
     def on_result(self, result: dict) -> None:
-        if self.stop_requested or self.completed or result.get("kind") in ("token", "vid"):
+        # 下单 Operation 在交接前已经把任务标记为完成；这里只处理异常终止。
+        if self.completed or self.stop_requested or result.get("kind") in ("token", "vid"):
             return
         msg = result.get("msg") or "Operation 异常"
         self.state.phase = "done"
@@ -202,8 +244,10 @@ def start_auto(runtime, booking, tuning, fetch_token, start_vid_pool, venue: str
         venue=venue, venue_name=gym.name, target=target,
         date=runtime.target_date(venue),
         trigger_at=auto.trigger_at, court_no=court.no, court_name=court.name)
-    runtime.jobs.register(AutoTask(
-        runtime, booking, tuning, fetch_token, start_vid_pool, venue))
+    task = AutoTask(runtime, booking, tuning, fetch_token, start_vid_pool, venue)
+    # 注册即确定优先级：临界阶段内启动的任务直接取得调度权。
+    task.update_priority()
+    runtime.jobs.register(task)
     return {"ok": True}
 
 

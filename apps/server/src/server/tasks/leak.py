@@ -86,6 +86,7 @@ class LeakTask(Task):
 
     def update_priority(self) -> None:
         self.priority = 0
+        self.normal_priority = 0
         # 场馆被删除或不再支持检漏：结束登记，与停止语义一致。
         if not self._supported():
             self.state.msg = "场馆已不支持检漏，检漏已停止"
@@ -97,7 +98,7 @@ class LeakTask(Task):
             return
         if time.monotonic() >= self._next_check:
             if self._dates(datetime.now()):
-                self.priority = self.PRIORITY
+                self.priority = self.normal_priority = self.PRIORITY
             else:
                 self._wait()
                 self.state.msg = "等待目标日期"

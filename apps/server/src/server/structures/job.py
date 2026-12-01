@@ -114,6 +114,8 @@ class Task:
     def __init__(self, task_id: str, priority: int = 0):
         self.id = task_id
         self.priority = priority
+        # 非临界阶段的优先级；与 priority 不同即表示任务处于临界阶段。
+        self.normal_priority = priority
         self.stop_requested = False
         self.completed = False
 
@@ -123,6 +125,7 @@ class Task:
         self.priority = 0
 
     def update_priority(self) -> None:
+        """每个调度周期计算一次优先级；normal_priority 由实现自行更新。"""
         return None
 
     def run(self) -> None:

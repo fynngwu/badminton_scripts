@@ -45,7 +45,7 @@ class Jobs:
             self.unregister(task.id)
         self.registered[task.id] = task
         self._last_priority[task.id] = task.priority
-        log.info("任务注册: %s", task.id)
+        log.info("任务注册: %s（优先级 %d）", task.id, task.priority)
 
     def unregister(self, task_id: str) -> None:
         if task_id not in self.registered:
@@ -66,6 +66,7 @@ class Jobs:
         log.info("任务停止请求: %s", task_id)
 
     def start_operation(self, owner: str, coroutine, label: str = "") -> None:
+        """启动属于 owner 的 Operation；优先级由任务的 update_priority 计算，这里不改动。"""
         if self.operation.occupied:
             coroutine.close()
             raise RuntimeError("Operation 尚未完成交接")
@@ -73,11 +74,14 @@ class Jobs:
         self.operation.owner = owner
         self.operation.label = label
         self.operation.worker = worker
-        self.registered[owner].priority = 0
         log.info("Operation 开始: %s | %s", owner, label)
 
     def _collect_operation(self) -> None:
-        """调度器独占的 Operation 回收点：收集结果 → 交接 → 清理 → 注销。"""
+        """调度器独占的 Operation 回收点：收集结果 → 交接 → 清理。
+
+            释放执行权后由同一 tick 的优先级计算重新选择任务；任务能否结束
+            只由它自己（finish）决定。
+        """
         operation = self.operation
         if operation.owner is None or operation.worker is None:
             return
