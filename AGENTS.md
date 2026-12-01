@@ -39,3 +39,10 @@
 - 验证范围与实际改动对应，优先通过真实运行、接口结果和日志确认行为。
 - 完成声明以实际证据为依据。
 - 持久化测试由用户批准后添加。
+
+## 文档
+
+- README.md 是英文、最小化的部署指南，只讲安装、配置、启动与连通性检查，并提供可在 Ubuntu Server、Windows Server、Windows Collector 上直接执行的命令。
+- README.md 固定结构：`# Badminton Scripts`、`## Requirements`、`## Server (Linux)`、`## Server (Windows)`、`## Collector (Windows)`、`## Configuration`、`## Connectivity Check`。
+- README.md 及各部署包内的 README 不出现具体场馆名称（含英文名与音译）、大学名称、预约平台网址、真实场馆信息或具体预约策略；配置示例一律使用 `YOUR_*`、`SERVER_HOST` 等通用占位值。
+- 部署包内的 README 与配置文件模板遵守同样的要求。

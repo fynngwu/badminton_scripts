@@ -1,7 +1,6 @@
-# 场馆预约助手 —— 唯一权威配置（多场馆）
-# 修改保存后，后端 1s 内自动重载并广播到所有客户端。
-# token 只在内存中持有：由采集端捕获上报，也可以通过页面手工粘贴。
-# 只支持多场馆结构；旧版单场馆配置不再自动迁移。
+# Booking server configuration. Copy to data/config.toml and fill in your own values.
+# The server reloads this file within about one second of saving.
+# Tokens are held in memory only: the collector reports them, or you paste one in the web UI.
 
 [user]
 id = "YOUR_USER_ID"
@@ -10,64 +9,39 @@ name = "YOUR_NAME"
 tel = "YOUR_PHONE"
 
 [order]
-# token 由两个场馆共享（同一个登录会话）
 token = ""
 
-# ═══════════════════════════════════════════════════════════════
-# 场馆：[venues.<key>] 的 key 只能是 badminton 或 tennis
-# 两个场馆的场景地状态、预约偏好、自动模式、场地刷新互相独立；
-# 登录会话、验证码、订单协调与请求限流由所有场馆共享。
-# ═══════════════════════════════════════════════════════════════
+# One block per venue. The keys are fixed: badminton and tennis. Each venue has its own
+# courts, preferences and tasks; the login session and order coordination are shared.
+# offset_days: 0 = today, 1 = tomorrow, 2 = the day after.
+# [auto] is written back by the web UI; court_no must be one of the keys under [courts].
 
 [venues.badminton]
-id = "1297443858304540673"
-name = "润杨羽毛球馆"
-offset_days = 1          # 0=今天  1=明天  2=后天
+id = "YOUR_VENUE_ID"
+name = "YOUR_VENUE_NAME"
+offset_days = 1
 
 [venues.badminton.auto]
-# 前端修改后写回本段，多设备共享；court_no 只能是一个已在 [courts] 中配置的场地号
-slot_start = "16:00"
-slot_end = "18:00"
-save_order_at = "20:00:06"
-court_no = "8"
-daily_restart = true     # 跨天后自动启动本场馆的全自动
+slot_start = "HH:MM"
+slot_end = "HH:MM"
+save_order_at = "HH:MM:SS"
+court_no = "COURT_NUMBER"
+daily_restart = false
 
 [venues.badminton.courts]
-1  = "1298272433186332673"
-2  = "1298272520994086913"
-3  = "1298272615009411073"
-4  = "1298272709167341570"
-5  = "1298272791098875905"
-6  = "1298273087183183874"
-7  = "1298273175146127362"
-8  = "1298273265650819073"
-9  = "1298273399927267330"
-10 = "1298273500317933570"
+COURT_NUMBER = "YOUR_COURT_ID"
 
 [venues.tennis]
-id = "1297442093383360513"
-name = "欣园网球场"
+id = "YOUR_OTHER_VENUE_ID"
+name = "YOUR_OTHER_VENUE_NAME"
 offset_days = 1
 
 [venues.tennis.auto]
-# 初始不选目标场地：court_no 留空时必须先在界面上选择场地，自动模式才会启动
-slot_start = "13:00"
-slot_end = "14:30"
-save_order_at = "20:00:06"
-daily_restart = false    # 跨天后不自动启动本场馆的全自动
+slot_start = "HH:MM"
+slot_end = "HH:MM"
+save_order_at = "HH:MM:SS"
+court_no = "COURT_NUMBER"
+daily_restart = false
 
 [venues.tennis.courts]
-# 场地编号是字符串：1–7 为标准场，A/B 为练习场（显示名称为「练习场A场」）。
-1 = "1298266458362535938"
-2 = "1298266633873186817"
-3 = "1298266739389292545"
-4 = "1298266889507627010"
-5 = "1298267016767004674"
-6 = "1298267145322422273"
-7 = "1298267247285952514"
-A = "1298267438957256705"
-B = "1298267438957256706"
-
-[device]
-# 采集端经 Tailscale 私有网络连接主服务。主服务不校验设备身份，
-# 同一时刻只接受一个采集端连接；设备名由采集端自己上报，仅用于展示。
+COURT_NUMBER = "YOUR_OTHER_COURT_ID"

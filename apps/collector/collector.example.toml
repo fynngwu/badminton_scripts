@@ -1,5 +1,5 @@
-# 采集端配置：只影响本机的 mitmproxy 与本地投递通道。
-# 采集端不读主服务的 config.toml，也不保存任何凭证。
+# Collector configuration. Copy to data/collector.toml.
+# Affects only this machine's proxy and local delivery channel; no credentials are stored here.
 
 [mitm]
 host = "127.0.0.1"
@@ -7,8 +7,7 @@ port = 8080
 inbox_port = 8765
 
 [device]
-# 主服务 WebSocket 地址。主服务与页面共用同一个监听端口。
-# 网络层由 Tailscale 提供加密与设备访问控制：server 填主服务的 Tailscale 地址。
-server = ""
-# 屏幕与日志中显示的设备名，由采集端自己决定。
-name = "windows-collector"
+# Address of the server, reached over the private network. The collector appends /api/device/ws.
+server = "SERVER_HOST:8000"
+# Name shown in logs and in the web UI.
+name = "YOUR_DEVICE_NAME"
