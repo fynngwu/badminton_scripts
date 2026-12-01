@@ -151,6 +151,8 @@ async def run(settings: Settings, mitm: bool = True) -> None:
     connection = CollectorConnection(
         lambda timeout: refresh_credential(inbox, worker, timeout),
         lambda: inbox.credential)
+    # 凭证一更新就主动加入发送队列，不等待主服务再发消息。
+    inbox.on_update = connection.on_credential
     try:
         if mitm:
             if not await proxy.ensure():

@@ -54,15 +54,16 @@ class CollectorConnection:
                 return
             log.info("[device] 主服务已连接：%s", peer)
             # 每次连接（含断线重连）都先同步当前缓存凭证，不依赖上一次会话的上报状态。
-            self._reported = None
-            await self._report(connection)
+            self.on_credential(self.cached())
             await self._receive_loop(connection)
         except ConnectionClosed as exc:
             log.info("[device] 主服务连接已断开：%s", exc)
         except (OSError, TimeoutError) as exc:
             log.warning("[device] 设备通道异常：%s", exc)
         finally:
+            # 会话结束：丢弃未发送内容与上报状态，重连后重新同步缓存凭证。
             self._outbox.clear()
+            self._reported = None
             log.info("[device] 主服务已离线：%s", peer)
 
     async def _handshake(self, connection: ServerConnection) -> bool:
@@ -85,30 +86,37 @@ class CollectorConnection:
     async def _receive_loop(self, connection: ServerConnection) -> None:
         """接收主服务消息；发送队列由同一个循环按顺序发出。"""
         receiver = asyncio.create_task(connection.recv())
-        sender = asyncio.create_task(self._outbox_ready.wait())
+        sender = asyncio.create_task(self._next_wakeup())
         try:
             while True:
                 done, _ = await asyncio.wait({receiver, sender},
                                              return_when=asyncio.FIRST_COMPLETED)
-                if sender in done and self._outbox:
-                    sender = asyncio.create_task(self._outbox_ready.wait())
-                    try:
-                        await self._flush(connection)
-                    except Exception as exc:
-                        # 连接已不可用：关闭并结束本次会话。
-                        log.warning("[device] 发送失败：%s", exc)
-                        await connection.close()
-                        return
+                if sender in done:
+                    sender = asyncio.create_task(self._next_wakeup())
+                    if self._outbox:
+                        try:
+                            await self._flush(connection)
+                        except Exception as exc:
+                            # 连接已不可用：关闭并结束本次会话。
+                            log.warning("[device] 发送失败：%s", exc)
+                            await connection.close()
+                            return
                 if receiver in done:
                     raw = receiver.result()
                     receiver = asyncio.create_task(connection.recv())
                     self._dispatch(raw)
-                    # 初始化或其他时机捕获的凭证：立即上报；刷新任务自己上报。
-                    await self._report(connection)
         finally:
             for task in (receiver, sender):
                 task.cancel()
             await asyncio.gather(receiver, sender, return_exceptions=True)
+
+    async def _next_wakeup(self) -> None:
+        """等待下一条待发消息；有超时上限，漏掉一次唤醒也会重新检查队列。"""
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT):
+                await self._outbox_ready.wait()
+        except TimeoutError:
+            pass
 
     def _dispatch(self, raw: str) -> None:
         try:
@@ -158,9 +166,7 @@ class CollectorConnection:
         except Exception:
             log.exception("[device] 刷新任务异常")
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        if credential is not None and credential != self._reported:
-            self._post(credential_report(credential))
-            self._reported = credential
+        self.on_credential(credential)
         reason = "" if credential is not None else "未捕获新凭证"
         # 合并进来的请求与本次刷新共用同一个结果，各自收到一次。
         for pending_id in [request_id, *self._followers]:
@@ -169,13 +175,16 @@ class CollectorConnection:
         log.info("[device] 刷新请求 %s 结束：%s（%dms）", request_id,
                  "已捕获新凭证" if credential is not None else "未捕获新凭证", elapsed_ms)
 
-    async def _report(self, connection: ServerConnection) -> None:
-        current = self.cached()
-        if current is None or current == self._reported:
+    def on_credential(self, credential: Credential | None) -> None:
+        """唯一的上报入口：新凭证直接加入发送队列，由接收循环按顺序发出。
+
+            初始化、Token 刷新、断线重连后的缓存凭证都走这里；同一凭证只发一次。
+        """
+        if credential is None or credential == self._reported:
             return
-        self._reported = current
-        await self._send(connection, credential_report(current))
-        log.info("[device] 已上报凭证 @ %s", current.issued_at)
+        self._reported = credential
+        self._post(credential_report(credential))
+        log.info("[device] 已提交凭证上报 @ %s", credential.issued_at)
 
     @staticmethod
     async def _send(connection: ServerConnection, envelope: Envelope) -> None:

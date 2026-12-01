@@ -8,9 +8,7 @@ token = ""
 
 [device]
 # The Collector (Windows) listens on this fixed Tailscale address; the Server
-# dials it. ip: the Collector's tailnet address. data_dir: the Collector's data
-# directory on that machine, used only for the hint shown in the UI.
-# Leave both empty to disable the device channel (automatic Token fetch).
+# dials it. host: the Collector's tailnet address. Leave empty to disable the
+# device channel (automatic Token fetch).
 host = ""
 port = 8766
-data_dir = ""

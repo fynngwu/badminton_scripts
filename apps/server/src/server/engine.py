@@ -606,14 +606,23 @@ class Engine:
             await asyncio.sleep(1)
 
     def _publish_credential(self) -> None:
-        """采集端上报新凭证后的同步通知：只更新内存中的 token。"""
+        """采集端上报新凭证后的同步通知：先更新内存中的 token。
+
+            只有首次收到完整凭证且还没有完整业务配置时才触发配置初始化；
+            同一账号后续更新 Token 只更新内存凭证。初始化在 Engine 的配置任务里执行，
+            不在采集端消息接收循环里同步完成。
+        """
         self.runtime.token = self.credentials.token
+        if not self.sync_required() or self._config_task is not None:
+            return
+        self._sync_requested = True
+        self._config_task = asyncio.create_task(self._sync_loop(), name="config-sync")
 
     # ── token ───────────────────────────────────────────────
     async def fetch_token(self, *, only_if_idle: bool = False) -> RefreshOutcome:
         """请求一次平台 Token 刷新；重试由调用方按需要再次发起。"""
         if not self.link.config.configured:
-            return {"ok": False, "msg": "config.toml 未配置采集端（[device] host / data_dir）"}
+            return {"ok": False, "msg": "config.toml 未配置采集端（[device] host）"}
         if only_if_idle and self._token_fetch_lock.locked():
             return {"ok": False, "msg": REFRESH_BUSY}
         async with self._token_fetch_lock:
@@ -669,7 +678,10 @@ class Engine:
                 return outcome
 
     async def sync_config(self) -> dict:
-        """用完整凭证查询场馆与场地，生成 config.toml，然后重新加载并广播配置。"""
+        """唯一的配置同步入口：用完整凭证查询场馆与场地，生成 config.toml 并重新加载。
+
+            首次初始化与用户主动同步都调用它；同一账号刷新 Token 不触发同步。
+        """
         credential = self.credentials.credential
         if credential is None:
             self._last_sync = {"ok": False, "msg": "尚未取得完整凭证：请先自动获取 Token"}
@@ -679,7 +691,7 @@ class Engine:
         try:
             await self.runtime.bus.publish("config.updated", self.public_config())
             await self.runtime.bus.publish("system.updated", self._system())
-            outcome = await self._sync_config(credential)
+            outcome = await self._collect_config(credential)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -693,7 +705,7 @@ class Engine:
         await self.runtime.bus.publish("system.updated", self._system())
         return outcome
 
-    async def _sync_config(self, credential: Credential) -> dict:
+    async def _collect_config(self, credential: Credential) -> dict:
         user_id = credential.user.id
         if self.runtime.venues and self.runtime.config.user.id != user_id:
             # 身份已经变化：先停掉旧账号的任务，避免旧场馆继续预约。正在下单的

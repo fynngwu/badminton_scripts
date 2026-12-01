@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import socket
@@ -18,6 +19,9 @@ from server.structures.common import ReservationTarget
 from server.structures.config import AutoConfig, Config, User
 from server.structures.state import Runtime
 from server.structures.venue import Court, Venue
+
+
+log = logging.getLogger("court")
 
 
 DEFAULT_SLOTS = {"badminton": ("19:30", "21:30"), "tennis": ("13:00", "14:30")}
@@ -72,11 +76,14 @@ def _auto(key: str, raw: dict | None, courts: dict[str, Court],
 
 @dataclass(frozen=True)
 class DeviceConfig:
-    """采集端（Windows）的固定 Tailscale 地址；主服务主动连接它。"""
+    """采集端（Windows）的固定 Tailscale 地址；主服务主动连接它。
+
+        只保存建立连接所需的信息：采集端的数据目录属于 Windows 本机，
+        主服务既不能访问也不需要知道。
+    """
 
     host: str = ""
     port: int = DEFAULT_DEVICE_PORT
-    data_dir: str = ""
 
     @property
     def url(self) -> str:
@@ -90,14 +97,13 @@ class DeviceConfig:
 def parse_device(raw: dict | None) -> DeviceConfig:
     raw = raw if isinstance(raw, dict) else {}
     host = str(raw.get("host") or "").strip()
-    data_dir = str(raw.get("data_dir") or "").strip()
     try:
         port = int(raw.get("port") or DEFAULT_DEVICE_PORT)
     except (TypeError, ValueError):
         raise ValueError(f"[device] port 不是整数：{raw.get('port')!r}") from None
     # 任何字段都无法正确使用时直接报错，不要等首次获取 Token 才发现配置错误。
-    if bool(host) != bool(data_dir):
-        raise ValueError("[device] host 与 data_dir 必须同时填写")
+    if raw.get("data_dir"):
+        log.warning("[device] data_dir 已不再使用，可以删除；主服务只需要 host 与 port")
     if host:
         if not 1 <= port <= 65535:
             raise ValueError(f"[device] port 超出范围：{port}")
@@ -105,9 +111,7 @@ def parse_device(raw: dict | None) -> DeviceConfig:
             socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
         except OSError:
             raise ValueError(f"[device] host 不是有效的 IPv4 地址或主机名：{host!r}") from None
-        if not Path(data_dir).expanduser().is_absolute():
-            raise ValueError(f"[device] data_dir 必须是绝对路径：{data_dir!r}")
-    return DeviceConfig(host, port, data_dir)
+    return DeviceConfig(host, port)
 
 
 def validate_config(data: dict) -> None:

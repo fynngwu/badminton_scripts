@@ -174,19 +174,15 @@ def _render_auto(existing: dict, key: str) -> list[str]:
 
 
 def _render_device(device) -> list[str]:
-    """[device] 原样保留：host / port / data_dir 由用户维护。"""
+    """[device] 原样保留：host / port 由用户维护。"""
     if not isinstance(device, dict):
         return []
     host = str(device.get("host") or "")
-    data_dir = str(device.get("data_dir") or "")
-    if not host and not data_dir:
+    if not host:
         return []
     port = device.get("port")
     port = settings.DEFAULT_DEVICE_PORT if port is None else int(port)
-    return ["", "[device]",
-            f"host = {quote(host)}",
-            f"port = {port}",
-            f"data_dir = {quote(data_dir)}"]
+    return ["", "[device]", f"host = {quote(host)}", f"port = {port}"]
 
 
 def render_config(

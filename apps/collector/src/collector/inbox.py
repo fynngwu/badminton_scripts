@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
 
@@ -67,6 +68,8 @@ class CredentialInbox:
     def __init__(self, host: str, port: int) -> None:
         self.credential: Credential | None = None
         self.waiter: asyncio.Future[Credential] | None = None
+        # 凭证更新回调：由连接层设置，把新凭证直接加入发送队列主动上报。
+        self.on_update: Callable[[Credential], None] | None = None
         self._loop = asyncio.get_running_loop()
         self._stopping = Event()
         self._server = ThreadingHTTPServer((host, port), _Handler)
@@ -100,6 +103,8 @@ class CredentialInbox:
         log.info("[TOKEN] 已更新凭证 @ %s", credential.issued_at)
         if self.waiter is not None and not self.waiter.done():
             self.waiter.set_result(credential)
+        if self.on_update is not None:
+            self.on_update(credential)
 
     def stop(self) -> None:
         if self._stopping.is_set():

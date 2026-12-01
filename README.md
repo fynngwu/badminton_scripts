@@ -30,7 +30,7 @@ Options: `-Check` (report state only), `-InstallCert`, `-ConfigureClash`, `-Rest
 
 ## Configuration
 
-The Server starts without a configuration file. Launch it once, set `[device] host` to the Collector's tailnet address and `[device] data_dir` to the Collector's data directory on that machine in `.\config.toml` or `./config.toml`, then restart.
+The Server starts without a configuration file. Launch it once, set `[device] host` to the Collector's tailnet address in `.\config.toml` or `./config.toml`, then restart.
 
 Account details, venues and courts are never typed by hand. Open the Server page, click `自动获取 Token`, and the Server asks the signed-in account for its venues and courts and writes the complete `config.toml`. Existing `[device]`, `offset_days` and `[venues.*.auto]` values are kept. `同步配置` regenerates it; a failed sync keeps the previous file and shows the reason in the log and the page.
 

@@ -123,7 +123,7 @@ class CollectorLink:
     # ── outbound connection ────────────────────────────────
     async def run(self) -> None:
         if not self.config.configured:
-            log.warning("[设备] config.toml 未配置 [device] host/data_dir，自动获取 Token 不可用")
+            log.warning("[设备] config.toml 未配置 [device] host，自动获取 Token 不可用")
             return
         log.info("[设备] 主服务主动连接采集端：%s", self.config.url)
         while True:
@@ -179,10 +179,9 @@ class CollectorLink:
                 if pending is None:
                     await self.publish_state()
                 else:
+                    # 断线时结束在途刷新，_pending 必须清除，下一次刷新才能重新发起。
                     outcome: RefreshOutcome = {"ok": False, "msg": DISCONNECTED}
-                    if not pending.outcome.done():
-                        pending.outcome.set_result(outcome)
-                    elif not pending.outcome.cancelled():
+                    if pending.outcome.done() and not pending.outcome.cancelled():
                         outcome = pending.outcome.result()
                     await self._finish_refresh(pending, outcome)
                 log.info("[设备] 采集端连接已断开：%s", self.config.url)
@@ -218,14 +217,19 @@ class CollectorLink:
                 reason = payload.get("reason")
                 outcome = {"ok": False, "msg": reason if isinstance(reason, str) and reason
                            else "刷新失败，采集端未捕获新凭证"}
-            pending.outcome.set_result(outcome)
+            await self._finish_refresh(pending, outcome)
         else:
             log.warning("[设备] 采集端发来主服务不处理的消息：%s", envelope.type)
 
     async def _finish_refresh(self, pending: PendingRefresh, outcome: RefreshOutcome) -> None:
-        if self._pending is not pending:
-            return
-        self._pending = None
+        """结束一次刷新：清除在途请求、结束 Future、记录结果并广播状态。
+
+            结果、超时、发送失败与断线都走这里，任何情况下 _pending 都不会残留。
+        """
+        if not pending.outcome.done():
+            pending.outcome.set_result(outcome)
+        if self._pending is pending:
+            self._pending = None
         self._last_refresh = outcome
         elapsed = (time.monotonic() - pending.started) * 1000
         log.log(logging.INFO if outcome["ok"] else logging.WARNING,
@@ -236,6 +240,10 @@ class CollectorLink:
         """请求一次窗口刷新；已有刷新在等待时返回同一个结果。"""
         timeout = self.default_timeout if timeout is None else timeout
         pending = self._pending
+        if pending is not None and pending.outcome.done():
+            # 上一次刷新已结束但未清理：先收尾，避免下一次调用拿到旧结果。
+            await self._finish_refresh(pending, pending.outcome.result())
+            pending = None
         if pending is None:
             connection = self._connection
             if connection is None:
@@ -243,16 +251,23 @@ class CollectorLink:
             pending = PendingRefresh(uuid4().hex, asyncio.get_running_loop().create_future(),
                                      time.monotonic(), timeout=timeout)
             self._pending = pending
+            await self.publish_state()
+            log.info("[设备] 请求采集端刷新（%s，最多等待 %.1fs）", pending.request_id, timeout)
             try:
-                await self.publish_state()
-                log.info("[设备] 请求采集端刷新（%s，最多等待 %.1fs）", pending.request_id, timeout)
-                async with asyncio.timeout(timeout + WINDOW_REFRESH_BUDGET_SEC + 5.0):
-                    await self._send(connection,
-                                     refresh_request(pending.request_id, timeout))
+                await self._send(connection, refresh_request(pending.request_id, timeout))
             except TimeoutError:
                 await self._finish_refresh(pending, {"ok": False, "msg": "采集端刷新超时"})
-            except ConnectionClosed:
-                await self._finish_refresh(pending, {"ok": False, "msg": DISCONNECTED})
+            except (ConnectionClosed, OSError) as exc:
+                await self._finish_refresh(pending, {"ok": False, "msg": f"{DISCONNECTED}（{exc}）"})
         else:
             log.info("[设备] 刷新请求与 %s 合并", pending.request_id)
-        return await pending.outcome
+        # 超时覆盖整个等待响应的过程：采集端窗口操作与等待新 Token 都在这个预算内。
+        try:
+            async with asyncio.timeout(timeout + WINDOW_REFRESH_BUDGET_SEC + 5.0):
+                return await asyncio.shield(pending.outcome)
+        except TimeoutError:
+            await self._finish_refresh(pending, {"ok": False, "msg": "采集端刷新超时"})
+            return {"ok": False, "msg": "采集端刷新超时"}
+        finally:
+            if self._pending is pending and pending.outcome.done():
+                await self._finish_refresh(pending, pending.outcome.result())
