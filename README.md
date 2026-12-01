@@ -20,13 +20,33 @@
 
 ## Collector (Windows)
 
+Double-click `start-collector.cmd` in the project root, or run it from a terminal:
+
 ```powershell
-start-collector.cmd
+.\start-collector.cmd
 ```
 
-First run installs dependencies, creates `.collector\collector.toml`, generates the mitmproxy CA and adds the reservation domain to the Clash Verge global script. The first launch asks for administrator rights once to trust the CA; rerun the script after it.
+It works on a fresh Windows 10/11 install and checks the real state of every step, so rerunning it skips whatever is already set up:
 
-Options: `-Check` (report state only), `-InstallCert`, `-ConfigureClash`, `-RestartClash`, `-Resync`.
+1. Installs uv, Python 3.11 and the workspace dependencies with uv.
+2. Creates `.collector\collector.toml` from `apps\collector\collector.example.toml` when it is missing; an existing file is kept.
+3. Installs Clash Verge Rev with winget when it is absent, then starts it once and waits for its profile directory to initialize. A new machine usually needs a subscription first: import it in Clash Verge, then choose `已配置，继续` when the script asks.
+4. Generates the mitmproxy CA when missing. Before trusting it the script explains what it does and asks for confirmation; the administrator prompt that follows is only for adding the CA to `LocalMachine\Root`. Decline and nothing is changed.
+5. Adds the reservation domain to the Clash Verge global script `profiles\Script.js`. An existing script is wrapped, never replaced, and its original content is backed up.
+6. Runs the Collector in the foreground. The Collector starts and stops mitmdump itself; press `Ctrl+C` to stop it.
+
+The first run needs administrator rights for step 4 only. Approving continues in a new elevated window, where the Collector also runs.
+
+Options:
+
+| Option | Effect |
+| --- | --- |
+| `-Check` | Print the current state and exit without installing, changing or starting anything. |
+| `-InstallCert` | Confirm the CA trust again after it was declined earlier. |
+| `-Resync` | Force `uv sync` even when dependencies look up to date. |
+| `-RestoreClash` | Restore the Clash global script exactly as it was before the first run and exit. |
+
+To undo the Clash change, run `.\start-collector.cmd -RestoreClash` and restart Clash Verge if it does not restart on its own. The original script stays in `.setup-state\clash\`. To remove the CA later, delete the `mitmproxy` entry whose thumbprint matches `.setup-state\ca_thumbprint.txt` from the Windows trusted root certificates.
 
 ## Configuration
 
