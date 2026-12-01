@@ -11,7 +11,8 @@ class OrdersTask(Task):
     PRIORITY = 70
 
     def __init__(self, runtime, booking, task_id: str, action: str, kwargs: dict):
-        super().__init__(task_id, self.PRIORITY)
+        name = "刷新订单" if action == "refresh" else "取消订单"
+        super().__init__(task_id, name, self.PRIORITY)
         self.runtime = runtime
         self.booking = booking
         self.action = action
@@ -19,8 +20,12 @@ class OrdersTask(Task):
         self.result = asyncio.get_running_loop().create_future()
 
     def run(self) -> None:
-        label = "刷新订单" if self.action == "refresh" else "取消订单"
-        self.runtime.jobs.start_operation(self.id, self._work(), label)
+        self.runtime.jobs.start_operation(self.id, self._work(), self.name)
+
+    def describe(self) -> dict:
+        if self.action == "refresh":
+            return {"description": "查询服务端订单列表"}
+        return {"description": f"取消订单 {self.kwargs.get('order_id', '')}"}
 
     async def _work(self) -> dict:
         if self.action == "refresh":

@@ -193,7 +193,8 @@ class Jobs:
                     self.selected = None
                 continue
             if self.selected != selected.id:
-                log.info("执行权切换: %s → %s", self.selected, selected.id)
+                log.info("执行权切换: %s → %s（优先级 %d）",
+                         self.selected, selected.id, selected.priority)
                 self.selected = selected.id
             try:
                 selected.run()

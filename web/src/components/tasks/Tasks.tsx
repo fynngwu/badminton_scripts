@@ -1,11 +1,11 @@
 import { Label, ListBox, Select, Switch } from '@heroui/react'
 import type {
-  AutoConfig, AutoState, LeakRecord, LeakState, RefreshResult, RegisteredTask,
+  AutoConfig, AutoState, Jobs, LeakRecord, LeakState, RefreshResult, TaskState,
 } from '../../api'
 import type { App, VenueView } from '../../state'
 import { mergePlan, useAutoPlan } from '../../state'
 import { computeRuns, courtSort, endOptions, startOptions } from '../../lib'
-import { BusyButton, Chip, Dot, Panel, SetupGuide, Stat, ToggleButton, useAction } from '../ui'
+import { BusyButton, Chip, Dot, Empty, Panel, SetupGuide, Stat, ToggleButton, useAction } from '../ui'
 
 /** 任务中心：自动预约配置、检漏控制、VID 状态与调度状态。 */
 export function Tasks({ app, venue, notify, onOpenSettings }: {
@@ -25,7 +25,6 @@ export function Tasks({ app, venue, notify, onOpenSettings }: {
   const planValue = mergePlan(gym.auto, draft, dirty)
   const auto = jobs?.auto || { running: false, phase: 'idle', msg: '', applied: [] }
   const leak = jobs?.leak
-  const scheduler = app.jobs.scheduler
 
   /** 保存指定字段；成功后草稿立即对齐这批值，之后到达的旧配置不会覆盖它。 */
   const save = (values: Partial<AutoConfig>) => run('save', async () => {
@@ -135,31 +134,131 @@ export function Tasks({ app, venue, notify, onOpenSettings }: {
         </Panel>
       )}
 
-      <Panel title="运行状态" contentClassName="flex flex-col gap-4">
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-          <Stat label="VID 缓存" value={app.jobs.vid.count} tone={app.jobs.vid.running ? 'success' : undefined}
-            hint={app.jobs.vid.running ? '池运行中' : '池未运行'} />
-          <Stat label="最近 solve" value={lastSolve(app.jobs.vid.stats)} />
-          <Stat label="已注册任务" value={scheduler.registered.length} />
-          <Stat label="当前 Operation" value={scheduler.operation.owner || '空闲'}
-            tone={scheduler.operation.owner ? 'warning' : 'success'}
-            hint={scheduler.operation.label || undefined} />
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <BusyButton size="sm" variant={app.jobs.vid.running ? 'danger' : 'secondary'}
-            busy={busy === 'vid'} onPress={() => void run('vid', () => venue.job('vid', !app.jobs.vid.running))}>
-            {app.jobs.vid.running ? '停止 VID' : '启动 VID'}
-          </BusyButton>
-          <Dot tone={app.connected ? 'success' : 'warning'}>{app.connected ? 'SSE 已连接' : 'SSE 未连接'}</Dot>
-        </div>
-        <CourtStatus venue={gym} results={venue.results} />
-        <div className="flex flex-wrap gap-1.5">
-          {scheduler.registered.length === 0 && <span className="text-xs text-muted">暂无注册任务</span>}
-          {scheduler.registered.map((task) => <TaskChip key={task.id} task={task} selected={scheduler.selected === task.id} />)}
-        </div>
-      </Panel>
+      <Scheduler jobs={app.jobs} connected={app.connected} busy={busy} run={run} venue={venue} />
+
+      <CourtStatus venue={gym} results={venue.results} />
     </>
   )
+}
+
+/** 任务调度面板：当前注册任务按实时优先级降序，附执行权、Operation 与历史结果。 */
+function Scheduler({ jobs, connected, busy, run, venue }: {
+  jobs: Jobs
+  connected: boolean
+  busy: string | null
+  run: ReturnType<typeof useAction>['run']
+  venue: VenueView
+}) {
+  const scheduler = jobs.scheduler
+  const tasks = [...scheduler.registered].sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
+  const holder = tasks.find((task) => scheduler.operation.owner === task.id)
+  const history = Object.entries(scheduler.results || {}).reverse()
+  const vid = jobs.vid
+
+  return (
+    <Panel
+      title="任务调度"
+      desc="同一时刻只有一个任务持有执行权；全自动在开放时刻前两分钟取得最高优先级并独占调度"
+      contentClassName="flex flex-col gap-4"
+    >
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+        <Stat label="注册任务" value={tasks.length} />
+        <Stat label="持有执行权" value={holder?.name || scheduler.selected || '空闲'}
+          tone={holder ? 'warning' : 'success'}
+          hint={holder ? holder.id : '没有任务持有执行权'} />
+        <Stat label="当前 Operation" value={scheduler.operation.label || '无'}
+          hint={scheduler.operation.owner ? `所属任务 ${scheduler.operation.owner}` : 'Operation 空闲'} />
+        <Stat label="SSE" value={connected ? '已连接' : '未连接'} tone={connected ? 'success' : 'warning'} />
+      </div>
+
+      {tasks.length === 0
+        ? <Empty title="暂无注册任务">启动全自动、检漏或刷新场地后，任务会出现在这里</Empty>
+        : (
+          <div className="flex flex-col gap-1.5">
+            <div className="grid grid-cols-[minmax(0,2.2fr)_minmax(0,1fr)_4.5rem_6.5rem] gap-2 px-2 text-[11px] text-muted">
+              <span>任务</span><span>ID</span><span className="text-right">优先级</span><span>状态</span>
+            </div>
+            {tasks.map((task) => (
+              <div key={task.id}
+                className={`grid grid-cols-[minmax(0,2.2fr)_minmax(0,1fr)_4.5rem_6.5rem] items-center gap-2 rounded-lg border px-2 py-1.5 text-xs ${
+                  task.state === 'executing' ? 'border-warning/50 bg-warning-soft'
+                    : task.state === 'critical' ? 'border-warning/30' : 'border-separator'}`}>
+                <div className="flex min-w-0 flex-col">
+                  <span className="truncate font-medium">{task.name}</span>
+                  {task.description && <span className="truncate text-[11px] text-muted">{task.description}</span>}
+                </div>
+                <span className="truncate font-mono text-[11px] text-muted">{task.id}</span>
+                <span className="text-right font-mono tabular-nums">
+                  {task.priority}
+                  {task.priority > task.normal_priority && (
+                    <span className="text-[10px] text-muted"> ↑{task.normal_priority}</span>
+                  )}
+                </span>
+                <TaskStateChip state={task.state} />
+              </div>
+            ))}
+          </div>
+        )}
+
+      <div className="flex flex-col gap-1.5 border-t border-separator pt-3">
+        <span className="text-xs font-medium">VID 池</span>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <Chip tone={vid.running ? 'success' : 'default'}>{vid.running ? '运行中' : '未运行'}</Chip>
+          <span className="text-xs text-muted">队列 <b className="font-semibold text-foreground tabular-nums">{vid.count}</b></span>
+          <span className="text-xs text-muted">最近 solve <b className="font-semibold text-foreground tabular-nums">{lastSolve(vid.stats)}</b></span>
+          <BusyButton size="sm" variant={vid.running ? 'danger' : 'secondary'}
+            busy={busy === 'vid'} onPress={() => void run('vid', () => venue.job('vid', !vid.running))}>
+            {vid.running ? '停止 VID' : '启动 VID'}
+          </BusyButton>
+          <Dot tone="default">VID 池不注册为任务，可与任意 Operation 并行</Dot>
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-1.5 border-t border-separator pt-3">
+        <span className="text-xs font-medium">
+          历史任务结果 <span className="text-muted">（最近 {history.length} 条；与上方注册任务分开显示）</span>
+        </span>
+        {history.length === 0
+          ? <span className="text-xs text-muted">暂无已结束任务</span>
+          : history.map(([key, value]) => (
+            <span key={key} className="flex flex-wrap gap-x-2 rounded-md border border-separator px-2 py-1 text-[11px] text-muted">
+              <span className="font-mono text-foreground">{key}</span>
+              <HistoryResult result={value} />
+            </span>
+          ))}
+      </div>
+    </Panel>
+  )
+}
+
+/** 历史结果只展示用户能核对的关键字段：结果、原因、订单号与时间。 */
+function HistoryResult({ result }: { result: unknown }) {
+  if (!result || typeof result !== 'object') return <span>{String(result)}</span>
+  const record = result as Record<string, unknown>
+  const ok = record.ok === true || record.result === 'ok'
+  const text = (key: string) => typeof record[key] === 'string' ? record[key] as string : ''
+  const outcome = ok ? '成功' : ['kind', 'result'].map(text).find(Boolean) || '失败'
+  return (
+    <>
+      <span className={ok ? 'text-success' : 'text-warning'}>{outcome}</span>
+      {text('msg') && <span className="min-w-0 truncate">{text('msg')}</span>}
+      {text('order_id') && <span className="font-mono">订单 {text('order_id')}</span>}
+      {text('sent_at') && <span className="font-mono">下单 {text('sent_at')}</span>}
+    </>
+  )
+}
+
+const TASK_STATE: Record<TaskState, { label: string; tone: 'success' | 'warning' | 'danger' | 'accent' | 'default' }> = {
+  executing: { label: '执行中', tone: 'warning' },
+  critical: { label: '临界·独占', tone: 'warning' },
+  ready: { label: '等待调度', tone: 'accent' },
+  waiting: { label: '等待触发', tone: 'default' },
+  stopping: { label: '停止中', tone: 'danger' },
+}
+
+function TaskStateChip({ state }: { state: TaskState }) {
+  const item = TASK_STATE[state] || TASK_STATE.waiting
+  return <Chip tone={item.tone}>{item.label}</Chip>
 }
 
 /** 自动任务阶段的展示名称；critical 表示已取得最高优先级并独占调度。 */
@@ -226,11 +325,6 @@ function LeakStatus({ leak, found }: { leak: LeakState; found?: LeakRecord }) {
       )}
     </div>
   )
-}
-
-function TaskChip({ task, selected }: { task: RegisteredTask; selected: boolean }) {
-  const tone = task.priority > 0 ? (selected ? 'success' : 'accent') : 'default'
-  return <Chip tone={tone}>{task.id} · P{task.priority}</Chip>
 }
 
 function lastSolve(stats: Array<{ ok?: boolean; total_ms?: number }>) {

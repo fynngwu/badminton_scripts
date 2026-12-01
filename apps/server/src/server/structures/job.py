@@ -111,8 +111,9 @@ class EventBus:
 
 
 class Task:
-    def __init__(self, task_id: str, priority: int = 0):
+    def __init__(self, task_id: str, name: str, priority: int = 0):
         self.id = task_id
+        self.name = name
         self.priority = priority
         # 非临界阶段的优先级；与 priority 不同即表示任务处于临界阶段。
         self.normal_priority = priority
@@ -138,6 +139,10 @@ class Task:
     def on_stop(self) -> None:
         """注销前清理未启动 Operation 或已完成交接的停止任务。"""
         return None
+
+    def describe(self) -> dict:
+        """调度面板需要的实时状态；派生信息由任务自己给出。"""
+        return {"description": ""}
 
 
 @dataclass

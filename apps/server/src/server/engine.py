@@ -383,17 +383,38 @@ class Engine:
         return {
             "venues": {key: self.venue_jobs(key) for key in self.runtime.venues},
             "vid": self.vids.state(),
-            "scheduler": {
-                "registered": [
-                    {"id": task.id, "priority": task.priority,
-                     "selected": jobs.selected == task.id}
-                    for task in jobs.registered.values()
-                ],
-                "selected": jobs.selected,
-                "operation": {"owner": jobs.operation.owner,
-                              "label": jobs.operation.label},
-                "results": jobs.results,
-            },
+            "scheduler": self.scheduler_state(),
+        }
+
+    def scheduler_state(self) -> dict:
+        """当前注册任务与执行权快照；前端任务调度面板直接使用，按优先级降序排列。"""
+        jobs = self.runtime.jobs
+        operation = jobs.operation
+        tasks = []
+        for task in jobs.registered.values():
+            info = task.describe()
+            if operation.owner == task.id:
+                state = "executing"
+            elif task.stop_requested:
+                state = "stopping"
+            elif task.priority > task.normal_priority:
+                state = "critical"
+            elif task.priority > 0:
+                state = "ready"
+            else:
+                state = "waiting"
+            tasks.append({
+                "id": task.id, "name": task.name, "priority": task.priority,
+                "normal_priority": task.normal_priority, "state": state,
+                "selected": jobs.selected == task.id,
+                "description": info.get("description", ""),
+            })
+        tasks.sort(key=lambda item: (-item["priority"], item["id"]))
+        return {
+            "registered": tasks,
+            "selected": jobs.selected,
+            "operation": {"owner": operation.owner, "label": operation.label},
+            "results": jobs.results,
         }
 
     def venue_jobs(self, venue: str) -> dict:

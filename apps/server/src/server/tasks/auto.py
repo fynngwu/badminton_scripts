@@ -27,6 +27,13 @@ async def sleep_until(target: datetime) -> None:
         await asyncio.sleep(min(remain, 0.5))
 
 
+AUTO_PHASE = {
+    "init": "初始化", "critical": "临界阶段", "fetching_token": "获取 Token",
+    "ordering": "下单中", "waiting": "等待下单", "done": "已结束",
+    "stopped": "已停止", "idle": "待启动",
+}
+
+
 class AutoTask(Task):
     """全自动任务：优先级只由时间决定，执行阶段由 run() 按到期顺序推进。
 
@@ -41,14 +48,14 @@ class AutoTask(Task):
 
     def __init__(self, runtime, booking, tuning,
                  fetch_token, start_vid_pool, venue: str):
-        super().__init__(f"auto:{venue}")
+        self.venue = venue
+        self.tag = runtime.venue_label(venue)
+        super().__init__(f"auto:{venue}", f"{self.tag} 全自动")
         self.runtime = runtime
         self.booking = booking
         self.fetch_token = fetch_token
         self.start_vid_pool = start_vid_pool
-        self.venue = venue
         self.state = runtime.jobs.state(venue).auto
-        self.tag = runtime.venue_label(venue)
         plan = self.state.plan
         assert plan is not None
         self.plan: AutoPlan = plan
@@ -211,6 +218,13 @@ class AutoTask(Task):
         self.state.msg = f"结束：{result['msg']}（目标 {plan.court_name}）"
         self.finish()
         return {**result, "entry": entry}
+
+    def describe(self) -> dict:
+        return {"description": (
+            f"{self.plan.court_name} {self.plan.target.start}-{self.plan.target.end}"
+            f" · 触发 {self.trigger_at}"
+            f" · 临界 {self.critical_start.strftime('%H:%M:%S')}"
+            f" · {AUTO_PHASE.get(self.state.phase, self.state.phase)}")}
 
     def on_result(self, result: dict) -> None:
         # 下单 Operation 在交接前已经把任务标记为完成；这里只处理异常终止。

@@ -85,10 +85,19 @@ export type VenueJobs = {
   leak?: LeakState
 }
 
+/** 当前注册任务的调度状态：执行中 / 临界（独占调度）/ 等待调度 / 等待触发 / 停止中。 */
+export type TaskState = 'executing' | 'critical' | 'ready' | 'waiting' | 'stopping'
+
 export type RegisteredTask = {
   id: string
+  name: string
+  /** 实时优先级（调度器实际用于排序的值）。 */
   priority: number
+  /** 非临界阶段的优先级；priority 更高说明任务处于临界阶段。 */
+  normal_priority: number
+  state: TaskState
   selected: boolean
+  description: string
 }
 
 export type VidStat = {

@@ -17,7 +17,8 @@ class RefreshTask(Task):
     DEFAULT_PROBE_BACKOFF = 0.5
 
     def __init__(self, runtime, booking, plan: RefreshPlan, tuning=None):
-        super().__init__(f"refresh:{plan.venue}", self.PRIORITY)
+        super().__init__(f"refresh:{plan.venue}",
+                         f"刷新 {runtime.venue_label(plan.venue)}", self.PRIORITY)
         self.runtime = runtime
         self.booking = booking
         self.plan = plan
@@ -34,6 +35,11 @@ class RefreshTask(Task):
         label = f"刷新 {self.runtime.venue_label(self.plan.venue)}"
         coroutine = self._refresh() if self._probed else self._probe()
         self.runtime.jobs.start_operation(self.id, coroutine, label)
+
+    def describe(self) -> dict:
+        pool = self.runtime.jobs.state(self.plan.venue).refresh.pool
+        progress = "已探测" if self._probed else f"探测 {self._probe_attempts} 次"
+        return {"description": f"{self.plan.date} · {len(pool)} 块场地 · {progress}"}
 
     async def _probe(self) -> dict:
         venue, date = self.plan.venue, self.plan.date

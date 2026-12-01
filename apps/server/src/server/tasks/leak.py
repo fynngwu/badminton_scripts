@@ -37,14 +37,14 @@ class LeakTask(Task):
     QUERY_BUDGET = 4.0
 
     def __init__(self, runtime, booking, tuning, fetch_token, venue: str):
-        super().__init__(f"leak:{venue}")
+        self.venue = venue
+        self.tag = runtime.venue_label(venue)
+        super().__init__(f"leak:{venue}", f"{self.tag} 检漏")
         self.runtime = runtime
         self.booking = booking
         self.tuning = tuning
         self.fetch_token = fetch_token
-        self.venue = venue
         self.state = runtime.jobs.state(venue).leak
-        self.tag = runtime.venue_label(venue)
         self._next_check = time.monotonic()
 
     @staticmethod
@@ -260,6 +260,17 @@ class LeakTask(Task):
     def _booked(self) -> bool:
         found = self.state.found
         return found is not None and found.get("result") == "ok"
+
+    def describe(self) -> dict:
+        progress = self.state.round
+        querying = max(0, progress.running - progress.done)
+        if progress.total:
+            detail = (f"{progress.date} 并发查询 {progress.done}/{progress.total}"
+                      f"（查询中 {querying}，失败 {progress.failed}）")
+        else:
+            detail = (f"间隔 {float(self.tuning.leak_interval):.0f}s，"
+                      f"等待下一轮（{self._leak_dates()}）")
+        return {"description": detail}
 
     def on_result(self, result: dict) -> None:
         self.state.scanning = False
