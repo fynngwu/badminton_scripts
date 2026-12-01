@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from datetime import date as Date
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, WebSocket
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -83,6 +83,18 @@ async def health():
 @app.get("/api/state")
 async def get_state():
     return engine.snapshot()
+
+
+@app.get("/api/system")
+async def system_state():
+    """配置是否需要同步、上一次自动生成失败的原因。"""
+    return await engine.system_state()
+
+
+@app.post("/api/config/sync")
+async def sync_config():
+    """用当前完整凭证重新查询场馆与场地并生成配置；Token 失效时返回 ok=false。"""
+    return await engine.request_sync()
 
 
 class ConfigIn(BaseModel):
@@ -165,12 +177,6 @@ async def device_state():
     return engine.link.state()
 
 
-@app.websocket("/api/device/ws")
-async def device_ws(websocket: WebSocket):
-    await websocket.accept()
-    await engine.link.handle(websocket)
-
-
 @app.post("/api/token/fetch")
 async def token_fetch():
     return await engine.fetch_token(only_if_idle=True)
@@ -216,10 +222,28 @@ async def stream_ep():
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+LOOPBACK = "127.0.0.1"
+
+
+def _initial_config(template: str) -> str:
+    """The launchable skeleton: [order] plus the [device] section of the template."""
+    marker = "[device]"
+    device = template[template.index(marker):] if marker in template else ""
+    return "\n".join([
+        "# Created by the launcher. Account and venues are filled in automatically",
+        "# after the first Token fetch; [device] points at the Windows Collector.",
+        "",
+        "[order]",
+        'token = ""',
+        "",
+        device,
+    ]).rstrip() + "\n"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m server.app", description="场馆预约助手主服务")
-    parser.add_argument("--no-tailnet", action="store_true",
-                        help="listen on loopback only, even when Tailscale is available")
+    parser.add_argument("--host", default=LOOPBACK,
+                        help=f"监听地址（默认 {LOOPBACK}；主服务不需要接受远程入站连接）")
     parser.add_argument("--port", type=int, default=8000, help="监听端口（默认 8000）")
     parser.add_argument("--data-dir", default="",
                         help="数据目录，存放 config.toml 与 logs/（默认当前目录）")
@@ -231,23 +255,27 @@ def main() -> None:
     if args.data_dir:
         os.environ["SERVER_DATA_DIR"] = args.data_dir
     config_file = paths.config_path(paths.data_dir())
-    if not config_file.is_file():
-        if args.config_template is None:
-            parser.error(f"{config_file} is missing; start the server with the launcher.")
+    if args.config_template is not None and not config_file.is_file():
+        # 首次启动：只写 [device] 与空 token，之后照常启动服务。配置可以不存在或只有
+        # [device]；用户资料与场馆在第一次取得凭证后由 Server 自动查询并写入。
         try:
-            template = args.config_template.read_bytes()
+            template = args.config_template.read_text(encoding="utf-8")
             config_file.parent.mkdir(parents=True, exist_ok=True)
-            with config_file.open("xb") as file:
-                file.write(template)
+            with config_file.open("x", encoding="utf-8") as file:
+                file.write(_initial_config(template))
         except FileExistsError:
             if not config_file.is_file():
                 parser.error(f"{config_file} is not a file.")
         except OSError as exc:
             parser.error(f"Could not initialize {config_file}: {exc}")
         else:
-            parser.exit(2, f"Created {config_file}. Replace the YOUR_* values, then run the launcher again.\n")
+            print(f"Created {config_file}. Get a Token in the browser once; "
+                  "the Server then fills in the account and venues automatically.")
+    elif not config_file.is_file():
+        print(f"{config_file} not found. The server starts without business configuration: "
+              "set [device] after the first start, then fetch a Token in the browser.")
     try:
-        listeners.run(app, args.port, tailnet=not args.no_tailnet)
+        listeners.run(app, args.host, args.port)
     except OSError as exc:
         parser.error(f"Could not start the server: {exc}")
 

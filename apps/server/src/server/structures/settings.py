@@ -2,11 +2,13 @@
 
 文件是配置的唯一权威。TOML 使用 court_no/slot_start/slot_end/save_order_at，
 程序内部统一使用 ReservationTarget 与 trigger_at，转换只发生在解析与写入边界。
+采集端地址 [device] 属于配置文件中的外部输入，在解析时集中校验。
 """
 from __future__ import annotations
 
 import os
 import re
+import socket
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,11 +21,10 @@ from server.structures.venue import Court, Venue
 
 
 DEFAULT_SLOTS = {"badminton": ("19:30", "21:30"), "tennis": ("13:00", "14:30")}
-DEFAULT_VENUES = {
-    "badminton": {"id": "1297443858304540673", "name": "润杨羽毛球馆", "icon": "🏸"},
-    "tennis": {"id": "1297442093383360513", "name": "欣园网球场", "icon": "🎾"},
-}
-VENUE_CATEGORIES = tuple(DEFAULT_VENUES)
+# 每个运动类别只有图标是默认数据：场馆 ID 与名称一律来自生成的配置文件。
+DEFAULT_ICONS = {"badminton": "🏸", "tennis": "🎾"}
+VENUE_CATEGORIES = tuple(DEFAULT_ICONS)
+DEFAULT_DEVICE_PORT = 8766
 
 
 def key_of(no: str) -> str:
@@ -69,7 +70,74 @@ def _auto(key: str, raw: dict | None, courts: dict[str, Court],
         daily_restart=bool(daily) if daily is not None else key == "badminton")
 
 
+@dataclass(frozen=True)
+class DeviceConfig:
+    """采集端（Windows）的固定 Tailscale 地址；主服务主动连接它。"""
+
+    host: str = ""
+    port: int = DEFAULT_DEVICE_PORT
+    data_dir: str = ""
+
+    @property
+    def url(self) -> str:
+        return f"ws://{self.host}:{self.port}/device"
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.host)
+
+
+def parse_device(raw: dict | None) -> DeviceConfig:
+    raw = raw if isinstance(raw, dict) else {}
+    host = str(raw.get("host") or "").strip()
+    data_dir = str(raw.get("data_dir") or "").strip()
+    try:
+        port = int(raw.get("port") or DEFAULT_DEVICE_PORT)
+    except (TypeError, ValueError):
+        raise ValueError(f"[device] port 不是整数：{raw.get('port')!r}") from None
+    # 任何字段都无法正确使用时直接报错，不要等首次获取 Token 才发现配置错误。
+    if bool(host) != bool(data_dir):
+        raise ValueError("[device] host 与 data_dir 必须同时填写")
+    if host:
+        if not 1 <= port <= 65535:
+            raise ValueError(f"[device] port 超出范围：{port}")
+        try:
+            socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        except OSError:
+            raise ValueError(f"[device] host 不是有效的 IPv4 地址或主机名：{host!r}") from None
+        if not Path(data_dir).expanduser().is_absolute():
+            raise ValueError(f"[device] data_dir 必须是绝对路径：{data_dir!r}")
+    return DeviceConfig(host, port, data_dir)
+
+
+def validate_config(data: dict) -> None:
+    """校验 config.toml 的结构；由 Server 自动生成的配置总是完整的。
+
+        首次启动时文件可以不存在、为空，或只有 [device]；自动获得凭证并生成业务
+        配置后，[user] 与 [venues.*] 必须同时完整。
+    """
+    data = data or {}
+    user = data.get("user") or {}
+    venues = data.get("venues") or {}
+    if not user and not venues:
+        return
+    if not venues:
+        raise ValueError("config.toml 已写入 [user] 但缺少 [venues.*]；请重新同步配置")
+    missing = [key for key in ("id", "customer_id") if not str(user.get(key) or "").strip()]
+    if missing:
+        raise ValueError(f"[user] 缺少 {', '.join(missing)}；请重新同步配置或手工补全")
+    for key, block in venues.items():
+        if key not in VENUE_CATEGORIES:
+            continue
+        block = block if isinstance(block, dict) else {}
+        if not str(block.get("id") or "").strip():
+            raise ValueError(f"[venues.{key}] 缺少场馆 id")
+        if not block.get("courts"):
+            raise ValueError(f"[venues.{key}.courts] 没有配置任何场地")
+
+
 def parse_config(data: dict) -> tuple[Config, dict[str, Venue]]:
+    """config.toml → 运行态；场馆 ID、名称、图标与场地全部取自文件。"""
     data = data or {}
     venues_raw = data.get("venues")
     if not isinstance(venues_raw, dict) or not venues_raw:
@@ -85,19 +153,20 @@ def parse_config(data: dict) -> tuple[Config, dict[str, Venue]]:
         if key not in VENUE_CATEGORIES:
             continue
         block = block if isinstance(block, dict) else {}
-        defaults = DEFAULT_VENUES[key]
         try:
             offset = max(0, min(2, int(block.get("offset_days", 1))))
         except (TypeError, ValueError):
             offset = 1
-        venue_id = str(block.get("id") or defaults["id"])
+        venue_id = str(block.get("id") or "")
+        if not venue_id:
+            raise ValueError(f"[venues.{key}] 缺少场馆 id")
         courts = _courts(block.get("courts"), category=key)
         config.offset_days[key] = offset
         config.auto_configs[key] = _auto(key, block.get("auto"), courts, venue_id)
         venues[key] = Venue(
             category=key, id=venue_id,
-            name=str(block.get("name") or defaults["name"]),
-            icon=str(block.get("icon") or defaults["icon"]),
+            name=str(block.get("name") or ""),
+            icon=str(block.get("icon") or DEFAULT_ICONS[key]),
             courts=courts)
     if not venues:
         raise ValueError("config.toml 中没有可用场馆")
@@ -135,7 +204,6 @@ def read_config_dict(path: Path | None = None) -> dict:
 
 def read_config_dict_text(path: Path | None = None) -> str:
     return _config_path(path).read_text(encoding="utf-8")
-
 
 def _duplicate_tables(text: str) -> list[str]:
     seen: set[str] = set()
@@ -244,3 +312,33 @@ def write_config(*writes: ConfigWrite, path: Path | None = None,
         return lines
 
     _update_config(apply, path, preserve_mtime=preserve_mtime)
+
+
+def read_existing_config(path: Path | None = None) -> dict:
+    """重新生成配置时的基线；文件不存在或为空时返回空字典（首次初始化）。"""
+    path = _config_path(path)
+    if not path.is_file():
+        return {}
+    text = path.read_text(encoding="utf-8")
+    return tomllib.loads(text) if text.strip() else {}
+
+
+def write_config_atomically(text: str, path: Path | None = None) -> None:
+    """整份替换配置：先解析校验，再写临时文件并原子替换；文件不存在时首次创建。
+
+        解析失败或写入失败都会抛出异常，原文件保持不变。
+    """
+    if not tomllib.loads(text):
+        raise RuntimeError("config.toml 写入内容无法解析，已放弃写入")
+    path = _config_path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        try:
+            os.replace(tmp, path)
+        except PermissionError as exc:
+            raise RuntimeError(
+                "config.toml 正被其他程序占用，请关闭正在编辑它的程序后重试") from exc
+    finally:
+        tmp.unlink(missing_ok=True)

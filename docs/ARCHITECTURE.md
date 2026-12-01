@@ -53,17 +53,18 @@ apps/server/src/server/
 │   ├── leak.py            LeakTask 与 start_leak / stop_leak / leak_state
 │   ├── refresh.py         RefreshTask + RefreshTaskManager（探测后逐场地刷新）
 │   └── orders.py          OrdersTask + OrdersTaskManager（订单刷新/取消，HTTP 调用方等待结果）
+├── setup.py               由完整凭证查询场馆/场地并生成 config.toml（Engine 调用的普通业务模块）
 ├── utils/
-│   ├── http.py            外部 HTTP 客户端、验证码、saveOrder 单次发送、订单接口
+│   ├── http.py            外部 HTTP 客户端、验证码、saveOrder 单次发送、订单接口、场馆/场地分页查询
 │   ├── timefmt.py         时间格式与换算
 │   └── fast_db.npz        验证码识别模型数据
 └── ../../config.example.toml
 
 apps/collector/src/collector/
-├── app.py                 入口：读取 collector.toml，装配 inbox / mitmdump / 设备连接 / 窗口刷新
-├── connection.py          ServerConnection：连接主服务、断线重连、上报凭证、响应刷新请求
+├── app.py                 入口：读取 collector.toml，装配 inbox / mitmdump / 设备通道 / 窗口刷新
+├── device_server.py       DeviceServer：本机监听 WebSocket，校验握手、响应刷新请求、上报完整凭证
 ├── inbox.py               CredentialInbox：本进程内 HTTP 接收 mitmdump 投递的凭证（127.0.0.1:8765）
-├── mitm_addon.py          mitmproxy 插件：过滤预约域名的响应，捕获签发的 Token 并投递
+├── mitm_addon.py          mitmproxy 插件：过滤预约域名的响应，捕获 Token 与同会话的用户资料并投递
 ├── mitmdump.py            MitmProxy：拉起/停止 mitmdump 子进程，端口占用即报错
 ├── window.py              企业微信窗口刷新（pywin32 / pywinauto），可单独作为 worker 运行
 └── ../../collector.example.toml
@@ -117,14 +118,15 @@ Runtime（state.py）
 | 方法 | 路径 | 请求体 / 返回 |
 |---|---|---|
 | GET | `/api/health` | 固定应用标识 `badminton-server` 与运行状态 `ok` |
-| GET | `/api/state` | `engine.snapshot()`：`config`、`jobs`、`courts`、`logs`、`leak_found`、`orders`、`order`、`device` |
+| GET | `/api/state` | `engine.snapshot()`：`config`（含 `ready` / `syncing`）、`jobs`、`courts`、`logs`、`leak_found`、`orders`、`order`、`device`、`system` |
 | GET | `/api/stream` | SSE：`snapshot`、`device.updated`、`jobs`、`log`、`config.updated`、`refresh.reset/done`、`order.state/settled`、`orders.updated`、`leak.found`；20s 无事件发 `: ping` |
 | PATCH | `/api/config` | `venue`、`offset_days`、`token`、`slot_start`、`slot_end`、`save_order_at`、`court_no`、`daily_restart` |
 | PUT | `/api/jobs/{name}` | `name ∈ {auto, refresh, leak, vid}`，`venue`、`running`、可选 `date` |
 | POST | `/api/reserve` | `venue`、`court_no`、`start`、`end`、可选 `date` |
 | GET | `/api/orders` | 经 `OrdersTask` 刷新订单列表并返回 |
 | DELETE | `/api/orders/{order_id}` | 经 `OrdersTask` 取消订单 |
-| POST | `/api/token/fetch` | 经 `CollectorLink` 请求采集端刷新 |
+| POST | `/api/token/fetch` | 经 `CollectorLink` 请求采集端刷新；首次取得完整凭证时自动触发一次配置同步 |
+| POST | `/api/config/sync` | 用当前完整凭证重新查询场馆与场地、生成 `config.toml`；返回 `{ok, msg}` |
 | GET | `/api/device` | 与 `/api/state.device` 相同的采集端状态 |
 | WS | `/api/device/ws` | 采集端连接（服务端最多接受一个，第二个以 4409 关闭；网络访问由 Tailscale 控制） |
 
@@ -134,8 +136,8 @@ Runtime（state.py）
 
 | 消息 | 方向 | payload |
 |---|---|---|
-| `hello` | 采集端 → 主服务 | `device` |
-| `credential_report` | 采集端 → 主服务 | `token`、`issued_at` |
+| `hello` | 两端 → 对方 | `protocol`（版本不一致时拒绝握手） |
+| `credential_report` | 采集端 → 主服务 | `token`、`issued_at`、`user`（`id` / `customer_id` / `name` / `tel`，均为字符串） |
 | `refresh_request` | 主服务 → 采集端 | `id`、`wait`（每轮秒数，默认 5）、`rounds`（默认 3） |
 | `refresh_result` | 采集端 → 主服务 | `id`、`ok`、`reason`、`attempts`、`elapsed_ms` |
 
@@ -145,11 +147,13 @@ Runtime（state.py）
 
 ### 5.3 采集端内部
 
-`mitm_addon` 在 mitmdump 子进程里运行，把捕获到的 Token `POST` 到 `http://127.0.0.1:8765/credential`（可由 `COLLECTOR_INBOX` 覆盖），由 `CredentialInbox` 交给 `connection.py` 上报主服务。
+`mitm_addon` 在 mitmdump 子进程里运行。Token 与用户资料只来自同一个已认证会话：用户资料取自 `getUserInfoByUserid` 成功响应，归属由该次请求的 `token` 决定；先收到 Token 时记录为待上报，同一会话的资料到达后再组成完整凭证。完整凭证 `POST` 到 `http://127.0.0.1:8765/credential`（可由 `COLLECTOR_INBOX` 覆盖），由 `CredentialInbox` 交给 `DeviceServer` 上报主服务；主服务每次重新连接后，采集端重发当前完整凭证。
+
+主服务只把完整凭证保存在内存中。首次取得凭证且尚无完整业务配置时，`Engine` 在单个异步任务里调用 `setup.sync_config()` 查询场馆与场地并生成 `config.toml`，随后热重载并发布 `config.updated`。同一账号的 Token 刷新只更新内存凭证；账号变化时先等待旧账号任务安全结束，再同步新账号配置。凭证获取与配置同步是相互独立的结果。
 
 ### 5.4 主服务 → 预约网站（`utils/http.py`）
 
-- `BASE_URL = https://reservation.sustech.edu.cn`；查询 `getOrderTimeConfigList`，下单 `saveOrder`，订单 `getOrderPageListByParam` / `getOrderDetailByParam` / `operatOrder`，验证码 `captcha/generate/d` + `captcha/check/d`。
+- `BASE_URL = https://reservation.sustech.edu.cn`；查询 `getOrderTimeConfigList`，下单 `saveOrder`，订单 `getOrderPageListByParam` / `getOrderDetailByParam` / `operatOrder`，验证码 `captcha/generate/d` + `captcha/check/d`，自动配置 `getAppGymPageByCustomerId`（场馆）与 `getAppGroundPageByGymId`（场地），两者共用 14 次 / 8.7 秒的 GET 限流。
 - 鉴权失败（401/403 或业务鉴权失败）时在当前调用链内重新获取 Token 并重试一次；`saveOrder` 是**单次发送、不重试**。
 
 ## 6. 调度器

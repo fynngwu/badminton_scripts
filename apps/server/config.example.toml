@@ -1,31 +1,16 @@
-# Replace the YOUR_* values before using the Server with a real account.
-# Remove an entire venue block (including its sub-tables) if you do not use it.
-
-[user]
-id = "YOUR_USER_ID"
-customer_id = "YOUR_CUSTOMER_ID"
-name = "YOUR_NAME"
-tel = "YOUR_PHONE"
+# Created automatically by start.sh / start.cmd on first launch.
+# [user] and [venues.*] are generated from the reservation service after the
+# first Token fetch; you never type IDs, names or phone numbers by hand.
 
 [order]
+# Kept empty: the in-memory credential from the Collector is authoritative.
 token = ""
 
-[venues.badminton]
-id = "YOUR_BADMINTON_VENUE_ID"
-name = "YOUR_BADMINTON_VENUE_NAME"
-
-[venues.badminton.auto]
-daily_restart = false
-
-[venues.badminton.courts]
-1 = "YOUR_BADMINTON_COURT_ID"
-
-[venues.tennis]
-id = "YOUR_TENNIS_VENUE_ID"
-name = "YOUR_TENNIS_VENUE_NAME"
-
-[venues.tennis.auto]
-daily_restart = false
-
-[venues.tennis.courts]
-1 = "YOUR_TENNIS_COURT_ID"
+[device]
+# The Collector (Windows) listens on this fixed Tailscale address; the Server
+# dials it. ip: the Collector's tailnet address. data_dir: the Collector's data
+# directory on that machine, used only for the hint shown in the UI.
+# Leave both empty to disable the device channel (automatic Token fetch).
+host = ""
+port = 8766
+data_dir = ""

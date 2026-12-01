@@ -13,13 +13,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from logging.handlers import TimedRotatingFileHandler
 
-from server import paths
+from server import paths, setup
 from server.structures import settings as config
+from server.structures.settings import DeviceConfig
 from server.booking import Booking
+from server.setup import SetupError
 from protocol.messages import Credential
 
 from server.device import REFRESH_BUSY, CollectorLink, CredentialStore, RefreshOutcome
-from server.utils.http import close_cffi_session, get_vid_once
+from server.utils.http import AuthRejected, close_cffi_session, get_vid_once
 from server.structures.state import Runtime
 from server.tasks.auto import auto_state, start_auto, stop_auto
 from server.tasks.leak import leak_state, start_leak, stop_leak
@@ -271,30 +273,68 @@ class Engine:
         self._token_fetch_lock = asyncio.Lock()
         self.credentials = CredentialStore()
         self.link = CollectorLink(
-            self.credentials, self.runtime.bus, self.tuning.token_refresh_wait_sec)
+            DeviceConfig(), self.credentials, self.runtime.bus,
+            self.tuning.token_refresh_wait_sec)
         self.credentials._listeners.append(self._publish_credential)
+        self._link_task: asyncio.Task | None = None
+        self._config_task: asyncio.Task | None = None
+        self._sync_requested = False
+        # 正在查询业务数据并生成配置；只由同步任务改动。
+        self.syncing = False
+        self.setup_error = ""
+        self._last_sync: dict = {"ok": False, "msg": ""}
 
     # ── configuration ──────────────────────────────────────
+    @property
+    def ready(self) -> bool:
+        """已加载完整业务配置：用户资料与场馆/场地都来自当前凭证账号。"""
+        user = self.credentials.user
+        if user is None or self.runtime.config.user.id != user.id:
+            return False
+        return bool(self.runtime.venues) and all(
+            venue.courts for venue in self.runtime.venues.values())
+
     def reload_config(self, force: bool = False) -> bool:
         try:
             mtime = paths.config_path(paths.data_dir()).stat().st_mtime
         except FileNotFoundError:
+            # 首次启动可以没有配置文件：以空配置运行页面、设备通道与凭证获取。
+            config.assign_runtime(self.runtime, config.Config(), {})
+            self.config_mtime = 0
+            self.config_error = ""
             return False
         if not force and mtime == self.config_mtime:
             return False
         try:
-            text = config.read_config_dict_text()
-            data = config.tomllib.loads(text)
-            parsed_config, parsed_venues = config.parse_config(data)
+            data = config.tomllib.loads(config.read_config_dict_text())
+            config.validate_config(data)
         except Exception as exc:
-            self.config_error = f"config.toml 读取/解析失败: {exc}"
-            log.warning("config.toml 读取/解析失败: %s", exc)
+            self.config_error = f"config.toml 读取/校验失败: {exc}"
+            log.warning("config.toml 读取/校验失败: %s", exc)
             return False
+        try:
+            device = config.parse_device(data.get("device"))
+        except ValueError as exc:
+            self.config_error = str(exc)
+            log.warning("%s", exc)
+            return False
+        if data.get("venues"):
+            parsed_config, parsed_venues = config.parse_config(data)
+        else:
+            # 尚未生成业务配置（或只有 [device]）：只加载设备地址，按空业务配置运行。
+            parsed_config, parsed_venues = config.Config(), {}
         config.assign_runtime(self.runtime, parsed_config, parsed_venues)
+        if device != self.link.config:
+            # 采集端地址在建立连接时读取一次；修改后需要重启主服务才会生效。
+            log.info("采集端地址已变更：%s（重启主服务后重新连接）",
+                     device.url if device.configured else "未配置")
+            self.link.config = device
         file_token = str((data.get("order") or {}).get("token", "") or "")
         if file_token and file_token != self.credentials.token:
-            self.credentials.update(Credential(file_token, ""), "配置文件")
-        self.runtime.token = self.credentials.token
+            # 只更新内存中的 token：手工粘贴的 Token 无法确认账号身份，不能变成
+            # 带用户资料的完整凭证；已有配置时现有业务仍可用它查询与下单。
+            self.runtime.token = file_token
+            log.info("已从 config.toml 载入手工配置的 Token（不含账号资料）")
         self.config_mtime = mtime
         self.config_error = ""
         return True
@@ -320,6 +360,8 @@ class Engine:
             "venue_order": [key for key in ("badminton", "tennis") if key in venues]
                            + [key for key in venues if key not in ("badminton", "tennis")],
             "default_venue": runtime.config.primary,
+            "ready": self.ready,
+            "syncing": self.syncing,
             "error": self.config_error,
         }
 
@@ -361,6 +403,11 @@ class Engine:
             jobs["leak"] = leak_state(self.runtime.jobs, self.tuning, venue)
         return jobs
 
+    def _system(self) -> dict:
+        return {"needs_sync": self.sync_required(), "setup_error": self.setup_error,
+                "config_error": self.config_error, "ready": self.ready,
+                "syncing": self.syncing}
+
     def snapshot(self):
         return {
             "config": self.public_config(),
@@ -373,6 +420,7 @@ class Engine:
             "orders": self.booking.orders_state(),
             "order": self.booking.order_state(),
             "device": self.link.state(),
+            "system": self._system(),
         }
 
     def court_events(self) -> list[dict]:
@@ -425,10 +473,11 @@ class Engine:
         config.write_config(*writes)
 
     async def apply_config_change(self):
-        token = self.credentials.token
+        token = self.runtime.token
         self.reload_config(force=True)
         await self.runtime.bus.publish("config.updated", self.public_config())
-        if token != self.credentials.token:
+        await self.runtime.bus.publish("system.updated", self._system())
+        if token != self.runtime.token:
             await self.link.publish_state()
 
     # ── task entry points (used by app.py) ─────────────────
@@ -455,28 +504,41 @@ class Engine:
         raise ValueError(f"未知任务 {name!r}")
 
     # ── lifecycle ──────────────────────────────────────────
+    async def _stop_all_jobs(self, timeout: float = 10.0) -> bool:
+        """请求所有任务停止并等待其安全结束（退出与账号切换共用）。
+
+            返回是否在期限内全部结束；超时时仍有任务处于运行中。
+        """
+        for task_id in list(self.runtime.jobs.registered):
+            self.runtime.jobs.request_stop(task_id)
+        deadline = asyncio.get_running_loop().time() + timeout
+        while self.runtime.jobs.registered and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.05)
+        return not self.runtime.jobs.registered
+
     async def start(self):
         setup_logging()
-        if not self.reload_config(force=True):
-            raise RuntimeError(self.config_error or f"缺少配置文件：{paths.config_path(paths.data_dir())}")
+        if not self.reload_config(force=True) and self.config_error:
+            # 配置存在但无法解析时才拒绝启动；首次启动时 config.toml 可以不存在或只有 [device]。
+            raise RuntimeError(self.config_error)
+        if not self.runtime.venues:
+            log.info("[系统] 尚无完整业务配置：先获取 Token，由 Server 自动查询场馆并生成配置；"
+                     "此期间只提供设备管理、凭证获取与配置同步")
         log.info("[系统] 服务已启动")
         self._watch_task = asyncio.create_task(self._watch_config(), name="watch-config")
         self._state_task = asyncio.create_task(self._publish_state_changes(), name="state-publisher")
+        self._link_task = asyncio.create_task(self.link.run(), name="collector-link")
         await self.runtime.jobs.start()
 
     async def stop(self):
-        for task_id in list(self.runtime.jobs.registered):
-            self.runtime.jobs.request_stop(task_id)
-        deadline = asyncio.get_running_loop().time() + 10.0
-        while self.runtime.jobs.registered and asyncio.get_running_loop().time() < deadline:
-            await asyncio.sleep(0.05)
+        await self._stop_all_jobs()
         await self.runtime.jobs.stop()
-        for task in (self._watch_task, self._state_task):
-            if task is not None:
-                task.cancel()
-        await asyncio.gather(
-            *(task for task in (self._watch_task, self._state_task) if task is not None),
-            return_exceptions=True)
+        tasks = [task for task in (self._watch_task, self._state_task, self._link_task,
+                                   self._config_task)
+                 if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await self.vids.stop()
         await close_cffi_session()
 
@@ -485,9 +547,12 @@ class Engine:
         last_today = datetime.now().date()
         while True:
             try:
-                token = self.credentials.token
+                token = self.runtime.token
+                before = self._system()
                 changed = self.reload_config()
-                if token != self.credentials.token:
+                if self._system() != before:
+                    await self.runtime.bus.publish("system.updated", self._system())
+                if token != self.runtime.token:
                     await self.link.publish_state()
                 today = datetime.now().date()
                 day_changed = today != last_today
@@ -541,18 +606,122 @@ class Engine:
             await asyncio.sleep(1)
 
     def _publish_credential(self) -> None:
+        """采集端上报新凭证后的同步通知：只更新内存中的 token。"""
         self.runtime.token = self.credentials.token
 
     # ── token ───────────────────────────────────────────────
     async def fetch_token(self, wait: float | None = None, rounds: int | None = None,
                           *, only_if_idle: bool = False) -> RefreshOutcome:
+        if not self.link.config.configured:
+            return {"ok": False, "msg": "config.toml 未配置采集端（[device] host / data_dir）"}
         if only_if_idle and self._token_fetch_lock.locked():
             return {"ok": False, "msg": REFRESH_BUSY}
         async with self._token_fetch_lock:
             result = await self.link.request_refresh(wait, rounds)
-            if result["ok"]:
-                await self.runtime.bus.publish("config.updated", self.public_config())
-            return result
+        if result["ok"]:
+            # 只有首次需要业务配置时才自动生成；同一账号的 Token 刷新只更新内存凭证。
+            await self.request_sync(automatic=True)
+        await self.runtime.bus.publish("config.updated", self.public_config())
+        return result
+
+    async def system_state(self) -> dict:
+        return self._system()
+
+    # ── configuration sync ─────────────────────────────────
+    def sync_required(self) -> bool:
+        """是否需要生成业务配置：还没有完整配置，或配置不属于当前凭证账号。"""
+        return self.credentials.credential is not None and not self.ready
+
+    async def request_sync(self, automatic: bool = False) -> dict:
+        """请求同步配置；同步在 Engine 唯一的配置任务里执行，不阻塞消息接收循环。
+
+            已有同步在运行时不再启动第二个任务：用户请求会等待当前任务结束；
+            首次初始化触发的自动请求只做当前状态检查。
+        """
+        running = self._config_task
+        if running is not None and not running.done():
+            if automatic:
+                # 首次初始化的自动触发不追加请求：正在进行的同步已经是它需要的。
+                if not self.ready:
+                    self._sync_requested = True
+                return {"ok": True, "msg": "正在同步配置，请稍候"}
+            self._sync_requested = True
+            await asyncio.wait({running})
+            return self._last_sync
+        if automatic and not self.sync_required():
+            return {"ok": True, "msg": "配置已是最新"}
+        outcome: dict = {"ok": False, "msg": "配置同步失败"}
+
+        async def run() -> None:
+            nonlocal outcome
+            outcome = await self._sync_loop()
+
+        self._config_task = asyncio.create_task(run(), name="config-sync")
+        await asyncio.wait({self._config_task})
+        return outcome
+
+    async def _sync_loop(self) -> dict:
+        """执行一次同步；同步期间再收到的请求在本轮结束后再执行一次。"""
+        while True:
+            self._sync_requested = False
+            outcome = await self.sync_config()
+            if not self._sync_requested:
+                return outcome
+
+    async def sync_config(self) -> dict:
+        """用完整凭证查询场馆与场地，生成 config.toml，然后重新加载并广播配置。"""
+        credential = self.credentials.credential
+        if credential is None:
+            self._last_sync = {"ok": False, "msg": "尚未取得完整凭证：请先自动获取 Token"}
+            return self._last_sync
+        self.syncing = True
+        self.setup_error = ""
+        try:
+            await self.runtime.bus.publish("config.updated", self.public_config())
+            await self.runtime.bus.publish("system.updated", self._system())
+            outcome = await self._sync_config(credential)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            outcome = self._setup_failed(f"配置同步异常：{exc!r}")
+        finally:
+            self.syncing = False
+        self._last_sync = outcome
+        if outcome["ok"]:
+            self.reload_config(force=True)
+            await self.runtime.bus.publish("config.updated", self.public_config())
+        await self.runtime.bus.publish("system.updated", self._system())
+        return outcome
+
+    async def _sync_config(self, credential: Credential) -> dict:
+        user_id = credential.user.id
+        if self.runtime.venues and self.runtime.config.user.id != user_id:
+            # 身份已经变化：先停掉旧账号的任务，避免旧场馆继续预约。正在下单的
+            # Operation 尚未安全结束时不能换成新账号的配置，本次同步失败并保留旧配置。
+            log.warning("[配置] 登录账号已变化，暂停旧账号的场馆配置与任务")
+            if not await self._stop_all_jobs():
+                operation = self.runtime.jobs.operation
+                return self._setup_failed(
+                    f"旧账号的{operation.label or '业务操作'}尚未结束"
+                    f"（{operation.owner}），请稍后重新同步配置")
+        try:
+            await setup.sync_config(credential, paths.config_path(paths.data_dir()))
+        except AuthRejected as exc:
+            return self._setup_failed(f"Token 已失效，请重新获取：{exc}")
+        except SetupError as exc:
+            return self._setup_failed(str(exc))
+        except RuntimeError as exc:
+            return self._setup_failed(f"配置查询失败：{exc}")
+        except (OSError, ValueError) as exc:
+            return self._setup_failed(f"写入 config.toml 失败：{exc}")
+        self.setup_error = ""
+        log.info("[配置] 已根据账号 %s 生成 config.toml", user_id)
+        return {"ok": True, "msg": "配置同步成功"}
+
+    def _setup_failed(self, message: str) -> dict:
+        self.setup_error = message
+        log.warning("[配置] 配置同步失败，已保留现有配置：%s", message)
+        return {"ok": False, "msg": message}
 
 
 engine = Engine()

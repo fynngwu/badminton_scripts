@@ -36,6 +36,8 @@ URL_GEN = BASE_URL + "/api/blade-base/captcha/generate/d"
 URL_CHK = BASE_URL + "/api/blade-base/captcha/check/d"
 URL_SAVE = BASE_URL + "/api/blade-app/qywx/saveOrder"
 URL_QUERY = BASE_URL + "/api/blade-app/qywx/getOrderTimeConfigList"
+URL_GYMS = BASE_URL + "/api/blade-app/qywx/getAppGymPageByCustomerId"
+URL_GROUNDS = BASE_URL + "/api/blade-app/qywx/getAppGroundPageByGymId"
 
 _REFRESH_OPERATION_BUDGET = 5.0
 _REFRESH_PROCESS_TIMEOUT = 7.0
@@ -135,6 +137,67 @@ def classify_order_reply(reply: dict) -> tuple[str, str]:
     if not message or message == "non-json":
         return "error", "❌ 响应异常"
     return "error", "❌ 下单失败"
+
+
+class AuthRejected(RuntimeError):
+    """服务端拒绝了 token：过期、被替换或与其它账号配对。"""
+
+
+async def _get_data(url: str, params: dict, what: str) -> object:
+    try:
+        response = await limited_get(url, params=params, quiet=True, timeout=10.0)
+    except Exception as exc:
+        raise RuntimeError(f"{what}查询网络异常: {exc}") from None
+    if response.status_code in (401, 403):
+        raise AuthRejected(f"{what}查询被拒绝（HTTP {response.status_code}）")
+    if response.status_code != 200:
+        raise RuntimeError(f"{what}查询 HTTP {response.status_code}")
+    try:
+        payload = response.json()
+    except ValueError:
+        raise RuntimeError(f"{what}查询返回非 JSON") from None
+    if not isinstance(payload, dict) or not payload.get("success"):
+        message = str((payload or {}).get("msg") or "").strip()
+        if is_auth_fail(payload or {}):
+            raise AuthRejected(f"{what}查询鉴权失败: {message or (payload or {}).get('code')}")
+        raise RuntimeError(f"{what}查询失败: {message or (payload or {}).get('code')}")
+    return payload.get("data")
+
+
+async def _page(url: str, params: dict, what: str) -> list[dict]:
+    """Read one list endpoint page by page until `total` records are collected."""
+    records: list[dict] = []
+    page = 1
+    while True:
+        data = await _get_data(url, {**params, "current": page, "size": 50}, what)
+        if not isinstance(data, dict) or not isinstance(data.get("records"), list):
+            raise RuntimeError(f"{what}查询返回格式异常")
+        page_records = [record for record in data["records"] if isinstance(record, dict)]
+        records.extend(page_records)
+        total = int(data.get("total") or 0)
+        if not page_records or len(records) >= total:
+            return records
+        page += 1
+
+
+async def list_gyms_once(
+    user_id: str,
+    token: str,
+) -> list[dict]:
+    """Every gym the account can see; paged until `total` records are collected."""
+    return await _page(URL_GYMS, {"userid": user_id, "token": token, "gymName": ""},
+                       "场馆列表")
+
+
+async def list_grounds_once(
+    user_id: str,
+    token: str,
+    gym_id: str,
+) -> list[dict]:
+    """Every court of one gym; paged until `total` records are collected."""
+    return await _page(URL_GROUNDS, {"userid": user_id, "token": token, "gymId": gym_id,
+                                     "status": "", "startTime": "", "endTime": "",
+                                     "groundId": ""}, "场地列表")
 
 
 async def get_order_once(venue_id: str, venue_name: str, court_id: str,
