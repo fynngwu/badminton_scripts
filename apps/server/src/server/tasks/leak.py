@@ -36,14 +36,15 @@ class LeakTask(Task):
     PRIORITY = 10
     QUERY_BUDGET = 4.0
 
-    def __init__(self, runtime, booking, tuning, fetch_token, venue: str):
+    def __init__(self, runtime, booking, tuning, recover_auth, venue: str):
         self.venue = venue
         self.tag = runtime.venue_label(venue)
         super().__init__(f"leak:{venue}", f"{self.tag} 检漏")
         self.runtime = runtime
         self.booking = booking
         self.tuning = tuning
-        self.fetch_token = fetch_token
+        # 统一鉴权恢复入口；区别于本任务"整轮只恢复一次"的调用策略。
+        self.request_auth_recovery = recover_auth
         self.state = runtime.jobs.state(venue).leak
         self._next_check = time.monotonic()
 
@@ -144,13 +145,14 @@ class LeakTask(Task):
     async def _recover_auth(self, failure: dict) -> dict:
         """整轮只恢复一次鉴权：取得新 Token 后由下一轮重新查询。"""
         self.state.msg = "鉴权失败，正在自动获取 Token"
-        token = await self.fetch_token()
+        outcome = await self.request_auth_recovery(
+            failure.get("token", ""), action="检漏查询")
         if self.stop_requested:
             return self._stopped()
-        if token.get("ok"):
+        if outcome.get("ok"):
             self.state.msg = "已取得新 Token，下一轮重新查询"
         else:
-            self.state.msg = f"Token 恢复失败：{token.get('msg') or '未知错误'}"
+            self.state.msg = f"Token 恢复失败：{outcome.get('msg') or '未知原因'}"
         return failure
 
     async def _scan_date(self, date: str, progress: LeakRound) -> _Round:
@@ -276,7 +278,7 @@ class LeakTask(Task):
         self.state.scanning = False
 
 
-def start_leak(runtime, booking, tuning, fetch_token, venue: str) -> dict:
+def start_leak(runtime, booking, tuning, recover_auth, venue: str) -> dict:
     gym = runtime.venue(venue)
     if not gym.supports_leak:
         return {"ok": False, "msg": f"{gym.label} 不支持检漏模式"}
@@ -290,7 +292,7 @@ def start_leak(runtime, booking, tuning, fetch_token, venue: str) -> dict:
     state.found = None
     state.scanning = False
     state.round = LeakRound()
-    runtime.jobs.register(LeakTask(runtime, booking, tuning, fetch_token, venue))
+    runtime.jobs.register(LeakTask(runtime, booking, tuning, recover_auth, venue))
     log.info("%s 检漏模式已启动", gym.label)
     return {"ok": True}
 

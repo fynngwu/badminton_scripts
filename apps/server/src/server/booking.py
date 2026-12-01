@@ -9,8 +9,8 @@ from datetime import datetime
 from uuid import uuid4
 
 from server.utils.http import (
-    BASE_URL, classify_order_reply, get_cffi_session, get_order_once,
-    is_auth_fail, limited_get, save_order_once,
+    BASE_URL, classify_order_reply, get_cffi_session, get_order_once, is_auth_fail,
+    limited_get, save_order_once,
 )
 from server.structures.common import ReservationTarget
 from server.structures.order import Order, OrderAttempt
@@ -47,12 +47,14 @@ class Booking:
     """Owns order coordination and the order list; venues live in Runtime."""
 
     ORDER_CONFIRM_GRACE = 10.0
+    # 鉴权恢复后的重试次数：查询类接口（订单列表等）允许重试一次，下单类不重试。
+    AUTH_RETRY = 1
 
-    def __init__(self, runtime: Runtime, vids, tuning, fetch_token):
+    def __init__(self, runtime: Runtime, vids, tuning, recover_auth):
         self.runtime = runtime
         self.vids = vids
         self.tuning = tuning
-        self.fetch_token = fetch_token
+        self.recover_auth = recover_auth
         self.current_order: OrderAttempt | None = None
         self.orders: list[Order] = []
         self.orders_error = "尚未查询"
@@ -64,7 +66,7 @@ class Booking:
         court = gym.court(court_no) if gym else None
         if court is None:
             return False
-        result = await self.query_court(venue, court, date)
+        result = await self.query_court(venue, court, date, recover=True)
         live = apply_refresh(self.runtime, venue, court_no, result, date)
         if live is None:
             await self.publish_refresh_error(
@@ -79,23 +81,35 @@ class Booking:
 
     async def query_court(self, venue: str, court: Court, date: str,
                           timeout: float | None = None, *,
-                          quiet: bool = False) -> dict:
+                          quiet: bool = False, recover: bool = False) -> dict:
+        """查询一块场地；鉴权失败时按需恢复 Token 后重试一次。
+
+            recover=False 只报告 auth_fail，由外层整轮恢复（检漏一轮只恢复一次）。
+        """
         gym = self.runtime.venue(venue)
-        try:
-            query = get_order_once(
-                gym.id, gym.name, court.id, court.name, date,
-                self.runtime.token, self.runtime.config.user.id, quiet=quiet)
-            result = await asyncio.wait_for(query, timeout) if timeout else await query
+        for attempt in range(1 + (self.AUTH_RETRY if recover else 0)):
+            token = self.runtime.token
+            try:
+                query = get_order_once(
+                    gym.id, gym.name, court.id, court.name, date,
+                    token, self.runtime.config.user.id, quiet=quiet)
+                result = await asyncio.wait_for(query, timeout) if timeout else await query
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not quiet:
+                    log.warning("%s 刷新 %s 失败: %s", gym.label, court.name, exc)
+                return {"ok": False, "auth_fail": False, "error": str(exc),
+                        "venue_id": gym.id, "court_id": court.id}
             result["venue_id"] = gym.id
             result["court_id"] = court.id
-            return result
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if not quiet:
-                log.warning("%s 刷新 %s 失败: %s", gym.label, court.name, exc)
-            return {"ok": False, "error": str(exc),
-                    "venue_id": gym.id, "court_id": court.id}
+            result["token"] = token
+            if not result.get("auth_fail"):
+                return result
+            if attempt == self.AUTH_RETRY:
+                return result
+            await self.recover_auth(token, action="查询")
+        return result
 
     async def probe(self, venue: str, date: str, court_no: str) -> dict:
         """One probe against the first court in the RefreshTask pool snapshot."""
@@ -103,10 +117,7 @@ class Booking:
         court = gym.court(court_no) if gym else None
         if court is None:
             return {"ok": False, "venue": venue, "date": date, "msg": "探测场地已不存在"}
-        result = await self.query_court(venue, court, date)
-        if not result.get("ok") and result.get("auth_fail"):
-            token_result = await self.fetch_token()
-            log.info("%s 探测恢复凭证: %s", gym.label, token_result["msg"])
+        result = await self.query_court(venue, court, date, recover=True)
         if result.get("ok"):
             live = apply_refresh(self.runtime, venue, court_no, result, date)
             if live is not None:
@@ -259,8 +270,12 @@ class Booking:
                 self.release_order(order)
                 return "cancelled", "任务已停止：未发出预约请求", {}
             order.phase = "sending"
-            reply = await self._save_order(
-                order.vid, order, self.runtime.token, should_stop)
+            # 记录实际发送所用的 Token：鉴权失败时据此判断是否需要恢复。
+            token = self.runtime.token
+            reply = await self._save_order(order.vid, order, token, should_stop)
+            if reply.get("auth_fail"):
+                # 下单保持单次发送、不重试；只恢复凭证供后续操作使用。
+                await self.recover_auth(token, action="下单")
             if reply.get("sent") is False:
                 # 限流放弃或等待期间停止：没有发出请求，不产生订单核对义务。
                 self.release_order(order)
@@ -335,7 +350,7 @@ class Booking:
     async def _save_order(self, vid: str, order: OrderAttempt,
                           token: str, should_stop: Callable[[], bool]) -> dict:
         user = self.runtime.config.user
-        return await save_order_once(
+        reply = await save_order_once(
             vid=vid, venue_id=order.target.venue_id,
             venue_name=order.venue_name,
             court_id=order.target.court_id,
@@ -347,6 +362,11 @@ class Booking:
             # 下单发送限流按预约模式处理：自动模式不等待，直接在触发时刻发出。
             mode=order.scope, should_stop=should_stop,
         )
+        if reply.get("uncertain"):
+            # 超时或连接中断：结果不明，不能当作鉴权失败处理。
+            return reply
+        # 响应中的 http_status 与实际状态码一致；非 JSON 响应只有状态码可用。
+        return {**reply, "auth_fail": is_auth_fail(reply, reply.get("http_status"))}
 
     async def publish_order_result(self, venue: str, court_no: str,
                                    court_name: str, date: str,
@@ -383,16 +403,20 @@ class Booking:
 
     async def _order_api(self, endpoint, *, method="GET", params=None,
                          payload=None, recover=True):
+        """订单接口：鉴权失败时恢复 Token。只读接口恢复后重试一次。
+
+            所有订单接口都是单次发送；取消类调用传 recover=False，只恢复凭证不重试，
+            取消结果仍按现有流程核对。
+        """
         url = BASE_URL + "/api/blade-app/qywx/" + endpoint
-        for attempt in range(2 if recover else 1):
+        retries = self.AUTH_RETRY if recover else 0
+        for attempt in range(1 + retries):
             token = self.runtime.token
             if not token:
-                if recover and attempt == 0:
-                    log.warning(
-                        "订单查询 %s 无有效 Token，自动获取 Token…", endpoint)
-                    if (await self.fetch_token()).get("ok"):
-                        continue
-                raise RuntimeError("未取得有效 Token")
+                if attempt == retries:
+                    raise RuntimeError("未取得有效 Token")
+                await self.recover_auth(token, action=f"订单接口 {endpoint}")
+                continue
             query = {**(params or {}), "userid": self.runtime.config.user.id,
                      "token": token}
             if method == "GET":
@@ -408,15 +432,11 @@ class Booking:
                 result = {}
             if not isinstance(result, dict):
                 raise RuntimeError("订单接口响应格式异常")
-            if response.status_code in (401, 403) or is_auth_fail(result):
-                if recover and attempt == 0:
-                    log.warning(
-                        "订单查询 %s 鉴权失败：HTTP %d | code=%s | msg=%s，自动获取 Token…",
-                        endpoint, response.status_code, result.get("code"),
-                        result.get("msg", ""))
-                    if (await self.fetch_token()).get("ok"):
-                        continue
-                raise RuntimeError("订单接口鉴权失败")
+            if is_auth_fail(result, response.status_code):
+                if attempt == retries:
+                    raise RuntimeError(f"订单接口鉴权失败（HTTP {response.status_code}）")
+                await self.recover_auth(token, action=f"订单接口 {endpoint}")
+                continue
             if response.status_code != 200 or result.get("success") is not True:
                 raise RuntimeError(
                     f"订单接口失败（HTTP {response.status_code}）："

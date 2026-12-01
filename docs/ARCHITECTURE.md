@@ -35,7 +35,7 @@ apps/server/src/server/
 ├── engine.py              Engine 装配：运行时根节点、配置热重载、凭证存储、VidPool、
 │                          CollectorLink、任务入口 control_job、生命周期与跨天重启、日志缓冲
 ├── booking.py             Booking：查询/刷新场地、全部下单入口 reserve_target、
-│                          当前订单协调、订单列表刷新/取消/核对、鉴权失败恢复
+│                          当前订单协调、订单列表刷新/取消/核对（鉴权失败统一交给 Engine）
 ├── device.py              CredentialStore（唯一凭证写入点）与 CollectorLink（唯一采集端连接）
 ├── diagnostics/snapshot.py 命令行诊断快照（运行态 + 采集端 + 可疑日志），不上传
 ├── structures/
@@ -170,7 +170,30 @@ Runtime（state.py）
 ### 5.4 主服务 → 预约网站（`utils/http.py`）
 
 - `BASE_URL = https://reservation.sustech.edu.cn`；查询 `getOrderTimeConfigList`，下单 `saveOrder`，订单 `getOrderPageListByParam` / `getOrderDetailByParam` / `operatOrder`，验证码 `captcha/generate/d` + `captcha/check/d`，自动配置 `getAppGymPageByCustomerId`（场馆）与 `getAppGroundPageByGymId`（场地），两者共用 14 次 / 8.7 秒的 GET 限流。
-- 鉴权失败（401/403 或业务鉴权失败）时在当前调用链内重新获取 Token 并重试一次；`saveOrder` 是**单次发送、不重试**。
+- `is_auth_fail(payload, status)` 是**唯一的鉴权失败判断**：HTTP 401/403（`AUTH_STATUS`）或业务响应中的鉴权错误（`msg` 含「鉴权失败」、token 失效/无效/过期，`code` 为 401/403）。查询场地的 `get_order_once()` 与下单的 `save_order_once()` 都用它标记 `auth_fail`；`_get_data()`（场馆/场地下发）按同一判断抛 `AuthRejected`。`saveOrder` 超时或连接中断时结果是 `uncertain`，不会被当作鉴权失败。
+- 所有业务请求入口遵循同一结构：`result = await request_once()`；`if result.auth_fail: await recover_auth(token_used)`；再按各自规则处理 `result`。
+
+### 5.5 统一鉴权恢复（`Engine.recover_auth`）
+
+```python
+async def recover_auth(failed_token, action):
+    async with token_fetch_lock:                       # 全进程唯一的 Token 锁
+        if runtime.token != failed_token:
+            return 已恢复                                  # 其他请求已经换过 Token
+        result = await _refresh_token_once()            # 复用 CollectorLink.request_refresh
+        if not result.ok or runtime.token == failed_token:
+            reload_config(force=True)                   # 采集端随后补报的凭证
+    # 锁外：完整配置时会请求一次同步，并发布 config.updated
+    return 恢复成功 / 恢复失败(原因)
+```
+
+- **不重入锁**：`recover_auth` 内部只获取一次 `_token_fetch_lock`，刷新走 `_refresh_token_once()`；`fetch_token()` 同样在持锁时调用它。调用方一律在锁外调用 `recover_auth`，不会出现重复获取同一把锁的死锁。
+- **合并并发恢复**：同一批请求因同一个旧 Token 失败时，第一个进入锁的请求执行刷新，其余请求在锁内看到 Token 已变化，直接复用结果；刷新失败时它们同样共享失败原因，不会各自反复请求采集端。
+- **恢复成功后**：查询类接口重试一次（场地查询 `query_court(recover=True)`、订单列表与订单详情）；下单 `saveOrder` 保持单次发送，鉴权失败只恢复凭证、不重发，本次结果记为「鉴权失败（已自动恢复 Token，本次不重发）」；取消订单传 `recover=False`，只恢复凭证、不重试，结果仍按现有订单核对流程确认。
+- **检漏**：整轮查询共用一次恢复（`_recover_auth`），本轮结束后由下一轮重新查询，不逐场地恢复。
+- **配置同步**：`setup.sync_config()` 抛 `AuthRejected` 时同样走 `recover_auth(credential.token)`，随后用新凭证重查一次。
+- 日志统一为 `[鉴权] <动作>鉴权失败，正在自动获取 Token` / `[鉴权] Token 恢复成功` / `[鉴权] Token 恢复失败：<原因>`；动作取「查询」「下单」「订单接口 <endpoint>」「检漏查询」「配置同步」。
+- 采集端凭证捕获流程（`CollectorLink.request_refresh`）、单 Operation 调度架构与 14 次 / 8.7 秒 GET 限流、4s 下单最小间隔均不变。
 
 ## 6. 调度器
 

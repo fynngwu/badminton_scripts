@@ -128,19 +128,33 @@ async def limited_get(url, *, court_name="", quiet: bool = False, method: str = 
         raise
 
 
-def is_auth_fail(payload: dict) -> bool:
+AUTH_STATUS = (401, 403)
+
+
+def is_auth_fail(payload: dict | None, status: int | None = None) -> bool:
+    """业务接口是否因鉴权失败：HTTP 401/403，或业务响应中的鉴权错误。
+
+        所有业务请求入口共用这一个判断，避免各处分别写状态码与 msg 匹配。
+        status 为 None 表示调用方无法提供状态码（如只拿到业务响应体）。
+    """
+    if status in AUTH_STATUS:
+        return True
+    payload = payload if isinstance(payload, dict) else {}
     message = str(payload.get("msg", "") or "")
     if "鉴权失败" in message:
         return True
     low = message.lower()
     if "token" in low and ("失效" in message or "无效" in message or "过期" in message):
         return True
-    return payload.get("code") in (401, 403)
+    return payload.get("code") in AUTH_STATUS
 
 
 def classify_order_reply(reply: dict) -> tuple[str, str]:
     if reply.get("success"):
         return "ok", "✅ 预约成功"
+    if reply.get("auth_fail"):
+        # 下单是单次发送：鉴权失败只说明请求被拒，本次不重发。
+        return "error", "❌ 鉴权失败（已自动恢复 Token，本次不重发）"
     if reply.get("uncertain"):
         return "uncertain", "⚠ 结果不明确，正在核对订单"
     message = str(reply.get("msg", "") or "")
@@ -163,7 +177,7 @@ async def _get_data(url: str, params: dict, what: str, method: str = "GET") -> o
                                      method=method)
     except Exception as exc:
         raise RuntimeError(f"{what}查询网络异常: {exc}") from None
-    if response.status_code in (401, 403):
+    if response.status_code in AUTH_STATUS:
         raise AuthRejected(f"{what}查询被拒绝（HTTP {response.status_code}）")
     if response.status_code != 200:
         raise RuntimeError(f"{what}查询 HTTP {response.status_code}")
@@ -222,7 +236,10 @@ async def list_grounds_once(
 async def get_order_once(venue_id: str, venue_name: str, court_id: str,
                          court_name: str, date: str, token: str, user_id: str,
                          timeout: float = 4.0, *, quiet: bool = False) -> dict:
-    """Query one court's time blocks and the venue booking rules."""
+    """Query one court's time blocks and the venue booking rules.
+
+        鉴权失败（HTTP 401/403 或业务鉴权错误）统一标记 auth_fail，由调用方决定是否恢复。
+    """
     try:
         response = await limited_get(
             URL_QUERY, court_name=f"[{venue_name}] {court_name}", quiet=quiet,
@@ -232,15 +249,19 @@ async def get_order_once(venue_id: str, venue_name: str, court_id: str,
     except Exception as exc:
         return {"ok": False, "auth_fail": False, "error": f"网络异常: {exc}"}
 
-    if response.status_code != 200:
-        return {"ok": False, "auth_fail": False, "error": f"HTTP {response.status_code}"}
     try:
         payload = response.json()
     except Exception:
+        payload = None
+    auth_fail = is_auth_fail(payload, response.status_code)
+    if response.status_code != 200:
+        return {"ok": False, "auth_fail": auth_fail,
+                "error": f"HTTP {response.status_code}"}
+    if not isinstance(payload, dict):
         return {"ok": False, "auth_fail": False, "error": "non-json"}
     if not payload.get("success"):
         message = str(payload.get("msg", "") or "")
-        return {"ok": False, "auth_fail": is_auth_fail(payload),
+        return {"ok": False, "auth_fail": auth_fail,
                 "error": message or f"success=false (code={payload.get('code')})"}
 
     avail: dict[str, str] = {}
@@ -342,8 +363,9 @@ async def save_order_once(
             json=payload, timeout=6.0)
         elapsed_ms = int((time.monotonic() - started) * 1000)
         returned_at = format_stamp()
+        http_status = response.status_code
         log.info("← 下单 %s 返回 @ %s (+%dms): HTTP %d | %s",
-                 tag, returned_at[11:], elapsed_ms, response.status_code,
+                 tag, returned_at[11:], elapsed_ms, http_status,
                  response.text[:180])
         try:
             result = response.json()
@@ -354,8 +376,11 @@ async def save_order_once(
         returned_at = format_stamp()
         log.warning("✗ 下单 %s 异常 (+%dms): %s", tag, elapsed_ms, exc)
         result = {"success": False, "msg": str(exc), "uncertain": True}
+        http_status = None
     if not isinstance(result, dict):
         result = {"success": False, "msg": "响应格式异常", "uncertain": True}
+    if http_status is not None:
+        result.setdefault("http_status", http_status)
     result.setdefault("sent_at", sent_at)
     result.setdefault("returned_at", returned_at)
     result.setdefault("elapsed_ms", elapsed_ms)

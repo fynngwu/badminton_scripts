@@ -266,7 +266,7 @@ class Engine:
         self.config_error = ""
         self.vids = VidPool(self.runtime, self.tuning)
         self.booking = Booking(
-            self.runtime, self.vids, self.tuning, self.fetch_token)
+            self.runtime, self.vids, self.tuning, self.recover_auth)
         self.refresh = RefreshTaskManager(self.runtime, self.booking, self.tuning)
         self.orders = OrdersTaskManager(self.runtime, self.booking)
         self._token_fetch_lock = asyncio.Lock()
@@ -512,7 +512,7 @@ class Engine:
         if name == "leak":
             if running:
                 return start_leak(self.runtime, self.booking, self.tuning,
-                                  self.fetch_token, venue)
+                                  self.recover_auth, venue)
             return await stop_leak(self.runtime, venue)
         if name == "refresh":
             if running:
@@ -683,12 +683,48 @@ class Engine:
         if only_if_idle and self._token_fetch_lock.locked():
             return {"ok": False, "msg": REFRESH_BUSY}
         async with self._token_fetch_lock:
-            result = await self.link.request_refresh()
-        if result["ok"]:
-            # 只有首次需要业务配置时才自动生成；同一账号的 Token 刷新只更新内存凭证。
+            result = await self._refresh_token_once()
+        await self._after_token_refresh()
+        return result
+
+    async def recover_auth(self, failed_token: str, *, action: str) -> dict:
+        """业务接口鉴权失败后的统一恢复入口。
+
+        调用方在锁外调用；锁内先比较 Token：同一批并发请求因同一个旧 Token 失败时，
+        只有一个请求真正刷新，其余等待者直接复用恢复结果（包括失败）。
+        刷新只更新内存凭证；凭证仍未变化时强制读取一次配置，以便拿到采集端随后补报的
+        Token。整次恢复只获取一次 _token_fetch_lock。
+        """
+        async with self._token_fetch_lock:
+            if self.runtime.token and self.runtime.token != failed_token:
+                log.info("[鉴权] %s鉴权失败，Token 已被其他请求恢复", action)
+                return {"ok": True, "msg": "Token 已由其他请求恢复"}
+            log.info("[鉴权] %s鉴权失败，正在自动获取 Token", action)
+            result = await self._refresh_token_once()
+            if not result.get("ok") or self.runtime.token == failed_token:
+                self.reload_config(force=True)
+        if self.ready:
+            # 同一账号的 Token 刷新只更新内存凭证；需要业务配置时才自动生成。
             await self.request_sync(automatic=True)
         await self.runtime.bus.publish("config.updated", self.public_config())
-        return result
+        if self.runtime.token and self.runtime.token != failed_token:
+            log.info("[鉴权] Token 恢复成功")
+            return {**result, "ok": True}
+        reason = result.get("msg") or "采集端没有返回新 Token"
+        log.warning("[鉴权] Token 恢复失败：%s", reason)
+        return {**result, "ok": False, "msg": reason}
+
+    async def _refresh_token_once(self) -> RefreshOutcome:
+        """在持有 _token_fetch_lock 时执行一次采集端刷新；调用方不得再获取该锁。"""
+        if not self.link.config.configured:
+            return {"ok": False, "msg": "config.toml 未配置采集端（[device] host）"}
+        return await self.link.request_refresh()
+
+    async def _after_token_refresh(self) -> None:
+        if self.ready:
+            # 同一账号的 Token 刷新只更新内存凭证；需要业务配置时才自动生成。
+            await self.request_sync(automatic=True)
+        await self.runtime.bus.publish("config.updated", self.public_config())
 
     async def system_state(self) -> dict:
         return self._system()
@@ -778,9 +814,8 @@ class Engine:
             try:
                 await setup.sync_config(credential, path)
             except AuthRejected:
-                # 缓存凭证可能已过期：直接请求采集端刷新，再用最新完整凭证重新查询。
-                log.info("[配置] 鉴权失败，自动请求新 Token")
-                result = await self.link.request_refresh()
+                # 缓存凭证可能已过期：走统一恢复入口，再用最新完整凭证重新查询。
+                result = await self.recover_auth(credential.token, action="配置同步")
                 if not result["ok"]:
                     return self._setup_failed(result["msg"])
                 new_credential = self.credentials.credential
