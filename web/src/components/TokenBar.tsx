@@ -3,7 +3,7 @@ import {
   Chip, Input, Label, ListBox, Select, TextField,
 } from '@heroui/react'
 import { BusyButton, Hint } from './Feedback'
-import type { DeviceState } from '../types'
+import type { DeviceState, SystemState } from '../types'
 
 const DATES = [
   { id: '0', label: '今天' },
@@ -11,24 +11,45 @@ const DATES = [
   { id: '2', label: '后天' },
 ]
 
+function configHint(system: SystemState, tokenSet: boolean): string {
+  if (system.syncing) return '正在查询场馆与场地…'
+  if (!tokenSet) return '尚未取得 Token'
+  return system.needs_sync ? '账号或场馆配置待同步' : '账号与场馆配置已就绪'
+}
+
 const DEVICE_LABEL = {
   offline: { label: '采集端离线', color: 'default' },
   online: { label: '采集端在线', color: 'success' },
   refreshing: { label: '采集端刷新中', color: 'warning' },
 } as const
 
-export function TokenBar({ device, tokenSet, offset, targetDate, onOffset, onSaveToken, onFetchToken }: {
+/** 是否已有场馆：没有场馆时 TokenBar 也用于首次初始化界面，日期选择不可用。 */
+export function TokenBar({ device, system, tokenSet, venue, offset, targetDate, onOffset, onSaveToken, onFetchToken, onSyncConfig }: {
   device: DeviceState | null
+  system: SystemState
   tokenSet: boolean
+  venue: boolean
   offset: number
   targetDate: string
   onOffset: (value: number) => Promise<void>
   onSaveToken: (value: string) => Promise<boolean>
   onFetchToken: () => Promise<void>
+  onSyncConfig: () => Promise<void>
 }) {
   const [token, setToken] = useState('')
   const [saving, setSaving] = useState(false)
+  const [syncing, setSyncing] = useState(false)
   const status = device ? DEVICE_LABEL[device.status] : { label: '采集端状态同步中', color: 'default' as const }
+  const busy = syncing || system.syncing
+
+  const sync = async () => {
+    setSyncing(true)
+    try {
+      await onSyncConfig()
+    } finally {
+      setSyncing(false)
+    }
+  }
 
   const save = async () => {
     if (!token.trim()) return
@@ -59,28 +80,41 @@ export function TokenBar({ device, tokenSet, offset, targetDate, onOffset, onSav
           🔑 自动获取 Token
         </BusyButton>
       </div>
-      <Select
-        className="w-32"
-        value={String(offset)}
-        onChange={(value) => value != null && void onOffset(Number(value))}
-      >
-        <Label>日期</Label>
-        <Select.Trigger><Select.Value /><Select.Indicator /></Select.Trigger>
-        <Select.Popover>
-          <ListBox>
-            {DATES.map((date) => (
-              <ListBox.Item key={date.id} id={date.id} textValue={date.label}>
-                {date.label}<ListBox.ItemIndicator />
-              </ListBox.Item>
-            ))}
-          </ListBox>
-        </Select.Popover>
-      </Select>
-      <Hint>目标：{targetDate || '-'}</Hint>
+      <div className="flex flex-col items-start gap-1">
+        <BusyButton variant="secondary" busy={busy} isDisabled={!tokenSet} onPress={sync}>
+          🔄 同步配置
+        </BusyButton>
+        <Hint>{configHint(system, tokenSet)}</Hint>
+      </div>
+      {venue && (
+        <>
+          <Select
+            className="w-32"
+            value={String(offset)}
+            onChange={(value) => value != null && void onOffset(Number(value))}
+          >
+            <Label>日期</Label>
+            <Select.Trigger><Select.Value /><Select.Indicator /></Select.Trigger>
+            <Select.Popover>
+              <ListBox>
+                {DATES.map((date) => (
+                  <ListBox.Item key={date.id} id={date.id} textValue={date.label}>
+                    {date.label}<ListBox.ItemIndicator />
+                  </ListBox.Item>
+                ))}
+              </ListBox>
+            </Select.Popover>
+          </Select>
+          <Hint>目标：{targetDate || '-'}</Hint>
+        </>
+      )}
       {device?.last_refresh && device.status !== 'refreshing' && (
         <p role="status" className={`basis-full text-xs ${device.last_refresh.ok ? 'text-success' : 'text-danger'}`}>
           最近刷新：{device.last_refresh.msg}
         </p>
+      )}
+      {system.setup_error && (
+        <p role="alert" className="basis-full text-xs text-danger">配置同步失败：{system.setup_error}</p>
       )}
     </div>
   )

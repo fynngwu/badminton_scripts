@@ -4,7 +4,7 @@ import {
 } from '@heroui/react'
 import { api } from './api'
 import { useAppStore } from './store'
-import type { VenueConfig } from './types'
+import type { Config, SystemState, VenueConfig } from './types'
 import { VenueTabs } from './components/VenueTabs'
 import { TokenBar } from './components/TokenBar'
 import { Controls } from './components/Controls'
@@ -17,6 +17,14 @@ const VIEW_KEY = 'court-view-venue'
 
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error)
+}
+
+function setupTitle(config: Config, system: SystemState): string {
+  if (system.syncing || config.syncing) return '正在生成场馆配置'
+  if (config.error) return '配置文件读取失败'
+  if (system.setup_error) return '配置同步失败'
+  if (config.ready) return '场馆配置不完整'
+  return '尚未生成场馆配置'
 }
 
 export function App() {
@@ -91,8 +99,21 @@ export function App() {
       const result = await api.fetchToken()
       if (result.ok) toast.success(result.msg)
       else toast.danger(result.msg)
+      // 取得新凭证后 Server 会自动同步配置；这里再拉一次状态，立即显示新场馆。
+      await refresh()
     } catch (error) {
       toast.danger(`请求失败：${errorText(error)}`)
+    }
+  }
+
+  const syncConfig = async () => {
+    try {
+      const result = await api.syncConfig()
+      if (result.ok) toast.success(result.msg)
+      else toast.danger(result.msg)
+      if (!store.connected) await refresh()
+    } catch (error) {
+      toast.danger(`同步配置失败：${errorText(error)}`)
     }
   }
 
@@ -144,6 +165,7 @@ export function App() {
     try {
       const result = await api.reserve({ venue: current, court_no: court, start, end, date: targetDate })
       if (result.accepted) toast.success(`提交中：${court} ${start}-${end}`)
+      else if (result.kind === 'setup') toast.warning(result.msg || '尚未生成场馆配置')
       else toast.warning([result.label, result.msg].filter(Boolean).join(' · ') || '无法提交')
     } catch (error) {
       toast.danger(`请求失败：${errorText(error)}`)
@@ -151,8 +173,13 @@ export function App() {
   }
 
   const refreshOrders = async () => {
-    try { await api.orders(); if (!store.connected) await refresh() }
-    catch (error) { toast.danger(`查询失败：${errorText(error)}`) }
+    try {
+      const result = await api.orders()
+      if (result.kind === 'setup') { toast.warning(result.msg || '尚未生成场馆配置'); return }
+      if (!store.connected) await refresh()
+    } catch (error) {
+      toast.danger(`查询失败：${errorText(error)}`)
+    }
   }
 
   const cancelOrder = async (id: string) => {
@@ -169,13 +196,47 @@ export function App() {
   if (!config) {
     return <main className="flex min-h-screen items-center justify-center"><Spinner size="lg" /></main>
   }
-  if (!venue) {
+  // 尚未生成完整业务配置：只提供设备管理、凭证获取与配置同步；生成后由
+  // config.updated 自动进入正常预约界面。
+  if (!config.ready || !venue) {
     return (
-      <main className="mx-auto max-w-3xl p-6">
-        <Alert status="danger"><Alert.Indicator /><Alert.Content>
-          <Alert.Title>没有可用场馆</Alert.Title>
-          <Alert.Description>{config.error || '请检查 config.toml 的 [venues.*] 配置。'}</Alert.Description>
-        </Alert.Content></Alert>
+      <main className="mx-auto flex max-w-6xl flex-col gap-4 px-4 py-6">
+        <header className="flex flex-wrap items-center gap-3">
+          <h1 className="text-xl font-semibold">场馆预约助手</h1>
+          <Chip variant="soft" color={store.connected ? 'success' : 'warning'}>
+            {store.connected ? '实时已连接' : '实时连接中断'}
+          </Chip>
+        </header>
+
+        <Alert status={config.error || store.system.setup_error ? 'danger' : 'accent'}>
+          <Alert.Indicator />
+          <Alert.Content>
+            <Alert.Title>{setupTitle(config, store.system)}</Alert.Title>
+            <Alert.Description>
+              {config.error || store.system.setup_error
+                || '先「自动获取 Token」，Server 会查询账号、场馆与场地并自动生成配置。'}
+            </Alert.Description>
+          </Alert.Content>
+        </Alert>
+
+        <Card>
+          <Card.Content className="flex flex-col gap-4">
+            <TokenBar
+              device={store.connected ? store.device : null}
+              system={store.system}
+              tokenSet={config.order.token_set}
+              venue={false}
+              offset={0}
+              targetDate=""
+              onOffset={async () => undefined}
+              onSaveToken={saveToken}
+              onFetchToken={fetchToken}
+              onSyncConfig={syncConfig}
+            />
+          </Card.Content>
+        </Card>
+
+        <LogPanel logs={store.logs} connected={store.connected} />
       </main>
     )
   }
@@ -204,12 +265,15 @@ export function App() {
             onChange={(key) => { setCurrent(key); sessionStorage.setItem(VIEW_KEY, key) }} />
           <TokenBar
             device={store.connected ? store.device : null}
-            tokenSet={store.device?.token_set ?? false}
+            system={store.system}
+            tokenSet={config.order.token_set}
+            venue
             offset={venue.offset_days}
             targetDate={venue.target_date}
             onOffset={changeOffset}
             onSaveToken={saveToken}
             onFetchToken={fetchToken}
+            onSyncConfig={syncConfig}
           />
           <Controls jobs={store.jobs} connected={store.connected} onJob={controlJob} />
         </Card.Content>

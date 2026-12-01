@@ -31,6 +31,10 @@ export type Config = {
   venues: Record<string, VenueConfig>
   venue_order: string[]
   default_venue: string
+  /** 已加载完整业务配置（用户资料与场馆场地都来自当前凭证账号）。 */
+  ready: boolean
+  /** 正在查询业务数据并生成配置。 */
+  syncing: boolean
   error: string
 }
 
@@ -161,6 +165,26 @@ export type LeakRecord = {
 
 export type TokenRefreshOutcome = { ok: boolean; msg: string }
 
+/** 下单受理结果；配置未生成时 kind 为 setup，前端提示先获取 Token 与同步配置。 */
+export type ReserveOutcome = {
+  accepted: boolean
+  kind?: string
+  label?: string
+  msg?: string
+}
+
+/** 订单列表查询；配置未生成时 kind 为 setup。 */
+export type OrdersOutcome = OrdersState & { kind?: string }
+
+/** 配置初始化的状态：是否需要同步、是否正在同步、上一次失败的原因。 */
+export type SystemState = {
+  needs_sync: boolean
+  setup_error: string
+  config_error: string
+  ready: boolean
+  syncing: boolean
+}
+
 export type DeviceState = {
   status: 'offline' | 'online' | 'refreshing'
   device: string
@@ -178,6 +202,7 @@ export type Snapshot = {
   orders: OrdersState
   order: OrderState
   device: DeviceState
+  system: SystemState
 }
 
 export type SseEvent = {
@@ -195,5 +220,6 @@ export type Store = {
   orders: OrdersState
   order: OrderState
   device: DeviceState | null
+  system: SystemState
   connected: boolean
 }

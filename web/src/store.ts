@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useReducer } from 'react'
 import type {
   Config, DeviceState, Jobs, LeakRecord, LogEntry, OrderState, OrdersState, RefreshResult,
-  Snapshot, SseEvent, Store,
+  Snapshot, SseEvent, Store, SystemState,
 } from './types'
 
 type Notice = {
@@ -30,6 +30,7 @@ const initial: AppStore = {
   orders: { ok: false, msg: '尚未查询', orders: [] },
   order: { busy: false },
   device: null,
+  system: { needs_sync: false, setup_error: '', config_error: '', ready: false, syncing: false },
   connected: false,
   notice: null,
 }
@@ -48,6 +49,7 @@ function snapshotState(data: Snapshot, live: boolean): AppStore {
     orders: data.orders,
     order: data.order,
     device: data.device,
+    system: data.system,
     connected: live,
   }
 }
@@ -85,6 +87,7 @@ function reducer(state: AppStore, action: Action): AppStore {
   }
   if (topic === 'config.updated') return { ...state, config: data as Config }
   if (topic === 'device.updated') return { ...state, device: data as DeviceState }
+  if (topic === 'system.updated') return { ...state, system: data as SystemState }
   if (topic === 'orders.updated') return { ...state, orders: data as OrdersState }
   if (topic === 'order.state') return { ...state, order: data as OrderState }
   if (topic === 'leak.found') {
@@ -127,6 +130,7 @@ export function useAppStore() {
     })
     for (const topic of [
       'jobs', 'log', 'refresh.result', 'refresh.reset', 'config.updated', 'device.updated',
+      'system.updated',
       'order.result', 'order.state', 'orders.updated', 'leak.found',
     ]) listen(topic)
     return () => source.close()
