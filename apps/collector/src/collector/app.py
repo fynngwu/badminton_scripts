@@ -118,10 +118,13 @@ async def refresh_credential(inbox: CredentialInbox, worker: WindowWorker,
                             timeout: float) -> Credential | None:
     """一次刷新请求对应一次窗口刷新：先登记等待，再操作窗口，最后等待新 Token。"""
     inbox.waiter = asyncio.get_running_loop().create_future()
+    deadline = time.monotonic() + timeout
     try:
         log.info("[refresh] 触发窗口刷新，最多等待新 Token %.1fs", timeout)
         await worker.run()
-        return await asyncio.wait_for(inbox.waiter, timeout=timeout)
+        # timeout 是整次刷新的预算：扣除窗口操作已用时间，避免主服务先判定超时。
+        return await asyncio.wait_for(inbox.waiter,
+                                      timeout=max(0.0, deadline - time.monotonic()))
     except asyncio.TimeoutError:
         log.warning("[refresh] %.1fs 内未捕获新 Token", timeout)
         return None

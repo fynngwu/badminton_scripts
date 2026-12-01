@@ -61,7 +61,7 @@ def _user_from(data) -> dict | None:
     return user if all(user.values()) else None
 
 
-def _deliver(credentials: dict) -> None:
+def _deliver(credentials: dict) -> bool:
     request = urllib.request.Request(
         INBOX, data=json.dumps(credentials).encode("utf-8"),
         headers={"Content-Type": "application/json"}, method="POST")
@@ -71,8 +71,9 @@ def _deliver(credentials: dict) -> None:
             pass
     except OSError as failed:
         print(f"[{stamp}] [TOKEN] 投递失败: {failed}", file=sys.stderr, flush=True)
-        return
+        return False
     print(f"[{stamp}] [TOKEN] 已交付凭证 {credentials['kind']}", file=sys.stderr, flush=True)
+    return True
 
 
 def parse_issued_token(flow) -> str | None:
@@ -108,13 +109,16 @@ def capture_initial_credentials(flow) -> None:
     data = payload.get("data")
     user = _user_from(data)
     if user is None:
+        print(f"[{time.strftime('%H:%M:%S')}] [TOKEN] 用户资料不完整，等待下一次响应",
+              file=sys.stderr, flush=True)
         return
     echoed = data.get("token")
     if isinstance(echoed, str) and echoed and echoed != token:
         # 响应里的 Token 与请求不一致说明会话已被替换，这份资料不属于该 Token。
         return
-    initialized = True
-    _deliver({"kind": "credential", "token": token, "issued_at": _stamp(), "user": user})
+    if _deliver({"kind": "credential", "token": token, "issued_at": _stamp(), "user": user}):
+        # 投递成功才算初始化完成；失败时继续等待后续响应。
+        initialized = True
 
 
 def response(flow) -> None:
