@@ -29,9 +29,12 @@ VENUE_KEYS = ("badminton", "tennis")
 AUTO_FIELDS = ("slot_start", "slot_end", "save_order_at", "court_no", "daily_restart")
 # 平台用 status=1 表示开放；实测中关闭的场馆为 0，并附带维护说明。
 OPEN_STATUS = "1"
-TABLE_TENNIS_WORDS = ("乒乓球", "table tennis", "tabletennis")
-BADMINTON_WORDS = ("badminton", "羽毛球")
-TENNIS_WORDS = ("网球", "tennis")
+# 配置键 → 该运动场馆的完整名称。只做精确匹配，不做包含或前缀匹配：
+# 名称里含 tennis 的乒乓球场、练习场等不应被归到任何配置键。
+VENUE_NAMES = {
+    "badminton": ("润杨羽毛球馆",),
+    "tennis": ("欣园网球场",),
+}
 COURT_NUMBER = re.compile(r"^\s*(\d{1,3})\s*号场\s*$")
 PRACTICE_COURT = re.compile(r"^\s*练习场\s*([A-Z])\s*场\s*$")
 
@@ -46,25 +49,16 @@ class Candidate(TypedDict):
     courts: dict[str, str]
 
 
-def _classify(text: str) -> str:
-    """文字 → 配置键；先排除乒乓球等名字里含 tennis 的运动，避免误判成网球。"""
-    if any(word in text for word in TABLE_TENNIS_WORDS):
-        return ""
-    if any(word in text for word in BADMINTON_WORDS):
-        return "badminton"
-    if any(word in text for word in TENNIS_WORDS):
-        return "tennis"
-    return ""
-
-
 def venue_kind(record: dict) -> str:
-    """场馆属于哪个配置键：有运动类别时只看类别，类别缺失时再看名称与英文名。"""
-    category = str(record.get("groundCategoryName") or "").strip().lower()
-    if category:
-        return _classify(category)
-    name = str(record.get("name") or "")
-    english = str(record.get("englishName") or "")
-    return _classify(f"{name} {english}".lower())
+    """场馆属于哪个配置键：只有完整名称与已知场馆名称完全一致才算匹配。
+
+        名称不一致（包括乒乓球场、练习场等）一律返回空，不参与配置生成。
+    """
+    name = str(record.get("name") or "").strip()
+    for key, names in VENUE_NAMES.items():
+        if name in names:
+            return key
+    return ""
 
 
 def court_number(name: str) -> str:
