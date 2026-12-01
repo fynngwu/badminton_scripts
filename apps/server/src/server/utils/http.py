@@ -69,8 +69,13 @@ _get_starts: deque = deque()
 _get_lock = asyncio.Lock()
 
 
-async def limited_get(url, *, court_name="", quiet: bool = False, **kwargs):
-    """All GETs in this process share a 14 requests / 8.7 s budget."""
+async def limited_get(url, *, court_name="", quiet: bool = False, method: str = "GET",
+                       **kwargs):
+    """All queries in this process share a 14 requests / 8.7 s budget.
+
+        查询接口按平台实际实现有 GET 与 POST 两种（场地列表是 POST、参数仍在
+        query string 且无请求体），二者共用同一预算。
+    """
     async with _get_lock:
         while True:
             now = time.monotonic()
@@ -89,7 +94,11 @@ async def limited_get(url, *, court_name="", quiet: bool = False, **kwargs):
     if not quiet:
         log.debug("[GET %s] → 发送 @ %s", tag, sent)
     try:
-        response = await get_cffi_session().get(url, **kwargs)
+        session = get_cffi_session()
+        if method.upper() == "GET":
+            response = await session.get(url, **kwargs)
+        else:
+            response = await session.request(method.upper(), url, **kwargs)
         if not quiet:
             info = ""
             try:
@@ -143,9 +152,10 @@ class AuthRejected(RuntimeError):
     """服务端拒绝了 token：过期、被替换或与其它账号配对。"""
 
 
-async def _get_data(url: str, params: dict, what: str) -> object:
+async def _get_data(url: str, params: dict, what: str, method: str = "GET") -> object:
     try:
-        response = await limited_get(url, params=params, quiet=True, timeout=10.0)
+        response = await limited_get(url, params=params, quiet=True, timeout=10.0,
+                                     method=method)
     except Exception as exc:
         raise RuntimeError(f"{what}查询网络异常: {exc}") from None
     if response.status_code in (401, 403):
@@ -164,12 +174,12 @@ async def _get_data(url: str, params: dict, what: str) -> object:
     return payload.get("data")
 
 
-async def _page(url: str, params: dict, what: str) -> list[dict]:
+async def _page(url: str, params: dict, what: str, method: str = "GET") -> list[dict]:
     """Read one list endpoint page by page until `total` records are collected."""
     records: list[dict] = []
     page = 1
     while True:
-        data = await _get_data(url, {**params, "current": page, "size": 50}, what)
+        data = await _get_data(url, {**params, "current": page, "size": 50}, what, method)
         if not isinstance(data, dict) or not isinstance(data.get("records"), list):
             raise RuntimeError(f"{what}查询返回格式异常")
         page_records = [record for record in data["records"] if isinstance(record, dict)]
@@ -194,10 +204,14 @@ async def list_grounds_once(
     token: str,
     gym_id: str,
 ) -> list[dict]:
-    """Every court of one gym; paged until `total` records are collected."""
+    """Every court of one gym; paged until `total` records are collected.
+
+        平台该接口是 POST，但参数全部放在 query string，不发送请求体，
+        与 GET 的场馆列表共用查询与分页逻辑。
+    """
     return await _page(URL_GROUNDS, {"userid": user_id, "token": token, "gymId": gym_id,
                                      "status": "", "startTime": "", "endTime": "",
-                                     "groundId": ""}, "场地列表")
+                                     "groundId": ""}, "场地列表", method="POST")
 
 
 async def get_order_once(venue_id: str, venue_name: str, court_id: str,
