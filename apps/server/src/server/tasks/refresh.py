@@ -1,12 +1,15 @@
 """注册式场地刷新任务；每次 run 只启动一个 Operation 执行一个工作单元。"""
 from __future__ import annotations
 
-import asyncio
+import logging
 import random
 import time
 from datetime import datetime
 
 from server.structures.job import RefreshPlan, Task
+
+
+log = logging.getLogger("court")
 
 
 class RefreshTask(Task):
@@ -19,60 +22,51 @@ class RefreshTask(Task):
         self.booking = booking
         self.plan = plan
         self.tuning = tuning
-        self.done = False
-        self.result: dict = {}
         self._probed = False
+        self._probe_attempts = 0
         self._next_action = 0.0
 
     def update_priority(self) -> None:
-        if self.done:
-            self.priority = 0
-        elif time.monotonic() < self._next_action:
-            self.priority = 0
-        else:
-            self.priority = self.PRIORITY
+        self.priority = self.PRIORITY if time.monotonic() >= self._next_action else 0
 
     def run(self) -> None:
-        if self.done or time.monotonic() < self._next_action:
-            return
-        plan = self.plan
-        label = f"刷新 {self.runtime.venue_label(plan.venue)}"
-        coroutine = self._probe() if not self._probed else self._refresh()
-        if not self.runtime.jobs.start_operation(self.id, coroutine, label):
-            return
+        label = f"刷新 {self.runtime.venue_label(self.plan.venue)}"
+        coroutine = self._refresh() if self._probed else self._probe()
+        self.runtime.jobs.start_operation(self.id, coroutine, label)
 
     async def _probe(self) -> dict:
-        try:
-            result = await self.booking.probe(
-                self.plan.venue, self.plan.date, "")
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            result = {"ok": False, "msg": str(exc)}
+        venue, date = self.plan.venue, self.plan.date
+        pool = self.runtime.jobs.state(venue).refresh.pool
+        max_tries = max(1, int(self.tuning.probe_max_tries)) if self.tuning is not None else 1
+        backoff = max(0.0, float(self.tuning.probe_backoff)) \
+            if self.tuning is not None else self.DEFAULT_PROBE_BACKOFF
+        self._probe_attempts += 1
+        result = await self.booking.probe(venue, date, pool[0])
         if result.get("ok"):
             self._probed = True
+            if len(pool) == 1:
+                return await self._finish({**result, "total": 1, "refreshed": 1})
         else:
-            backoff = self.DEFAULT_PROBE_BACKOFF
-            if self.tuning is not None:
-                backoff = max(0.0, float(self.tuning.probe_backoff))
+            log.warning("%s 探测 %s 失败 (%d/%d): %s",
+                        self.runtime.venue_label(venue), date, self._probe_attempts,
+                        max_tries, result.get("error") or result.get("msg", "探测失败"))
+            if self._probe_attempts >= max_tries:
+                return await self._finish({**result, "total": len(pool), "refreshed": 0})
             self._next_action = time.monotonic() + backoff
-        self.result = result
-        return result
+        return {**result, "attempt": self._probe_attempts}
 
     async def _refresh(self) -> dict:
-        try:
-            pool = list(self.runtime.jobs.state(self.plan.venue).refresh.pool)
-            rest = pool[1:] if pool else []
-            result = await self.booking.refresh_courts(
-                self.plan.venue, self.plan.date, rest)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            result = {"ok": False, "msg": str(exc)}
-        self.result = result
-        self.done = True
+        venue, date = self.plan.venue, self.plan.date
+        pool = self.runtime.jobs.state(venue).refresh.pool
+        result = await self.booking.refresh_courts(venue, date, pool[1:])
+        return await self._finish({**result, "total": result["total"] + 1,
+                                   "refreshed": result["refreshed"] + 1})
+
+    async def _finish(self, result: dict) -> dict:
+        self.finish()
+        result = {**result, "attempt": self._probe_attempts}
         await self.runtime.bus.publish("refresh.done", {
-            "venue": self.plan.venue, "date": self.plan.date,
+            **result, "venue": self.plan.venue, "date": self.plan.date,
             "ts": datetime.now().strftime("%H:%M:%S")})
         return result
 

@@ -24,7 +24,7 @@ from server.tasks.auto import auto_state, start_auto, stop_auto
 from server.tasks.leak import leak_state, start_leak, stop_leak
 from server.tasks.refresh import RefreshTaskManager
 from server.tasks.orders import OrdersTaskManager
-from server.utils.timefmt import format_stamp, hm_minutes
+from server.utils.timefmt import hm_minutes
 
 
 log = logging.getLogger("court")
@@ -41,7 +41,6 @@ class Tuning:
     leak_interval: float = 10.0
     leak_pause_start: str = "19:55"
     leak_pause_end: str = "20:05"
-    auto_critical_window: float = 300.0
 
     vid_timeout: float = 2.0
     vid_max_age: float = 7.9
@@ -269,7 +268,6 @@ class Engine:
             self.runtime, self.vids, self.tuning, self.fetch_token)
         self.refresh = RefreshTaskManager(self.runtime, self.booking, self.tuning)
         self.orders = OrdersTaskManager(self.runtime, self.booking)
-        self._settled_task: asyncio.Task | None = None
         self._token_fetch_lock = asyncio.Lock()
         self.credentials = CredentialStore()
         self.link = CollectorLink(self.credentials,
@@ -460,7 +458,6 @@ class Engine:
         log.info("[系统] 服务已启动")
         self._watch_task = asyncio.create_task(self._watch_config(), name="watch-config")
         self._state_task = asyncio.create_task(self._publish_state_changes(), name="state-publisher")
-        self._settled_task = asyncio.create_task(self._collect_order_settled(), name="order-settled")
         await self.runtime.jobs.start()
 
     async def stop(self):
@@ -470,11 +467,11 @@ class Engine:
         while self.runtime.jobs.registered and asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(0.05)
         await self.runtime.jobs.stop()
-        for task in (self._watch_task, self._state_task, self._settled_task):
+        for task in (self._watch_task, self._state_task):
             if task is not None:
                 task.cancel()
         await asyncio.gather(
-            *(task for task in (self._watch_task, self._state_task, self._settled_task) if task is not None),
+            *(task for task in (self._watch_task, self._state_task) if task is not None),
             return_exceptions=True)
         await self.vids.stop()
         await close_cffi_session()
@@ -497,13 +494,13 @@ class Engine:
                     await self.runtime.bus.publish(
                         "config.updated", self.public_config())
                 if day_changed:
-                    await self._daily_restart()
+                    self._daily_restart()
                 last_today = today
             except Exception as exc:
                 log.warning("配置/日期监听异常: %s", exc)
             await asyncio.sleep(poll)
 
-    async def _daily_restart(self):
+    def _daily_restart(self) -> None:
         for venue in self.runtime.venues:
             auto = self.runtime.config.auto(venue)
             if not auto.daily_restart:
@@ -516,37 +513,11 @@ class Engine:
                 continue
             log.info("[系统] %s 日期已更新，自动启动新一天的全自动模式",
                      self.runtime.venue_label(venue))
-            result = await start_auto(self.runtime, self.booking, self.tuning,
-                                      self.fetch_token, self.vids.start, venue)
+            result = start_auto(self.runtime, self.booking, self.tuning,
+                                self.fetch_token, self.vids.start, venue)
             if not result.get("ok"):
                 log.warning("[系统] %s 每日全自动启动失败: %s",
                             self.runtime.venue_label(venue), result.get("msg", ""))
-
-    async def _collect_order_settled(self):
-        """迟到订单核对结果按 link_id 写回任务历史，不写回新任务。"""
-        queue = self.runtime.bus.subscribe()
-        try:
-            while True:
-                event = await queue.get()
-                if event is None or event.get("_topic") != "order.settled":
-                    continue
-                data = event["data"]
-                link_id = data.get("link_id")
-                if not link_id:
-                    continue
-                result = self.runtime.jobs.links.get(link_id)
-                if result is None:
-                    result = self.runtime.jobs.results.get(link_id)
-                if not isinstance(result, dict):
-                    continue
-                result.update(
-                    ok=data.get("result") == "ok",
-                    kind=data.get("result"),
-                    msg=data.get("msg", ""),
-                    settled_at=format_stamp(),
-                )
-        finally:
-            self.runtime.bus.unsubscribe(queue)
 
     async def _publish_state_changes(self):
         previous = None

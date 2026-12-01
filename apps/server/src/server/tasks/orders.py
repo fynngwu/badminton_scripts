@@ -16,16 +16,9 @@ class OrdersTask(Task):
         self.booking = booking
         self.action = action
         self.kwargs = kwargs
-        self.done = False
-        self.finished = asyncio.Event()
-
-    def update_priority(self) -> None:
-        if self.done:
-            self.priority = 0
+        self.result = asyncio.get_running_loop().create_future()
 
     def run(self) -> None:
-        if self.done:
-            return
         label = "刷新订单" if self.action == "refresh" else "取消订单"
         self.runtime.jobs.start_operation(self.id, self._work(), label)
 
@@ -35,9 +28,12 @@ class OrdersTask(Task):
         return await self.booking.cancel_order(**self.kwargs)
 
     def on_result(self, result: dict) -> None:
-        self.done = True
-        self.priority = 0
-        self.finished.set()
+        self.finish()
+        if not self.result.done():
+            self.result.set_result(result)
+
+    def on_stop(self) -> None:
+        self.on_result({"ok": False, "kind": "cancelled", "msg": "订单任务已停止"})
 
 
 class OrdersTaskManager:
@@ -54,5 +50,4 @@ class OrdersTaskManager:
             task_id = f"orders:{action}:{kwargs.get('order_id', '')}:{suffix}"
         task = OrdersTask(self.runtime, self.booking, task_id, action, kwargs)
         self.runtime.jobs.register(task)
-        await task.finished.wait()
-        return self.runtime.jobs.results.get(task_id, {"ok": False, "msg": "无结果"})
+        return await task.result

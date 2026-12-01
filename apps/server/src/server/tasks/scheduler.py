@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import OrderedDict
-from dataclasses import dataclass, field
 
 from server.structures.job import Operation, Task, VenueState
 
@@ -16,11 +15,12 @@ class Jobs:
     TICK = 0.05
     PRIORITY_LOG_CHANGE = 5
 
+    HISTORY_LIMIT = 50
+
     def __init__(self) -> None:
         self.registered: OrderedDict[str, Task] = OrderedDict()
         self.selected: str | None = None
-        self.results: dict[str, dict] = {}
-        self.links: dict[str, dict] = {}
+        self.results: OrderedDict[str, dict] = OrderedDict()
         self.operation = Operation()
         self.vid_running = False
         self._states: dict[str, VenueState] = {}
@@ -65,17 +65,18 @@ class Jobs:
         task.priority = 0
         log.info("任务停止请求: %s", task_id)
 
-    def start_operation(self, owner: str, coroutine, label: str = "") -> bool:
+    def start_operation(self, owner: str, coroutine, label: str = "") -> None:
         if self.operation.occupied:
-            return False
+            coroutine.close()
+            raise RuntimeError("Operation 尚未完成交接")
         worker = asyncio.create_task(coroutine)
         self.operation.owner = owner
         self.operation.label = label
         self.operation.worker = worker
+        self.registered[owner].priority = 0
         log.info("Operation 开始: %s | %s", owner, label)
-        return True
 
-    async def _collect_operation(self) -> None:
+    def _collect_operation(self) -> None:
         """调度器独占的 Operation 回收点：收集结果 → 交接 → 清理 → 注销。"""
         operation = self.operation
         if operation.owner is None or operation.worker is None:
@@ -83,19 +84,19 @@ class Jobs:
         if not operation.worker.done():
             return
         owner = operation.owner
+        failed = False
         try:
             result = operation.worker.result()
         except asyncio.CancelledError:
+            failed = True
             result = {"ok": False, "msg": "Operation 已取消"}
         except Exception as exc:
+            failed = True
             log.error("Operation %s 异常: %s", owner, exc,
                       exc_info=(type(exc), exc, exc.__traceback__))
             result = {"ok": False, "msg": str(exc)}
         # 交接完成前保持占用（owner 仍属于原任务）
-        self.results[owner] = result
-        link_id = result.get("link_id") if isinstance(result, dict) else None
-        if link_id:
-            self.links[link_id] = result
+        self._record_result(owner, result)
         task = self.registered.get(owner)
         if task is not None:
             try:
@@ -103,14 +104,44 @@ class Jobs:
             except Exception as exc:
                 log.error("任务 %s 交接结果异常: %s", owner, exc,
                           exc_info=(type(exc), exc, exc.__traceback__))
+                failed = True
+            if failed:
+                task.finish()
         operation.owner = None
         operation.label = ""
         operation.worker = None
         log.info("Operation 完成: %s", owner)
-        if task is not None and task.stop_requested:
-            self.unregister(owner)
         if self.selected == owner:
             self.selected = None
+
+    def _record_result(self, owner: str, result: dict) -> None:
+        # Sent attempts need stable keys even when their task ID runs again.
+        key = result["link_id"] if result.get("sent_at") else owner
+        self.results[key] = result
+        self.results.move_to_end(key)
+        self._trim_history()
+
+    def settle_order(self, data: dict) -> dict | None:
+        result = self.results.get(data["link_id"])
+        if result is None:
+            # Inline reconciliation can finish before the Operation is collected.
+            return None
+        result.update(ok=data["result"] == "ok", kind=data["result"],
+                      msg=data["msg"], order_id=data["order_id"],
+                      settled_at=data["settled_at"])
+        record = result.get("entry") or result.get("record")
+        if record is not None:
+            record.update(result=data["result"], msg=data["msg"],
+                          order_id=data["order_id"], confirmed_at=data["settled_at"])
+        self.results.move_to_end(data["link_id"])
+        self._trim_history()
+        return record
+
+    def _trim_history(self) -> None:
+        evictable = [key for key, result in self.results.items()
+                     if not (result.get("sent_at") and result.get("kind") == "uncertain")]
+        for key in evictable[:max(0, len(evictable) - self.HISTORY_LIMIT)]:
+            del self.results[key]
 
     async def schedule(self) -> None:
         loop = asyncio.get_running_loop()
@@ -124,36 +155,34 @@ class Jobs:
                 log.debug("调度周期跳过 %d 次", skipped)
             await asyncio.sleep(next_tick - now)
 
+            self._collect_operation()
             for task_id, task in list(self.registered.items()):
-                if task.stop_requested:
-                    task.priority = 0
+                if self.operation.owner == task_id:
+                    continue
+                if task.stop_requested or task.completed:
+                    if task.stop_requested and not task.completed:
+                        task.on_stop()
+                    self.unregister(task_id)
                     continue
                 try:
                     task.update_priority()
-                except Exception as exc:
-                    log.error("任务 %s 更新优先级异常: %s", task_id, exc,
-                              exc_info=(type(exc), exc, exc.__traceback__))
-                    task.stop_requested = True
-                    task.priority = 0
-                else:
-                    if abs(task.priority - self._last_priority.get(task_id, 0)) \
-                            >= self.PRIORITY_LOG_CHANGE:
-                        log.debug("任务 %s 优先级 %d → %d", task_id,
-                                  self._last_priority.get(task_id, 0), task.priority)
-                    self._last_priority[task_id] = task.priority
-
-            await self._collect_operation()
-            for task_id, task in list(self.registered.items()):
-                if task.stop_requested and not (
-                        self.operation.owner == task_id
-                        and self.operation.worker is not None):
+                except Exception:
+                    log.exception("任务 %s 更新优先级异常", task_id)
+                    task.finish()
+                if task.completed:
                     self.unregister(task_id)
+                    continue
+                if abs(task.priority - self._last_priority[task_id]) >= self.PRIORITY_LOG_CHANGE:
+                    log.debug("任务 %s 优先级 %d → %d", task_id,
+                              self._last_priority[task_id], task.priority)
+                self._last_priority[task_id] = task.priority
+
             if self.operation.occupied:
                 continue
 
             selected = max(
                 (task for task in self.registered.values()
-                 if task.priority > 0 and not task.stop_requested),
+                 if task.priority > 0),
                 key=lambda task: task.priority, default=None)
             if selected is None:
                 if self.selected is not None:
@@ -167,7 +196,7 @@ class Jobs:
             except Exception as exc:
                 log.error("任务 %s run 异常: %s", selected.id, exc,
                           exc_info=(type(exc), exc, exc.__traceback__))
-                self.unregister(selected.id)
+                selected.finish()
 
     async def start(self) -> None:
         if self._tick_task is None or self._tick_task.done():

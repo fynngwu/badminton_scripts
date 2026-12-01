@@ -22,11 +22,7 @@ class LeakTask(Task):
         self.fetch_token = fetch_token
         self.venue = venue
         self.state = runtime.jobs.state(venue).leak
-        self.gym = runtime.venue(venue)
         self.tag = runtime.venue_label(venue)
-        self.state.found = None
-        self.state.scanning = False
-        self.state.cursor = 0
         self._next_order_check = time.monotonic()
         self._next_check = time.monotonic()
         self._probe_index = 0
@@ -70,56 +66,54 @@ class LeakTask(Task):
                             + max(0.0, float(self.tuning.leak_interval)))
         self.priority = 0
 
-    def update_priority(self) -> None:
-        now = datetime.now()
-        if self._paused(self.tuning, now) or time.monotonic() < self._next_check:
-            self.priority = 0
-            return
-        self.priority = 10
-
-    def run(self) -> None:
-        self.priority = 0
-        now = datetime.now()
-        if self._paused(self.tuning, now):
-            self.state.msg = (f"每日暂停 {self.tuning.leak_pause_start}–"
-                              f"{self.tuning.leak_pause_end}")
-            self._wait()
-            return
-        dates = [d for d in self._leak_dates(now)
-                 if datetime.fromisoformat(d + "T20:00") > now]
-        dates = [d for d in dates if d not in self.booking.booked_dates_in(self.venue)]
-        if not dates:
-            self.state.msg = "等待目标日期"
-            self._wait()
-            return
-        pool = self.state.pool
+    def _targets(self, now: datetime) -> list[tuple[str, str]]:
+        gym = self.runtime.venues.get(self.venue)
+        if gym is None or not gym.supports_leak:
+            self.state.msg = "场馆已不支持检漏"
+            self.finish()
+            return []
+        pool = list(gym.courts)[:10]
         if not pool:
             self.state.msg = "未配置场地"
-            self._wait()
-            return
-        combinations = [(date, court_no) for date in dates for court_no in pool]
-        if not combinations:
+            return []
+        booked = self.booking.booked_dates_in(self.venue)
+        dates = [date for date in self._leak_dates(now)
+                 if date not in booked and self._leak_slot(date, now=now)]
+        if not dates:
             self.state.msg = "等待目标日期"
+        return [(date, court_no) for date in dates for court_no in pool]
+
+    def update_priority(self) -> None:
+        self.priority = 0
+        if self._booked():
+            self.state.msg = "预约已确认，检漏已停止"
+            self.finish()
+            return
+        now = datetime.now()
+        if self._query_budget(now) < 4.0:
+            self.state.msg = (f"每日暂停 {self.tuning.leak_pause_start}–"
+                              f"{self.tuning.leak_pause_end}")
+        elif time.monotonic() >= self._next_check:
+            if self._targets(now):
+                self.priority = 10
+            else:
+                self._wait()
+
+    def run(self) -> None:
+        targets = self._targets(datetime.now())
+        if not targets:
             self._wait()
             return
-        date, court_no = combinations[self._probe_index % len(combinations)]
+        date, court_no = targets[self._probe_index % len(targets)]
         self._probe_index += 1
-        court = self.gym.court(court_no)
-        if court is None:
-            self.state.msg = "场地配置已变化，重新检查"
-            self.state.cursor = self._probe_index
-            self._wait()
-            return
         self.state.cursor = self._probe_index
         self.state.scanning = True
-        self.state.msg = f"正在检查 {date} {court.name}"
-        self._start(self._probe(court, date), f"检漏查询 {court.no} {date}")
+        self.runtime.jobs.start_operation(
+            self.id, self._probe(court_no, date), f"检漏查询 {court_no} {date}")
 
-    def _start(self, coroutine, label: str) -> bool:
-        return self.runtime.jobs.start_operation(
-            self.id, coroutine, label=f"{self.id} | {label}")
-
-    async def _probe(self, court, date: str) -> dict:
+    async def _probe(self, court_no: str, date: str) -> dict:
+        if self.stop_requested:
+            return {"ok": False, "kind": "cancelled", "msg": "检漏已停止"}
         check_orders = time.monotonic() >= self._next_order_check
         if check_orders:
             self._next_order_check = (time.monotonic()
@@ -127,23 +121,34 @@ class LeakTask(Task):
             self.state.msg = "正在核对有效订单"
             orders = await self.booking.refresh_orders()
             if not orders.get("ok"):
-                self.state.msg = f"订单核对失败：{orders.get('msg') or '未知错误'}"
+                if not self.stop_requested:
+                    self.state.msg = f"订单核对失败：{orders.get('msg') or '未知错误'}"
                 self._wait()
-                self.state.scanning = False
                 return {"ok": False, "msg": "订单核对失败"}
+        if self.stop_requested or self._booked():
+            return {"ok": False, "kind": "cancelled", "msg": "检漏已停止"}
+        if date in self.booking.booked_dates_in(self.venue):
+            self._wait()
+            return {"ok": True, "msg": "目标日期已有订单"}
         budget = self._query_budget(datetime.now())
         if budget < 4.0:
             self._wait()
-            self.state.scanning = False
             return {"ok": False, "msg": "暂停窗口"}
-        result = await self.booking.query_court(
-            self.venue, court, date, budget, quiet=True)
-        live = apply_refresh(
-            self.runtime, self.venue, court.id, court.no, result, date)
-        if live is None:
+        gym = self.runtime.venues.get(self.venue)
+        court = gym.court(court_no) if gym and gym.supports_leak else None
+        if court is None:
+            self.state.msg = "场地配置已变化，重新检查"
+            self._wait()
+            return {"ok": False, "msg": "场地配置已变化"}
+        self.state.msg = f"正在检查 {date} {court.name}"
+        result = await self.booking.query_court(self.venue, court, date, budget, quiet=True)
+        current = self.runtime.venues.get(self.venue)
+        live = apply_refresh(self.runtime, self.venue, court_no, result, date)
+        if self.stop_requested:
+            return {"ok": False, "kind": "cancelled", "msg": "检漏已停止"}
+        if live is None or current is None or not current.supports_leak:
             self.state.msg = "场地配置已变化，查询结果已丢弃"
             self._wait()
-            self.state.scanning = False
             return {"ok": False, "msg": "场地配置已变化"}
         if not result.get("ok"):
             self.state.msg = (
@@ -152,14 +157,14 @@ class LeakTask(Task):
             if result.get("auth_fail"):
                 self.state.msg = "鉴权失败，正在自动获取 Token"
                 token_result = await self.fetch_token()
-                self.state.msg = (
-                    "已取得 Token，下一轮重新鉴权" if token_result.get("ok")
-                    else f"Token 恢复失败：{token_result['msg']}")
+                if not self.stop_requested:
+                    self.state.msg = (
+                        "已取得 Token，下一轮重新鉴权" if token_result.get("ok")
+                        else f"Token 恢复失败：{token_result['msg']}")
             self._wait()
-            self.state.scanning = False
             return result
         slot = self._leak_slot(date)
-        block = self.gym.booking_rules().block
+        block = current.booking_rules().block
         start, end = next(
             ((s, e) for s, e in slot
              if live.available(date, s, e, block)), ("", ""))
@@ -171,45 +176,47 @@ class LeakTask(Task):
         self.state.msg = f"发现 {date} {live.name} {start}-{end}，正在自动预约"
         log.info("%s 检漏发现：%s %s %s-%s", self.tag, date, live.name, start, end)
         record = {
-            "found_at": found_at, "court": live.no,
+            "found_at": found_at, "venue": self.venue, "court": live.no,
             "name": live.name, "date": date, "start": start, "end": end,
             "sent_at": "", "returned_at": "", "confirmed_at": "",
             "result": "pending", "elapsed_ms": 0,
         }
-        target = ReservationTarget(self.gym.id, live.id, start, end)
+        target = ReservationTarget(current.id, live.id, start, end)
         result = await self.booking.reserve_target(
-            "leak", self.venue, self.gym.name, target, date, start, end,
-            live.no, live.name, plan=None,
-            link_id=f"{self.id}:{found_at}")
-        if self.stop_requested:
-            return {"ok": False, "kind": "cancelled", "msg": "检漏已停止"}
+            "leak", self.venue, current.name, target, date, live.no, live.name,
+            should_stop=lambda: self.stop_requested or self._booked())
+        if result.get("kind") == "cancelled" or not result.get("sent_at"):
+            if not self.stop_requested and not self._booked():
+                self.state.msg = result.get("msg", "未发出预约请求")
+                self._wait()
+            return result
         record.update(
             sent_at=result.get("sent_at", ""),
             returned_at=result.get("returned_at", ""),
             result=result.get("kind", "error"), msg=result.get("msg", ""),
-            elapsed_ms=int(result.get("elapsed_ms") or 0))
+            elapsed_ms=int(result.get("elapsed_ms") or 0),
+            link_id=result["link_id"], order_id=result.get("order_id", ""),
+            confirmed_at=result.get("settled_at", ""))
         self.state.found = record
-        await self.runtime.bus.publish("leak.found", record)
+        await self.runtime.bus.publish("leak.found", record.copy())
         if result.get("ok"):
-            self._finish()
+            self.finish()
             self.state.msg = (f"预约成功：{date} {live.name} {start}-{end}，检漏已停止")
             log.info("%s 检漏预约成功：发现 %s | 下单 %s | 返回 %s | 耗时 %dms",
                      self.tag, found_at, record["sent_at"], record["returned_at"],
                      record["elapsed_ms"])
         else:
-            self.state.msg = f"预约未成功，继续检漏：{result.get('msg', '')}"
+            suffix = "已停止" if self.stop_requested else "继续检漏"
+            self.state.msg = f"预约结果（{suffix}）：{result.get('msg', '')}"
             self._wait()
-        return {"ok": bool(result.get("ok")), "kind": result.get("kind"),
-                "msg": result.get("msg"), "record": record}
+        return {**result, "record": record}
 
-    def _finish(self) -> None:
-        self._wait()
-        self.runtime.jobs.request_stop(self.id)
+    def _booked(self) -> bool:
+        found = self.state.found
+        return found is not None and found.get("result") == "ok"
 
     def on_result(self, result: dict) -> None:
-        if result.get("ok") and self.state.found \
-                and self.state.found.get("result") == "ok":
-            self._finish()
+        self.state.scanning = False
 
 
 def start_leak(runtime, booking, tuning, fetch_token, venue: str) -> dict:
@@ -223,7 +230,6 @@ def start_leak(runtime, booking, tuning, fetch_token, venue: str) -> dict:
         return {"ok": False, "msg": f"请先配置 {gym.name} 的场地"}
     state = runtime.jobs.state(venue).leak
     state.msg = "等待检查"
-    state.pool = [court.no for court in gym.courts.values()][:10]
     state.found = None
     state.scanning = False
     state.cursor = 0
@@ -242,11 +248,8 @@ def leak_state(jobs, tuning, venue: str) -> dict:
 
 
 async def stop_leak(runtime, venue: str) -> None:
-    found = runtime.jobs.state(venue).leak.found
-    if found is not None and found.get("result") == "pending":
-        found.update(result="cancelled", confirmed_at=format_stamp(),
-                     msg="检漏停止，下单任务取消")
-    if found is not None:
-        await runtime.bus.publish("leak.found", found)
-    runtime.jobs.request_stop(f"leak:{venue}")
+    task = runtime.jobs.registered.get(f"leak:{venue}")
+    if task is None or task.completed:
+        return
+    runtime.jobs.request_stop(task.id)
     runtime.jobs.state(venue).leak.msg = "已停止"

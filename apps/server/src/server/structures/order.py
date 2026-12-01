@@ -54,5 +54,6 @@ class OrderAttempt:
     link_id: str = ""
     sent_at: str = ""
     returned_at: str = ""
+    settled_at: str = ""
     first_empty_at: datetime | None = None
     result: str = ""

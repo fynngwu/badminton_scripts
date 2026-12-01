@@ -23,11 +23,11 @@ class AutoPlan:
 @dataclass(frozen=True)
 class ManualPlan:
     venue: str
+    venue_name: str
+    target: ReservationTarget
     court_no: str
     court_name: str
     date: str
-    start: str
-    end: str
 
 
 @dataclass(frozen=True)
@@ -56,7 +56,6 @@ class LeakState:
     scanning: bool = False
     found: dict | None = None
     cursor: int = 0
-    pool: list = field(default_factory=list)
 
 
 @dataclass
@@ -100,6 +99,12 @@ class Task:
         self.id = task_id
         self.priority = priority
         self.stop_requested = False
+        self.completed = False
+
+    def finish(self) -> None:
+        """标记本任务已正常完成；调度器负责注销。"""
+        self.completed = True
+        self.priority = 0
 
     def update_priority(self) -> None:
         return None
@@ -108,7 +113,11 @@ class Task:
         return None
 
     def on_result(self, result: dict) -> None:
-        """调度器完成 Operation 交接后调用；任务自己决定终止状态。"""
+        """调度器完成 Operation 交接后调用；任务只更新自身状态。"""
+        return None
+
+    def on_stop(self) -> None:
+        """注销前清理未启动 Operation 或已完成交接的停止任务。"""
         return None
 
 
