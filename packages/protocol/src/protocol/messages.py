@@ -3,6 +3,9 @@
     两端只共享这一份定义：采集端不知道场馆与订单，主服务不知道窗口与 mitmproxy。
     连接由主服务发起：采集端在本机监听 WebSocket，主服务拨号并主动握手。
     请求与应答都用请求 ID 关联；连接断开时，未完成的请求由两端各自以明确错误结束。
+
+    凭证只有一种形态：token、签发时间与用户资料。初始化时一次提供完整凭证；
+    平台重新签发 Token 时只替换 token 与 issued_at，用户资料沿用已捕获的值。
 """
 from __future__ import annotations
 
@@ -11,7 +14,7 @@ from enum import StrEnum
 from typing import Any
 
 
-# 每轮先操作窗口，再等待 refresh_request.wait 秒接收凭证。
+# 一次窗口刷新完成后，等待平台重新签发 Token 的预算（秒）。
 WINDOW_REFRESH_BUDGET_SEC = 7.0
 
 
@@ -78,10 +81,10 @@ class UserInfo:
 
 @dataclass(frozen=True)
 class Credential:
-    """一次登录会话的完整凭证：token、它的签发时间与账号身份。
+    """一次登录会话的完整凭证：token、签发时间与账号身份。
 
         平台把 token 放在业务请求的查询参数里，同一个会话内恒定。用户资料必须
-        来自同一个 token 的会话，token 与 user 一起才能完成鉴权与业务查询。
+        来自同一个会话，token 与 user 一起才能完成鉴权与业务查询。
     """
 
     token: str
@@ -90,7 +93,7 @@ class Credential:
 
     @classmethod
     def from_dict(cls, raw: Any) -> "Credential":
-        """从 `credential_report` 的 payload（或本地投递的 JSON）恢复凭证。"""
+        """从消息 payload（或本地投递的 JSON）恢复凭证。"""
         if not isinstance(raw, dict):
             raise ValueError("凭证不是 JSON 对象")
         token = raw.get("token")
@@ -102,18 +105,22 @@ class Credential:
         return cls(token=token, issued_at=issued_at,
                    user=UserInfo.from_dict(raw.get("user")))
 
+    def with_token(self, token: str, issued_at: str) -> "Credential":
+        """平台重新签发 Token：只替换 token 与签发时间，用户资料沿用已捕获的值。"""
+        return Credential(token=token, issued_at=issued_at, user=self.user)
+
 
 @dataclass(frozen=True)
 class RefreshRequest:
-    wait: float
-    rounds: int
+    """一次窗口刷新请求；重试由主服务按需要再次发起。"""
+
+    timeout: float
 
 
 @dataclass(frozen=True)
 class RefreshResult:
     ok: bool
     reason: str = ""
-    attempts: int = 0
     elapsed_ms: int = 0
 
 
@@ -127,12 +134,12 @@ def credential_report(credential: Credential) -> Envelope:
                     asdict(credential))
 
 
-def refresh_request(request_id: str, wait: float, rounds: int) -> Envelope:
+def refresh_request(request_id: str, timeout: float) -> Envelope:
     return Envelope(MessageType.REFRESH_REQUEST, request_id,
-                    asdict(RefreshRequest(wait, rounds)))
+                    asdict(RefreshRequest(timeout)))
 
 
 def refresh_result(request_id: str, ok: bool, reason: str = "",
-                   attempts: int = 0, elapsed_ms: int = 0) -> Envelope:
+                   elapsed_ms: int = 0) -> Envelope:
     return Envelope(MessageType.REFRESH_RESULT, request_id,
-                    asdict(RefreshResult(ok, reason, attempts, elapsed_ms)))
+                    asdict(RefreshResult(ok, reason, elapsed_ms=elapsed_ms)))

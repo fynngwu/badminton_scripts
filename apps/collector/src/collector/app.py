@@ -1,7 +1,8 @@
 """Windows 凭证采集端入口。
 
-    采集端只负责本机 Windows 操作：托管 mitmdump、捕获签发凭证、响应主服务的刷新请求。
-    它不读主服务的配置，也不保存凭证。
+    采集端只负责本机 Windows 操作：托管 mitmdump、捕获签发凭证，并在本机设备通道上
+    响应主服务下发的刷新请求（P6.2：由主服务主动连接采集端）。
+    它不读主服务的配置，不保存凭证，也不主动连接任何主服务。
 """
 from __future__ import annotations
 
@@ -17,9 +18,11 @@ from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from threading import Thread
 
+from websockets.asyncio.server import serve
+
 from protocol.messages import WINDOW_REFRESH_BUDGET_SEC, Credential
 
-from collector.connection import ServerConnection
+from collector.connection import CollectorConnection
 from collector.inbox import CredentialInbox
 from collector.mitmdump import MitmProxy
 if sys.platform == "win32":
@@ -46,21 +49,27 @@ class Settings:
     mitm_host: str = "127.0.0.1"
     mitm_port: int = 8080
     inbox_port: int = 8765
-    server: str = ""
-    device: str = "windows-collector"
+    device_host: str = "0.0.0.0"
+    device_port: int = 8766
 
     @classmethod
     def from_file(cls, path: Path) -> Settings:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
         mitm = data.get("mitm") or {}
         device = data.get("device") or {}
-        return cls(
-            mitm_host=str(mitm.get("host") or "127.0.0.1"),
-            mitm_port=int(mitm.get("port") or 8080),
-            inbox_port=int(mitm.get("inbox_port") or 8765),
-            server=str(device.get("server") or ""),
-            device=str(device.get("name") or "windows-collector"),
-        )
+        try:
+            settings = cls(
+                mitm_host=str(mitm.get("host") or "127.0.0.1"),
+                mitm_port=int(mitm.get("port") or 8080),
+                inbox_port=int(mitm.get("inbox_port") or 8765),
+                device_host=str(device.get("host") or "0.0.0.0"),
+                device_port=int(device.get("port") or 8766),
+            )
+        except (TypeError, ValueError) as exc:
+            raise SystemExit(f"collector.toml 端口配置无效（[mitm] / [device] port）：{exc}") from None
+        if not 1 <= settings.device_port <= 65535:
+            raise SystemExit(f"collector.toml [device] port 超出范围：{settings.device_port}")
+        return settings
 
 
 class WindowWorker:
@@ -106,24 +115,18 @@ class WindowWorker:
 
 
 async def refresh_credential(inbox: CredentialInbox, worker: WindowWorker,
-                            wait: float, rounds: int) -> tuple[Credential | None, int]:
-    for round_no in range(1, rounds + 1):
-        log.info("[refresh] 第 %d/%d 轮：触发窗口刷新，最多等待 %.1fs", round_no, rounds, wait)
+                            timeout: float) -> Credential | None:
+    """一次刷新请求对应一次窗口刷新：先登记等待，再操作窗口，最后等待新 Token。"""
+    inbox.waiter = asyncio.get_running_loop().create_future()
+    try:
+        log.info("[refresh] 触发窗口刷新，最多等待新 Token %.1fs", timeout)
         await worker.run()
-        credential = await inbox.wait_for_change(wait)
-        if credential is not None:
-            return credential, round_no
-        log.warning("[refresh] 第 %d/%d 轮未捕获新凭证", round_no, rounds)
-    return None, rounds
-
-
-def server_websocket(settings: Settings) -> str:
-    server = settings.server.strip()
-    if not server:
-        raise SystemExit("collector.toml 缺少 [device] server：请填写主服务的 Tailscale 地址与端口")
-    if server.startswith(("ws://", "wss://")):
-        return server.rstrip("/") + "/api/device/ws"
-    return f"ws://{server}/api/device/ws"
+        return await asyncio.wait_for(inbox.waiter, timeout=timeout)
+    except asyncio.TimeoutError:
+        log.warning("[refresh] %.1fs 内未捕获新 Token", timeout)
+        return None
+    finally:
+        inbox.waiter = None
 
 
 def setup_logging(folder: Path) -> None:
@@ -138,20 +141,26 @@ def setup_logging(folder: Path) -> None:
                         datefmt="%Y-%m-%d %H:%M:%S")
 
 
-async def run(settings: Settings) -> None:
-    url = server_websocket(settings)
+async def run(settings: Settings, mitm: bool = True) -> None:
     inbox = CredentialInbox("127.0.0.1", settings.inbox_port)
     proxy = MitmProxy(settings.mitm_host, settings.mitm_port, settings.inbox_port)
     worker = WindowWorker()
-    connection = ServerConnection(url, settings.device,
-                                  lambda wait, rounds: refresh_credential(inbox, worker, wait, rounds),
-                                  inbox.pending, inbox.mark_reported)
+    connection = CollectorConnection(
+        lambda timeout: refresh_credential(inbox, worker, timeout),
+        lambda: inbox.credential)
     try:
-        if not await proxy.ensure():
-            raise SystemExit("mitmdump 未就绪，采集端退出；请检查 collector.log")
-        log.info("[collector] 本地就绪：mitm %s:%d，凭证接收 127.0.0.1:%d",
-                 settings.mitm_host, settings.mitm_port, settings.inbox_port)
-        await connection.run()
+        if mitm:
+            if not await proxy.ensure():
+                raise SystemExit("mitmdump 未就绪，采集端退出；请检查 collector.log")
+            log.info("[collector] 本地就绪：mitm %s:%d，凭证接收 127.0.0.1:%d",
+                     settings.mitm_host, settings.mitm_port, settings.inbox_port)
+        else:
+            log.warning("[collector] --no-mitm：未启动 mitmdump，不会捕获 Token")
+        async with serve(connection.session, settings.device_host, settings.device_port,
+                         ping_interval=20.0, ping_timeout=20.0, max_queue=None):
+            log.info("[device] 设备通道已就绪：ws://%s:%d/device（等待主服务连接）",
+                     settings.device_host, settings.device_port)
+            await asyncio.Future()
     finally:
         log.info("[collector] 正在停止：关闭凭证接收与 mitmdump")
         inbox.stop()
@@ -163,18 +172,21 @@ def main() -> None:
                                      description="场馆预约助手采集端（仅 Windows）")
     parser.add_argument("--data-dir", default="",
                         help="数据目录，存放 collector.toml 与日志（默认当前目录）")
+    parser.add_argument("--no-mitm", action="store_true",
+                        help="不起动 mitmdump，只提供设备通道（本机联调设备链路用）")
     args = parser.parse_args()
     folder = data_dir(Path(args.data_dir) if args.data_dir else None)
     setup_logging(folder)
-    if sys.platform != "win32":
-        log.error("[collector] 采集端只在 Windows 运行：窗口刷新依赖 pywin32/pywinauto")
+    if sys.platform != "win32" and not args.no_mitm:
+        log.error("[collector] 采集端只在 Windows 运行：窗口刷新依赖 pywin32/pywinauto；"
+                  "非 Windows 上仅 --no-mitm 可用于联调设备链路")
         raise SystemExit(2)
     config_file = folder / CONFIG_NAME
     if not config_file.is_file():
         parser.error(f"{config_file} 不存在：请先复制 collector.example.toml 并填写")
     settings = Settings.from_file(config_file)
     try:
-        asyncio.run(run(settings))
+        asyncio.run(run(settings, mitm=not args.no_mitm))
     except KeyboardInterrupt:
         log.info("[collector] 收到中断，退出")
 

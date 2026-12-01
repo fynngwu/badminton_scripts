@@ -1,8 +1,14 @@
-"""mitmproxy 插件：捕获平台签发的 Token 与登录会话的用户资料，投递给采集端主进程。
+"""mitmproxy 插件：捕获平台的完整凭证，投递给采集端主进程。
 
-    用户资料只取自 PROFILE_API 在用户本人在线会话中的成功响应：请求携带的 token
-    决定资料归属，响应里的 data 提供身份字段。因此 Token 与用户资料一定来自同一个
-    已认证会话，不查询、不猜测、也不复用别的账号。
+    初始化与刷新分成两个入口：
+
+    - 初始化：复用原有采集机制。用户本人登录后的业务请求携带 userid 与 token，
+      同一次请求的用户资料响应给出身份字段；二者属于同一个已认证会话，
+      资料齐全后一次性投递完整凭证。
+    - 刷新：平台重新签发 Token 时 `getUserIdByCode` 的响应给出新 Token，只更新
+      Token 与签发时间，沿用初始化得到的用户资料。
+
+    普通业务请求携带的旧 Token 不参与刷新上报，不会覆盖已经捕获的新 Token。
 
     由采集端在本机拉起，不作为独立程序运行。
 """
@@ -15,8 +21,12 @@ import time
 import urllib.request
 
 RESERVATION_HOST = "reservation.sustech.edu.cn"
+TOKEN_API = "/api/blade-app/qywx/getUserIdByCode"
 PROFILE_API = "/api/blade-app/qywx/getUserInfoByUserid"
 INBOX = os.environ.get("COLLECTOR_INBOX", "http://127.0.0.1:8765/credential")
+
+# 初始化完成后置位（作用在 mitmdump 进程内）；之后只接受刷新入口。
+initialized = False
 
 
 def running() -> None:
@@ -26,16 +36,7 @@ def running() -> None:
           file=sys.stderr, flush=True)
 
 
-# token → 该会话已确认的用户资料；只在该 token 的 PROFILE_API 响应到达时写入。
-_known_users: dict[str, dict] = {}
-_MAX_KNOWN_USERS = 8
-# 收到新 Token 但资料尚未到达：token → 投递时使用的签发时间。
-_pending_tokens: dict[str, str] = {}
-# 最近一次上报的完整凭证；token 与用户资料都相同的重复投递直接忽略。
-_reported: dict | None = None
-
-
-def _now() -> str:
+def _stamp() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
@@ -51,113 +52,69 @@ def _payload(flow) -> dict | None:
     return payload if isinstance(payload, dict) else None
 
 
-def _user_from(data: dict) -> dict | None:
-    """响应 data → UserInfo 字段；任一字段缺失都不是可用的身份资料。"""
+def _user_from(data) -> dict | None:
+    """响应 data → 用户资料；初始化必需字段任一缺失就不是可用资料。"""
+    if not isinstance(data, dict):
+        return None
     user = {"id": _text(data.get("code")), "customer_id": _text(data.get("id")),
             "name": _text(data.get("name")), "tel": _text(data.get("tel"))}
     return user if all(user.values()) else None
 
 
-def _issued_token(flow) -> tuple[str, str] | None:
-    """(token, 签发时间)：平台签发 Token 的成功响应。
+def _deliver(credentials: dict) -> None:
+    request = urllib.request.Request(
+        INBOX, data=json.dumps(credentials).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST")
+    stamp = time.strftime("%H:%M:%S")
+    try:
+        with urllib.request.urlopen(request, timeout=3):
+            pass
+    except OSError as failed:
+        print(f"[{stamp}] [TOKEN] 投递失败: {failed}", file=sys.stderr, flush=True)
+        return
+    print(f"[{stamp}] [TOKEN] 已交付凭证 {credentials['kind']}", file=sys.stderr, flush=True)
 
-        签发响应里的 data 属于账号绑定接口，身份字段不能由它单独确认；该 token
-        记为待上报，等同一会话的 PROFILE_API 响应补齐资料后才组成凭证。
-    """
+
+def parse_issued_token(flow) -> str | None:
+    """`getUserIdByCode` 成功响应里的新 Token。"""
     payload = _payload(flow)
     if not payload or payload.get("success") is not True:
         return None
     data = payload.get("data")
-    if not isinstance(data, dict):
-        return None
-    token = data.get("token")
-    if not isinstance(token, str) or not token:
-        return None
-    return token, _now()
+    token = data.get("token") if isinstance(data, dict) else None
+    return token if isinstance(token, str) and token else None
 
 
-def _profile(flow) -> tuple[str, dict] | None:
-    """(token, 用户资料)：PROFILE_API 成功响应，token 取自该次请求。"""
+def deliver_new_token(token: str) -> None:
+    _deliver({"kind": "token", "token": token, "issued_at": _stamp()})
+
+
+def capture_new_token(flow) -> None:
+    token = parse_issued_token(flow)
+    if token:
+        deliver_new_token(token)
+
+
+def capture_initial_credentials(flow) -> None:
+    """原有初始化采集：同一次请求的 userid + token 与用户资料响应组成完整凭证。"""
+    global initialized
     token = _text(flow.request.query.get("token"))
+    user_id = _text(flow.request.query.get("userid"))
+    if not token or not user_id:
+        return
     payload = _payload(flow)
-    if not token or not payload or payload.get("success") is not True:
-        return None
+    if not payload or payload.get("success") is not True:
+        return
     data = payload.get("data")
-    if not isinstance(data, dict):
-        return None
     user = _user_from(data)
     if user is None:
-        return None
+        return
     echoed = data.get("token")
     if isinstance(echoed, str) and echoed and echoed != token:
-        # 响应里的 token 与请求不一致说明会话已被替换，这份资料不属于该 token。
-        return None
-    return token, user
-
-
-def _deliver(credential: dict) -> bool:
-    request = urllib.request.Request(
-        INBOX, data=json.dumps(credential).encode("utf-8"),
-        headers={"Content-Type": "application/json"}, method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=3):
-            pass
-    except OSError as delivery_failed:
-        print(f"[{time.strftime('%H:%M:%S')}] [TOKEN] 投递失败: {delivery_failed}",
-              file=sys.stderr, flush=True)
-        return False
-    print(f"[{time.strftime('%H:%M:%S')}] [TOKEN] 已交付完整凭证（含用户资料）",
-          file=sys.stderr, flush=True)
-    return True
-
-
-def _report(token: str, issued_at: str, user: dict) -> None:
-    global _reported
-    credential = {"token": token, "issued_at": issued_at, "user": user}
-    if _reported is not None and _reported["token"] == token and _reported["user"] == user:
+        # 响应里的 Token 与请求不一致说明会话已被替换，这份资料不属于该 Token。
         return
-    if _deliver(credential):
-        _reported = credential
-        _pending_tokens.pop(token, None)
-
-
-def _remember(token: str, user: dict) -> None:
-    """记录会话关联；只保留本次运行中最近的几次，避免长期积累过期 Token。"""
-    _known_users.pop(token, None)
-    _known_users[token] = user
-    while len(_known_users) > _MAX_KNOWN_USERS:
-        _known_users.pop(next(iter(_known_users)))
-
-
-def _capture_user(flow) -> None:
-    """PROFILE_API 响应：记录该会话的用户资料，并补齐等待中的同会话 Token。
-
-        同一 token 的资料变化（身份切换后重新登录）也立即上报，避免主服务继续
-        使用旧账号的场馆配置。
-    """
-    profile = _profile(flow)
-    if profile is None:
-        return
-    token, user = profile
-    changed = _known_users.get(token) != user
-    _remember(token, user)
-    issued_at = _pending_tokens.get(token)
-    if issued_at is not None:
-        _report(token, issued_at, user)
-    elif changed:
-        _report(token, _now(), user)
-
-
-def _capture_token(flow) -> None:
-    """签发 Token 的响应：先记为待上报，等同一会话的 PROFILE_API 响应完成组装。"""
-    issued = _issued_token(flow)
-    if issued is None:
-        return
-    token, issued_at = issued
-    # 同一会话重复签发时保留最早的签发时间；复用资料时同样使用这个签发时间。
-    issued_at = _pending_tokens.setdefault(token, issued_at)
-    if token in _known_users:
-        _report(token, issued_at, _known_users[token])
+    initialized = True
+    _deliver({"kind": "credential", "token": token, "issued_at": _stamp(), "user": user})
 
 
 def response(flow) -> None:
@@ -165,7 +122,10 @@ def response(flow) -> None:
         return
     if flow.response is None or flow.response.status_code != 200:
         return
-    if flow.request.path.split("?", 1)[0] == PROFILE_API:
-        _capture_user(flow)
-        return
-    _capture_token(flow)
+
+    path = flow.request.path.split("?")[0]
+
+    if path == TOKEN_API:
+        capture_new_token(flow)
+    elif not initialized:
+        capture_initial_credentials(flow)

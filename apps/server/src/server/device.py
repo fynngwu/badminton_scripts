@@ -3,6 +3,9 @@
     P6.2 反转连接方向：采集端在本机监听 WebSocket，主服务按 config.toml 中固定的
     Tailscale 地址主动拨号。主服务因此不需要接受任何远程入站连接，采集端也不需要
     知道主服务地址或端口。断线后按固定间隔重连，重连期间的获取请求立即失败而不是排队。
+
+    刷新重试由主服务决定：每次发起都是一次窗口刷新。同一时刻只保留一个刷新请求，
+    并发调用共享同一个结果。
 """
 from __future__ import annotations
 
@@ -66,11 +69,9 @@ class CredentialStore:
             return False
         self.credential = credential
         if previous is not None and previous.user.id != credential.user.id:
-            log.info("凭证已更新（来源 %s）：登录账号已变化，userid=%s",
-                     source, credential.user.id)
+            log.info("凭证已更新（来源 %s）：登录账号已变化", source)
         else:
-            log.info("凭证已更新（来源 %s，userid=%s，签发 %s）",
-                     source, credential.user.id, credential.issued_at)
+            log.info("凭证已更新（来源 %s，签发 %s）", source, credential.issued_at)
         for listener in self._listeners:
             listener()
         return True
@@ -86,6 +87,7 @@ class PendingRefresh:
     request_id: str
     outcome: asyncio.Future[RefreshOutcome]
     started: float
+    timeout: float
     credential_updated: bool = False
 
 
@@ -93,12 +95,11 @@ class CollectorLink:
     """One outbound link to the Collector and at most one refresh request."""
 
     def __init__(self, config: DeviceConfig, store: CredentialStore, bus: EventBus,
-                 default_wait: float, default_rounds: int = 3) -> None:
+                 default_timeout: float) -> None:
         self.config = config
         self.store = store
         self.bus = bus
-        self.default_wait = default_wait
-        self.default_rounds = default_rounds
+        self.default_timeout = default_timeout
         self._connection: ClientConnection | None = None
         self._pending: PendingRefresh | None = None
         self._last_refresh: RefreshOutcome | None = None
@@ -231,25 +232,27 @@ class CollectorLink:
                 "[设备] 采集端刷新结束（%s，%.0fms）：%s", pending.request_id, elapsed, outcome["msg"])
         await self.publish_state()
 
-    async def request_refresh(self, wait: float | None, rounds: int | None) -> RefreshOutcome:
-        connection = self._connection
-        if connection is None:
-            return {"ok": False, "msg": OFFLINE}
-        wait = self.default_wait if wait is None else wait
-        rounds = self.default_rounds if rounds is None else rounds
-        pending = PendingRefresh(uuid4().hex, asyncio.get_running_loop().create_future(), time.monotonic())
-        self._pending = pending
-        outcome: RefreshOutcome = {"ok": False, "msg": "采集端刷新已取消"}
-        try:
-            await self.publish_state()
-            log.info("[设备] 请求采集端刷新（%s，%d 轮）", pending.request_id, rounds)
-            async with asyncio.timeout((wait + WINDOW_REFRESH_BUDGET_SEC) * rounds + 5.0):
-                await self._send(connection, refresh_request(pending.request_id, wait, rounds))
-                outcome = await pending.outcome
-        except TimeoutError:
-            outcome = {"ok": False, "msg": "采集端刷新超时"}
-        except ConnectionClosed:
-            outcome = {"ok": False, "msg": DISCONNECTED}
-        finally:
-            await self._finish_refresh(pending, outcome)
-        return outcome
+    async def request_refresh(self, timeout: float | None = None) -> RefreshOutcome:
+        """请求一次窗口刷新；已有刷新在等待时返回同一个结果。"""
+        timeout = self.default_timeout if timeout is None else timeout
+        pending = self._pending
+        if pending is None:
+            connection = self._connection
+            if connection is None:
+                return {"ok": False, "msg": OFFLINE}
+            pending = PendingRefresh(uuid4().hex, asyncio.get_running_loop().create_future(),
+                                     time.monotonic(), timeout=timeout)
+            self._pending = pending
+            try:
+                await self.publish_state()
+                log.info("[设备] 请求采集端刷新（%s，最多等待 %.1fs）", pending.request_id, timeout)
+                async with asyncio.timeout(timeout + WINDOW_REFRESH_BUDGET_SEC + 5.0):
+                    await self._send(connection,
+                                     refresh_request(pending.request_id, timeout))
+            except TimeoutError:
+                await self._finish_refresh(pending, {"ok": False, "msg": "采集端刷新超时"})
+            except ConnectionClosed:
+                await self._finish_refresh(pending, {"ok": False, "msg": DISCONNECTED})
+        else:
+            log.info("[设备] 刷新请求与 %s 合并", pending.request_id)
+        return await pending.outcome

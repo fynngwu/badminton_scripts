@@ -38,7 +38,7 @@ class Tuning:
     probe_backoff: float = 1.0
     probe_max_tries: int = 6
     token_refresh_lead_sec: int = 120
-    token_refresh_wait_sec: float = 5.0
+    token_refresh_timeout_sec: float = 5.0
 
     leak_interval: float = 10.0
     leak_pause_start: str = "19:55"
@@ -274,7 +274,7 @@ class Engine:
         self.credentials = CredentialStore()
         self.link = CollectorLink(
             DeviceConfig(), self.credentials, self.runtime.bus,
-            self.tuning.token_refresh_wait_sec)
+            self.tuning.token_refresh_timeout_sec)
         self.credentials._listeners.append(self._publish_credential)
         self._link_task: asyncio.Task | None = None
         self._config_task: asyncio.Task | None = None
@@ -610,14 +610,14 @@ class Engine:
         self.runtime.token = self.credentials.token
 
     # ── token ───────────────────────────────────────────────
-    async def fetch_token(self, wait: float | None = None, rounds: int | None = None,
-                          *, only_if_idle: bool = False) -> RefreshOutcome:
+    async def fetch_token(self, *, only_if_idle: bool = False) -> RefreshOutcome:
+        """请求一次平台 Token 刷新；重试由调用方按需要再次发起。"""
         if not self.link.config.configured:
             return {"ok": False, "msg": "config.toml 未配置采集端（[device] host / data_dir）"}
         if only_if_idle and self._token_fetch_lock.locked():
             return {"ok": False, "msg": REFRESH_BUSY}
         async with self._token_fetch_lock:
-            result = await self.link.request_refresh(wait, rounds)
+            result = await self.link.request_refresh()
         if result["ok"]:
             # 只有首次需要业务配置时才自动生成；同一账号的 Token 刷新只更新内存凭证。
             await self.request_sync(automatic=True)
