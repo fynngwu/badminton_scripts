@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from server.booking import apply_refresh
@@ -12,6 +13,23 @@ from server.structures.job import Task
 from server.utils.timefmt import format_stamp
 
 log = logging.getLogger("court")
+
+
+@dataclass
+class _Query:
+    """一块场地在目标日期的查询结果；live 为落地后的当前场地，配置已变化时为 None。"""
+
+    court_no: str
+    result: dict
+    live: object
+
+
+@dataclass
+class _Round:
+    """整轮的结论：是否下单、是否需要恢复鉴权。"""
+
+    reserved: bool
+    auth_fail: dict | None = None
 
 
 class LeakTask(Task):
@@ -69,10 +87,13 @@ class LeakTask(Task):
                             + max(0.0, float(self.tuning.leak_interval)))
         self.priority = 0
 
+    def _supported(self) -> bool:
+        gym = self.runtime.venues.get(self.venue)
+        return gym is not None and gym.supports_leak
+
     def _dates(self, now: datetime) -> list[str]:
         """本轮要查询的目标日期：已有有效预约的日期跳过。"""
-        gym = self.runtime.venues.get(self.venue)
-        if gym is None or not gym.supports_leak:
+        if not self._supported():
             return []
         booked = self.booking.booked_dates_in(self.venue)
         return [date for date in self._leak_dates(now)
@@ -80,6 +101,11 @@ class LeakTask(Task):
 
     def update_priority(self) -> None:
         self.priority = 0
+        # 场馆被删除或不再支持检漏：结束登记，与停止语义一致。
+        if not self._supported():
+            self.state.msg = "场馆已不支持检漏，检漏已停止"
+            self.finish()
+            return
         if self._booked():
             self.state.msg = "预约已确认，检漏已停止"
             self.finish()
@@ -97,10 +123,16 @@ class LeakTask(Task):
 
     def run(self) -> None:
         self.state.scanning = True
-        self.runtime.jobs.start_operation(
-            self.id, self._scan_round(), "检漏整轮查询")
+        try:
+            self.runtime.jobs.start_operation(
+                self.id, self._scan_round(), "检漏整轮查询")
+        except RuntimeError:
+            # 整轮被拒绝启动时 Operation 不可能回收扫描状态，这里直接复位。
+            self.state.scanning = False
+            raise
 
     async def _scan_round(self) -> dict:
+        """一轮 = 核对订单 + 逐日期并发查询全部场地；发现并完成预约后直接结束本轮。"""
         try:
             self.state.msg = "正在核对有效订单"
             orders = await self.booking.refresh_orders()
@@ -108,26 +140,84 @@ class LeakTask(Task):
                 return self._stopped()
             if not orders.get("ok"):
                 self.state.msg = f"订单核对失败：{orders.get('msg') or '未知错误'}"
-                self._wait()
                 return {"ok": False, "msg": "订单核对失败"}
             for date in self._dates(datetime.now()):
                 if self.stop_requested:
                     return self._stopped()
-                result = await _scan_date(self, date)
-                if result.pop("auth_fail", False):
-                    # 整轮只恢复一次鉴权，下一轮用新 Token 重新查询。
-                    self.state.msg = "鉴权失败，正在自动获取 Token"
-                    await self.fetch_token()
-                    if not self.stop_requested:
-                        self.state.msg = "已请求新 Token，下一轮重新查询"
-                    self._wait()
-                    return result
-                if result.get("start"):
-                    return result
-            self._wait()
-            return {"ok": True, "start": ""}
+                round_ = await self._scan_date(date)
+                if round_.auth_fail is not None:
+                    return await self._recover_auth(round_.auth_fail)
+                if round_.reserved:
+                    # 本轮已经预约（成功则结束任务），不再查询其余日期。
+                    return {"ok": True, "kind": "reserved"}
+            return {"ok": True, "kind": "idle"}
         finally:
+            self._wait()
             self.state.scanning = False
+
+    async def _recover_auth(self, failure: dict) -> dict:
+        """整轮只恢复一次鉴权：取得新 Token 后由下一轮重新查询。"""
+        self.state.msg = "鉴权失败，正在自动获取 Token"
+        token = await self.fetch_token()
+        if self.stop_requested:
+            return self._stopped()
+        if token.get("ok"):
+            self.state.msg = "已取得新 Token，下一轮重新查询"
+        else:
+            self.state.msg = f"Token 恢复失败：{token.get('msg') or '未知错误'}"
+        return failure
+
+    async def _scan_date(self, date: str) -> _Round:
+        """并发查询目标日期的全部场地，按完成顺序处理，发现空位立即下单。"""
+        gym = self.runtime.venues.get(self.venue)
+        # 配置热重载可能已经使场馆或场地失效。
+        if gym is None or not gym.supports_leak:
+            self.state.msg = "场馆已不支持检漏，检漏已停止"
+            self.finish()
+            return _Round(reserved=False)
+        courts = list(gym.courts.values())[:10]
+        if not courts:
+            self.state.msg = "未配置场地"
+            return _Round(reserved=False)
+        budget = self._query_budget(datetime.now())
+        if budget < self.QUERY_BUDGET:
+            return _Round(reserved=False)
+        queries = [asyncio.create_task(self._query(court, date, budget))
+                   for court in courts]
+        self.state.msg = f"正在并发查询 {date} 的 {len(courts)} 块场地"
+        try:
+            for completed in asyncio.as_completed(queries):
+                # 查询异常在 _query 内已转为失败结果；这里只按完成顺序处理。
+                query = await completed
+                if self.stop_requested:
+                    return _Round(reserved=False)
+                if not query.result.get("ok"):
+                    self.state.msg = (
+                        f"查询失败，等待重试：{query.result.get('error', '未知错误')}")
+                    log.warning("%s 检漏 %s %s", self.tag, date, self.state.msg)
+                    if query.result.get("auth_fail"):
+                        return _Round(reserved=False, auth_fail=query.result)
+                    continue
+                if query.live is None:
+                    self.state.msg = "场地配置已变化，查询结果已丢弃"
+                    continue
+                target = self._target(query.live, date)
+                if target is not None:
+                    await self._reserve(query.live, date, *target)
+                    return _Round(reserved=True)
+                self.state.msg = f"已检查 {date} {query.court_no}，正在检查其余场地"
+            return _Round(reserved=False)
+        finally:
+            # Operation 结束前必须取消并回收全部查询子任务。
+            for query in queries:
+                query.cancel()
+            await asyncio.gather(*queries, return_exceptions=True)
+
+    async def _query(self, court, date: str, budget: float) -> _Query:
+        result = await self.booking.query_court(
+            self.venue, court, date, budget, quiet=True)
+        live = apply_refresh(self.runtime, self.venue, court.no, result, date)
+        return _Query(court_no=court.no, result=result, live=live)
 
     def _target(self, live, date: str) -> tuple[str, str] | None:
         block = self.runtime.venue(self.venue).booking_rules().block
@@ -155,7 +245,6 @@ class LeakTask(Task):
         if result.get("kind") == "cancelled" or not result.get("sent_at"):
             if not self.stop_requested and not self._booked():
                 self.state.msg = result.get("msg", "未发出预约请求")
-                self._wait()
             return result
         record.update(
             sent_at=result.get("sent_at", ""),
@@ -175,7 +264,6 @@ class LeakTask(Task):
         else:
             suffix = "已停止" if self.stop_requested else "继续检漏"
             self.state.msg = f"预约结果（{suffix}）：{result.get('msg', '')}"
-            self._wait()
         return {**result, "record": record}
 
     def _stopped(self) -> dict:
@@ -187,58 +275,6 @@ class LeakTask(Task):
 
     def on_result(self, result: dict) -> None:
         self.state.scanning = False
-
-
-async def _scan_date(task: LeakTask, date: str) -> dict:
-    """查询目标日期的全部场地：并发启动、按完成顺序处理，发现满足条件的空位立即下单。"""
-    gym = task.runtime.venues.get(task.venue)
-    courts = list(gym.courts.values())[:10] if gym else []
-    if not courts:
-        task.state.msg = "未配置场地"
-        return {"ok": False, "msg": "未配置场地"}
-    budget = task._query_budget(datetime.now())
-    if budget < task.QUERY_BUDGET:
-        return {"ok": False, "msg": "暂停窗口"}
-    results = asyncio.Queue()
-    queries = [asyncio.create_task(_query_court(task, results, court, date, budget))
-               for court in courts]
-    task.state.msg = f"正在并发查询 {date} 的 {len(courts)} 块场地"
-    try:
-        for _ in courts:
-            court_no, result, live = await results.get()
-            if task.stop_requested:
-                return task._stopped()
-            if not result.get("ok"):
-                task.state.msg = (
-                    f"查询失败，等待重试：{result.get('error', '未知错误')}")
-                log.warning("%s 检漏 %s %s", task.tag, date, task.state.msg)
-                if result.get("auth_fail"):
-                    return {**result, "auth_fail": True}
-                continue
-            if live is None:
-                task.state.msg = "场地配置已变化，查询结果已丢弃"
-                continue
-            target = task._target(live, date)
-            if target is not None:
-                for query in queries:
-                    query.cancel()
-                return await task._reserve(live, date, *target)
-            task.state.msg = f"已检查 {date} {court_no}，正在检查其余场地"
-        task._wait()
-        return {"ok": True, "start": ""}
-    finally:
-        # Operation 结束前必须回收全部查询子任务。
-        for query in queries:
-            query.cancel()
-        await asyncio.gather(*queries, return_exceptions=True)
-
-
-async def _query_court(task: LeakTask, results: asyncio.Queue,
-                       court, date: str, budget: float) -> None:
-    result = await task.booking.query_court(
-        task.venue, court, date, budget, quiet=True)
-    live = apply_refresh(task.runtime, task.venue, court.no, result, date)
-    results.put_nowait((court.no, result, live))
 
 
 def start_leak(runtime, booking, tuning, fetch_token, venue: str) -> dict:
