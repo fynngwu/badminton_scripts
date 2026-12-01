@@ -1,10 +1,10 @@
 """采集端进程内的凭证接收端。
 
-    mitmproxy 插件在 mitmdump 子进程里运行，捕获到的凭证经本地回环投递，
-    由采集端主进程持有并通过设备连接上报。凭证不写入任何配置文件。
+    mitmproxy 插件在 mitmdump 子进程里运行，捕获到的完整凭证（token + 用户资料）
+    经本地回环投递，由采集端主进程持有并通过设备通道上报。凭证不写入任何配置文件。
 
-    投递线程只入队，异步侧逐条取出。同一 token 即使被重复投递也只保留一份，
-    因此等待中的刷新请求不会被重复捕获唤醒两次。
+    投递线程只入队，异步侧逐条取出。同一会话（token + 用户资料）即使被重复投递也
+    只保留一份，不会唤醒等待中的刷新请求；Token 或账号身份变化都算新凭证。
 """
 from __future__ import annotations
 
@@ -20,22 +20,24 @@ from protocol.messages import Credential
 log = logging.getLogger("collector")
 
 
+def _same_session(credential: Credential, other: Credential | None) -> bool:
+    """同一会话：Token 与账号身份都相同。Token 相同但身份变化必须按新凭证处理。"""
+    return (other is not None and credential.token == other.token
+            and credential.user == other.user)
+
+
 class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b"{}"
         try:
-            payload = json.loads(body)
-            token = str(payload["token"] or "")
-            if not token:
-                raise ValueError("token 为空")
-            self.server.sink(Credential(token=token,
-                                        issued_at=str(payload["issued_at"])))
+            credential = Credential.from_dict(json.loads(body))
         except (ValueError, KeyError) as invalid:
             log.warning("[TOKEN] 投递数据无效: %s", invalid)
             self.send_response(400)
             self.end_headers()
             return
+        self.server.sink(credential)
         self.send_response(204)
         self.end_headers()
 
@@ -46,7 +48,7 @@ class _Handler(BaseHTTPRequestHandler):
 class CredentialInbox:
     def __init__(self, host: str, port: int) -> None:
         self.credential: Credential | None = None
-        self.reported_token = ""
+        self.reported: Credential | None = None
         self._received: asyncio.Queue[Credential] = asyncio.Queue()
         self._loop = asyncio.get_running_loop()
         self._stopping = Event()
@@ -66,12 +68,12 @@ class CredentialInbox:
         """空闲时消费本地投递，只上报最新的未发送凭证。"""
         while not self._received.empty():
             self._accept(self._received.get_nowait())
-        if self.credential is None or self.credential.token == self.reported_token:
+        if self.credential is None or _same_session(self.credential, self.reported):
             return None
         return self.credential
 
     def mark_reported(self, credential: Credential) -> None:
-        self.reported_token = credential.token
+        self.reported = credential
         log.info("[TOKEN] 已上报凭证 @ %s", credential.issued_at)
 
     async def wait_for_change(self, timeout: float) -> Credential | None:
@@ -88,7 +90,7 @@ class CredentialInbox:
                 return credential
 
     def _accept(self, credential: Credential) -> bool:
-        if self.credential is not None and credential.token == self.credential.token:
+        if self.credential is not None and _same_session(credential, self.credential):
             return False
         self.credential = credential
         log.info("[TOKEN] 捕获新凭证 @ %s", credential.issued_at)

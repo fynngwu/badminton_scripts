@@ -1,6 +1,7 @@
 """主服务与采集端之间的消息定义。
 
     两端只共享这一份定义：采集端不知道场馆与订单，主服务不知道窗口与 mitmproxy。
+    连接由主服务发起：采集端在本机监听 WebSocket，主服务拨号并主动握手。
     请求与应答都用请求 ID 关联；连接断开时，未完成的请求由两端各自以明确错误结束。
 """
 from __future__ import annotations
@@ -12,6 +13,10 @@ from typing import Any
 
 # 每轮先操作窗口，再等待 refresh_request.wait 秒接收凭证。
 WINDOW_REFRESH_BUDGET_SEC = 7.0
+
+
+# 主服务连接后第一句话的协议版本；两端版本不一致时拒绝握手，避免静默不兼容。
+PROTOCOL_VERSION = 1
 
 
 class MessageType(StrEnum):
@@ -46,9 +51,56 @@ class Envelope:
 
 
 @dataclass(frozen=True)
+class UserInfo:
+    """登录账号的身份信息，全部取自用户本人登录会话中的用户资料接口。
+
+        四个字段都是字符串：平台 ID 是 19 位整数，转成数字会丢失精度，也避免
+        电话号码被前导零或格式处理改写。
+    """
+
+    id: str
+    customer_id: str
+    name: str
+    tel: str
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "UserInfo":
+        if not isinstance(raw, dict):
+            raise ValueError("用户信息不是 JSON 对象")
+        fields = {}
+        for name in ("id", "customer_id", "name", "tel"):
+            value = raw.get(name)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"用户信息缺少字段 {name}")
+            fields[name] = value
+        return cls(**fields)
+
+
+@dataclass(frozen=True)
 class Credential:
+    """一次登录会话的完整凭证：token、它的签发时间与账号身份。
+
+        平台把 token 放在业务请求的查询参数里，同一个会话内恒定。用户资料必须
+        来自同一个 token 的会话，token 与 user 一起才能完成鉴权与业务查询。
+    """
+
     token: str
     issued_at: str
+    user: UserInfo
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "Credential":
+        """从 `credential_report` 的 payload（或本地投递的 JSON）恢复凭证。"""
+        if not isinstance(raw, dict):
+            raise ValueError("凭证不是 JSON 对象")
+        token = raw.get("token")
+        issued_at = raw.get("issued_at")
+        if not isinstance(token, str) or not token:
+            raise ValueError("凭证缺少 token")
+        if not isinstance(issued_at, str):
+            raise ValueError("凭证缺少 issued_at")
+        return cls(token=token, issued_at=issued_at,
+                   user=UserInfo.from_dict(raw.get("user")))
 
 
 @dataclass(frozen=True)
@@ -65,11 +117,12 @@ class RefreshResult:
     elapsed_ms: int = 0
 
 
-def hello(device: str) -> Envelope:
-    return Envelope(MessageType.HELLO, "", {"device": device})
+def hello(protocol: int = PROTOCOL_VERSION) -> Envelope:
+    return Envelope(MessageType.HELLO, "", {"protocol": protocol})
 
 
 def credential_report(credential: Credential) -> Envelope:
+    # asdict 递归展开 UserInfo，payload 就是 Credential.from_dict 的输入格式。
     return Envelope(MessageType.CREDENTIAL_REPORT, "",
                     asdict(credential))
 
