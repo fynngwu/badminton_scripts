@@ -14,7 +14,7 @@ export function Reservation({ app, venue, notify, onOpenSettings }: {
 }) {
   const { busy, run } = useAction(notify)
   const { config, venue: gym, date, jobs, results } = venue
-  const refresh = jobs?.refresh || { running: false, date: '' }
+  const refresh = jobs?.refresh || { running: false }
   const order = app.order
 
   const reserve = (court: string, start: string, end: string) =>
@@ -70,7 +70,7 @@ export function Reservation({ app, venue, notify, onOpenSettings }: {
         <div className="flex flex-wrap items-center gap-2">
           <Chip tone={refresh.running ? 'success' : 'default'}>{refresh.running ? '刷新中' : '未刷新'}</Chip>
           <Chip>{results.length} / {Object.keys(gym.courts).length} 块已查询</Chip>
-          <Dot tone="default">{refresh.running ? `正在刷新 ${refresh.date}` : '刷新会逐场地查询并更新占用数据'}</Dot>
+          <Dot tone="default">{refresh.running ? '正在刷新场地' : '刷新会逐场地查询并更新占用数据'}</Dot>
         </div>
         <div className="flex flex-wrap gap-1.5">
           {Object.entries(gym.courts).sort(([a], [b]) => a.localeCompare(b, 'zh-Hans-CN', { numeric: true }))
