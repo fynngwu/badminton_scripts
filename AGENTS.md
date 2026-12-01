@@ -74,17 +74,37 @@
 - Token 刷新必须看到新值才算成功。
 - 交付时说明：改了什么行为、做了什么真实验证、哪些还没验证。
 
-## Git 工作流
+## Git 与仓库卫生
 
-- 重构期间在 `refactor/dual-app-architecture` 分支开发，暂不合并 `main`；合并时机由用户决定。
-- 每次提交并推送当前分支，无需再次确认。
-- 用户确认合并后，恢复每次提交直接推送 `main`。
+### 分支
+
+- 长期分支**只有 `main`**。
+- 默认直接在 `main` 上小步敏捷开发；不自行创建分支、标签、worktree 或备份分支。
+- 需要功能分支时由用户提出，验收并合并 `main` 后删除。
+- 不重写 Git 历史（不 rebase 已推送提交、不 force push、不修改旧提交）。
+
+### 文档
+
+- 整个项目只保留三份长期维护的 Markdown 文档，各自只有一份事实来源：
+  - `README.md`：安装、部署、配置和使用说明。
+  - `AGENTS.md`：AI 开发规范（本文件）。
+  - `docs/ARCHITECTURE.md`：当前真实架构、模块职责、数据结构与通信接口。
+- 不创建阶段报告、审查报告、设计决策记录（ADR）、验收报告、计划文件、词汇表或任何其他文档；`docs/`、`.audit/` 等不再新增 Markdown。
+- 开发进度与历史记录写进 Git 提交信息：`类型(范围): 中文摘要`，必要时在正文说明原因与后果。
+- 行为或结构变化时同步更新上述三份文档；删除内容后清理文档中的失效引用。
+
+### 文件
+
+- 删除被新实现替代的旧脚本、旧配置与旧产物，不长期保留两套。
+- 保留运行所需的资源（如 `apps/server/src/server/utils/fast_db.npz`、`web/dist`）、依赖声明、锁定文件与配置模板（`*.example.toml`）。
+- 临时检查脚本、调试输出、日志、缓存、备份目录不得提交 Git；用 `.gitignore` 拦截，本地用完即删。
+- 不引入新的工程管理工具。
 
 ## Windows 实机验证包（每次推送后强制交付）
 
 代码修改推送后，最终回复必须给出可直接复制执行的 PowerShell 验证包，四部分缺一不可：更新命令、实际操作步骤、日志观察要点、验收标准。
 
-- **更新命令**：`git pull`；依赖有改动时补原依赖安装命令；随后重启服务。
+- **更新命令**：`git pull`；依赖有改动时补 `uv sync`；随后重启主服务与采集端。
 - **操作步骤**：按顺序写清本次改动在页面上要点的按钮、要切的场馆、要提前打开的窗口与前置条件（企业微信已登录、预约页已打开、Clash 规则模式）。
 - **日志观察要点**：给出日志文件路径、读取命令（如 `Get-Content .\logs\debug.log -Tail 80 -Wait`）与本次改动预期出现的关键行。
 - **验收标准**：可判定的通过条件，至少包含 `Invoke-RestMethod http://127.0.0.1:8000/api/state` 返回 `config.venues` 与 `jobs.venues`、目标功能按步骤完成、日志无本次改动引入的 WARNING/ERROR。
@@ -93,8 +113,4 @@
 
 ### Issue tracker
 
-Issues and specs live in GitHub Issues for `fynngwu/badminton_scripts`, driven by the `gh` CLI. See `docs/agents/issue-tracker.md`.
-
-### Domain docs
-
-Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+Issues and specs live in GitHub Issues for `fynngwu/badminton_scripts`, driven by the `gh` CLI。文档只需上述三份；需要用户确认的细节在会话中提出，不再落成 spec 文件。

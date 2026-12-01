@@ -1,0 +1,212 @@
+# 架构
+
+当前真实实现，与 `apps/`、`packages/`、`web/` 的代码一一对应。行为变化必须先改这里，再改代码。
+
+## 1. 系统边界
+
+```
+  企业微信（预约页面）
+        │  HTTP 经 Clash 规则转发
+        ▼
+  mitmdump（由采集端托管，127.0.0.1:8080）
+        │  捕获到的 Token 经本地回环 POST 投递
+        ▼
+┌──────────────────────────┐        WebSocket /api/device/ws         ┌──────────────────────────┐
+│ 采集端 apps/collector     │ ──────────────────────────────────────▶ │ 主服务 apps/server        │
+│ 仅 Windows                │ ◀────────────────────────────────────── │ 跨平台                    │
+│ 窗口刷新 · mitm 托管 · 上报 │   refresh_request / refresh_result      │ 页面 · 调度 · 预约 · 订单 │
+└──────────────────────────┘                                        └──────────────────────────┘
+                                                                         │ HTTP（curl_cffi）
+                                                                         ▼
+                                                            reservation.sustech.edu.cn
+```
+
+- **主服务**不导入任何 Windows 库，不启动、不感知 mitmdump；只知道"有一个采集端连接"。
+- **采集端**不导入主服务模块，只依赖 `packages/protocol`；不读主服务的 `config.toml`，不保存任何凭证。
+- 凭证只由采集端产生、由主服务持有（内存），不写入日志、前端状态或普通配置文件。
+
+## 2. 目录与模块职责
+
+```
+apps/server/src/server/
+├── app.py                 FastAPI 壳：HTTP 路由、SSE、静态页面、WebSocket 入口；不含业务细节
+├── engine.py              Engine 装配：运行时根节点、配置热重载、凭证存储、VidPool、
+│                          CollectorLink、任务入口 control_job、生命周期与跨天重启、日志缓冲
+├── booking.py             Booking：查询/刷新场地、全部下单入口 reserve_target、
+│                          当前订单协调、订单列表刷新/取消/核对、鉴权失败恢复
+├── device.py              CredentialStore（唯一凭证写入点）与 CollectorLink（唯一采集端连接）
+├── diagnostics/snapshot.py 命令行诊断快照（运行态 + 采集端 + 可疑日志），不上传
+├── structures/
+│   ├── common.py          ReservationTarget
+│   ├── config.py          User / AutoConfig / Config（用户意图）
+│   ├── venue.py           Venue / Court / CourtAvailability / BookingRules（客观场地与预约规则）
+│   ├── job.py             AutoPlan / ManualPlan / RefreshPlan、AutoState / RefreshState / LeakState、
+│   │                      VenueState、EventBus、Task 基类、Operation
+│   ├── order.py           Order（服务端订单）与 OrderAttempt（一次下单的独立快照）
+│   ├── settings.py        config.toml 解析（parse_config）、原子写入、整树替换、授权采集端
+│   └── state.py           Runtime：Config / Venues / Jobs / Orders / token / EventBus 的根
+├── tasks/
+│   ├── scheduler.py       Jobs：50ms 周期调度、任务注册、优先级选择、Operation 唯一回收
+│   ├── auto.py            AutoTask 与 start_auto / stop_auto / auto_state
+│   ├── manual.py          ManualTask（共用 Booking.reserve_target）
+│   ├── leak.py            LeakTask 与 start_leak / stop_leak / leak_state
+│   ├── refresh.py         RefreshTask + RefreshTaskManager（探测后逐场地刷新）
+│   └── orders.py          OrdersTask + OrdersTaskManager（订单刷新/取消，HTTP 调用方等待结果）
+├── utils/
+│   ├── http.py            外部 HTTP 客户端、验证码、saveOrder 单次发送、订单接口
+│   ├── timefmt.py         时间格式与换算
+│   └── fast_db.npz        验证码识别模型数据
+└── ../../config.example.toml
+
+apps/collector/src/collector/
+├── app.py                 入口：读取 collector.toml，装配 inbox / mitmdump / 设备连接 / 窗口刷新
+├── connection.py          ServerConnection：连接主服务、断线重连、上报凭证、响应刷新请求
+├── inbox.py               CredentialInbox：本进程内 HTTP 接收 mitmdump 投递的凭证（127.0.0.1:8765）
+├── mitm_addon.py          mitmproxy 插件：过滤预约域名的响应，捕获签发的 Token 并投递
+├── mitmdump.py            MitmProxy：拉起/停止 mitmdump 子进程，端口占用即报错
+├── window.py              企业微信窗口刷新（pywin32 / pywinauto），可单独作为 worker 运行
+└── ../../collector.example.toml
+
+packages/protocol/src/protocol/messages.py   两端共享的消息与数据结构
+web/src/                                     React 前端：SSE 唯一实时源，请求体携带 venue
+```
+
+依赖方向单向：`app.py → engine.py → booking.py / tasks/* / device.py / structures/* / utils/*`。`structures/job.py` 只被任务模块与 `scheduler.py` 使用；`structures/state.py` 依赖 `tasks/scheduler.py`（`Jobs` 是运行态根的一支），其余结构模块不依赖任务模块。模块依赖无环。
+
+## 3. 数据归属树
+
+```
+Runtime（state.py）
+├── Config            用户意图：User、每个场馆的 offset_days 与 AutoConfig（目标场地、时段、触发时刻、跨天开关）
+├── Venues            客观事实：每场馆的 Venue（id、名称、BookingRules）与 Courts（编号、服务端 ID、可用时段）
+├── Jobs              任务运行态：registered、selected、results、operation、vid_running、每场馆 VenueState
+├── Orders            Booking 持有：服务端订单列表与唯一的 current_order（在途 OrderAttempt）
+├── token             会话凭证（内存）
+└── EventBus          SSE 事件序号与订阅者
+```
+
+规则：
+
+- **父持有子，子不反向引用父**；业务关联用 ID（`venue_id`、`court_id`、`link_id`），不互相持有对象。
+- **用户意图与客观数据分离**：`offset_days`、`AutoConfig` 属于 Config；`Venue` / `Court` 只描述场地与预约规则。营业时间来自服务端查询（`BookingRules.from_query`），查询前用默认网格 08:00–23:00，绝不用用户配置推断。
+- **任务配置与运行态分离**：任务启动即冻结成快照（`AutoPlan` / `ManualPlan` / `RefreshPlan` / `OrderAttempt`）。运行中的任务不持有 Venue/Court 对象，也不读取热重载后的配置。
+- **订单与任务独立**：订单由订单列表刷新产生，不反向引用任务；任务历史结果保存在 `Jobs.results`，用 `link_id` 关联迟到的订单核对结果。
+- **单一事实来源**：派生信息（目标日期、展示名称、可约时段）一律计算得到，不另存副本。
+
+## 4. 数据结构
+
+| 类型 | 字段要点 |
+|---|---|
+| `ReservationTarget` | `venue_id`、`court_id`、`start`、`end`；`selected` 表示是否已选目标场地。查询与下单接口都要求 gymId 与 groundId |
+| `Config` | `user`、`offset_days{venue}`、`auto{venue: AutoConfig}`；`primary` 为默认场馆 |
+| `AutoConfig` | `target: ReservationTarget`、`trigger_at`（`HH:MM:SS[.fff]`）、`daily_restart` |
+| `Venue` | `category`、`id`、`name`、`icon`、`courts{no: Court}`、`rules: BookingRules \| None`；`supports_leak` 仅 `badminton` 为真 |
+| `Court` | `id`、`no`（字符串）、`name`（配置时确定，如 `练习场A场`）、`availability{date: CourtAvailability}` |
+| `BookingRules` | `block`（默认 30 分钟）、`max_minutes`（默认 120）、`grid`、`closed`；`from_query` 从服务端 `getOrderTimeConfigList` 解析，`open_minutes()` 派生运营时段 |
+| `AutoState` / `RefreshState` / `LeakState` | 每场馆的任务阶段、消息与本次结果；`VenueState` 是三者之和，由 `Jobs.state(venue)` 持有 |
+| `Order` | 服务端订单：`id`、`target`、`date`、`venue_name`、`court_name`；`matches()` 按场馆 + 日期 + 时段匹配，双方都有 `court_id` 时严格比较 ID，否则回退名称 |
+| `OrderAttempt` | 一次下单的独立快照：`scope`（manual/auto/leak）、`venue`、`target`、`date`、`court_no/name`、`phase`（preparing/sending/unconfirmed/result）、`sent_at`、`returned_at`、`link_id`、`result` |
+| `Operation` | `owner`、`label`、`worker`；`occupied` 覆盖从启动到结果交接完成 |
+| `Task` | `id`、`priority`、`update_priority()`（只算优先级）、`run()`（同步且快速返回）、`on_result()`、`on_stop()`、`finish()` |
+
+## 5. 通信接口
+
+### 5.1 主服务 HTTP / SSE（`app.py`）
+
+| 方法 | 路径 | 请求体 / 返回 |
+|---|---|---|
+| GET | `/api/state` | `engine.snapshot()`：`config`、`jobs`、`courts`、`logs`、`leak_found`、`orders`、`order`、`device` |
+| GET | `/api/stream` | SSE：`snapshot`、`jobs`、`log`、`config.updated`、`refresh.reset/done`、`order.state/settled`、`orders.updated`、`leak.found`；20s 无事件发 `: ping` |
+| PATCH | `/api/config` | `venue`、`offset_days`、`token`、`slot_start`、`slot_end`、`save_order_at`、`court_no`、`daily_restart` |
+| PUT | `/api/jobs/{name}` | `name ∈ {auto, refresh, leak, vid}`，`venue`、`running`、可选 `date` |
+| POST | `/api/reserve` | `venue`、`court_no`、`start`、`end`、可选 `date` |
+| GET | `/api/orders` | 经 `OrdersTask` 刷新订单列表并返回 |
+| DELETE | `/api/orders/{order_id}` | 经 `OrdersTask` 取消订单 |
+| POST | `/api/token/fetch` | 经 `CollectorLink` 请求采集端刷新 |
+| GET | `/api/device` | 采集端连接状态与凭证预览 |
+| WS | `/api/device/ws` | 采集端连接（服务端最多接受一个，第二个以 4409 关闭；未授权以 4401 关闭） |
+
+`venue` 由请求体显式给出，服务端不保存"当前选中场馆"。`snapshot().jobs` 包含按场馆的任务状态、VID 池状态与 `scheduler`（已注册任务与优先级、当前选中任务、当前 Operation、最近结果）；状态变化时以 1s 粒度发布 `jobs` 事件，不逐 tick 推送。
+
+### 5.2 主服务 ↔ 采集端（`packages/protocol`）
+
+| 消息 | 方向 | payload |
+|---|---|---|
+| `hello` | 采集端 → 主服务 | `device` |
+| `credential_report` | 采集端 → 主服务 | `token`、`issued_at` |
+| `refresh_request` | 主服务 → 采集端 | `id`、`wait`（每轮秒数，默认 5）、`rounds`（默认 3） |
+| `refresh_result` | 采集端 → 主服务 | `id`、`ok`、`reason`、`attempts`、`elapsed_ms` |
+
+`Envelope.to_dict()` / `from_dict()` 是唯一的序列化边界。主服务以请求 ID 关联在途刷新；连接断开时未完成的请求以明确错误结束。
+
+### 5.3 采集端内部
+
+`mitm_addon` 在 mitmdump 子进程里运行，把捕获到的 Token `POST` 到 `http://127.0.0.1:8765/credential`（可由 `COLLECTOR_INBOX` 覆盖），由 `CredentialInbox` 交给 `connection.py` 上报主服务。
+
+### 5.4 主服务 → 预约网站（`utils/http.py`）
+
+- `BASE_URL = https://reservation.sustech.edu.cn`；查询 `getOrderTimeConfigList`，下单 `saveOrder`，订单 `getOrderPageListByParam` / `getOrderDetailByParam` / `operatOrder`，验证码 `captcha/generate/d` + `captcha/check/d`。
+- 鉴权失败（401/403 或业务鉴权失败）时在当前调用链内重新获取 Token 并重试一次；`saveOrder` 是**单次发送、不重试**。
+
+## 6. 调度器
+
+调度器借鉴周期控制系统：**全局同一时刻最多一个业务 Operation**。
+
+```python
+async def schedule():
+    while True:
+        await sleep_until_next_tick()          # 单调时钟 20Hz，跳过已错过周期
+        self._collect_operation()              # 唯一回收点：收结果 → 交接 → 清理
+        for task in registered:                # 更新优先级、处理停止与完成
+            task.update_priority()
+        if operations.occupied:  continue
+        task = max(registered, key=priority)   # 相同优先级按注册顺序
+        if task and task.priority > 0:  task.run()
+```
+
+- `run()` 同步、快速返回；耗时网络请求交给 Operation（`asyncio.Task`）异步执行，从启动到结果交接完成全程占用，不被抢占。
+- 任务之间**不互相判断运行状态**，互斥只存在于订单层（`Booking.current_order`）。
+- 调度器不针对具体任务写分支：新增任务只需实现 `Task` 接口并注册。
+
+| 任务 | 优先级 | 行为 |
+|---|---:|---|
+| `ManualTask` (`manual:*`) | 100 | 注册后立即启动下单 Operation，完成后注销 |
+| `AutoTask` (`auto:<venue>`) | 0 / 90 / 85 / 110 | 触发前 `token_refresh_lead_sec`（90）主动取 Token、`vid_pool_lead_sec`（85）启动 VID 池、剩余 ≤200ms（110）精确下单；其余时间为 0 |
+| `RefreshTask` (`refresh:<venue>`) | 70 | 先探测一个场地，再逐场地刷新，完成后注销 |
+| `OrdersTask` (`orders:*`) | 70 | 订单刷新/取消 Operation 完成后注销 |
+| `LeakTask` (`leak:<venue>`) | 0 / 10 | 到达检查时刻为 10，等待期间为 0；仅羽毛球 |
+
+**精确预约**：本次下单 Operation 内依次准备 VID、等待到 `trigger_at` 后发出唯一一次请求。若到达触发时刻才获得执行机会，记录 `自动模式: 错过触发时刻，本次取消` 并结束，不补单。日志记录计划触发、占用、VID 就绪、实际下单、返回与触发偏差。
+
+**VID 池**：由 Engine 独立持有（`runtime.jobs.vid_running` 为唯一权威状态），不注册为任务、不参与排序，可与任意 Operation 并行。
+
+## 7. 订单协调
+
+- 全局唯一 `Booking.current_order`：同一时刻最多一笔订单处于"准备中/发送中/未确认"。
+- 未确认订单在下单接口上**不重试**，必须先通过订单列表核对；核对完成前任何场馆都不能产生新订单（后到者收到 `busy` 并提示正在下单的场馆）。
+- 订单结果不明确（超时、连接中断、响应无法判定）时标记 `unconfirmed`，用订单列表核对：找到即 `ok`，确认不存在才可重试。
+- 程序重启不等于未确认订单失败；再次下单前必须核对真实订单状态。
+- 取消订单先刷新、再校验状态、再提交，失败时返回"取消未确认，请刷新核对"。
+
+## 8. 配置
+
+- `config.toml` 是用户配置的唯一权威，位于仓库根目录，被 Git 忽略；示例为 `apps/server/config.example.toml`。
+- 结构：`[user]`、`[order].token`、`[venues.<key>]`（`id`、`name`、`icon`、`offset_days`）、`[venues.<key>.auto]`（`slot_start`、`slot_end`、`save_order_at`、`court_no`、`daily_restart`）、`[venues.<key>.courts]`、`[device].authorized`。
+- `key` 只能是 `badminton` 或 `tennis`；场地编号与 ID 一律为字符串。
+- 写入是"读 → 改 → 解析校验 → 原子替换"，并保留 mtime 以免触发二次热重载；写入失败不会留下半截文件。
+- 只接受多场馆结构，旧版单场馆配置不迁移、不猜测。
+- 热重载每 1s 检查 mtime，整棵 `Config` / `Venues` 一次替换；同一场馆 ID + 场地 ID 的查询结果与预约规则会被继承。
+- 跨天时按场馆 `daily_restart` 决定是否启动全自动；网球默认关闭，未选目标场地时不启动。
+
+## 9. 前端（`web/src`）
+
+- `@heroui/react` v3 + Tailwind；`store.ts` 维护单一状态树，`/api/stream` 是唯一实时源，断线自动重连；页面首次加载拉取 `/api/state`。
+- 顶部 `VenueTabs` 只切换页面显示的场馆，选择存在于该浏览器会话中，服务端不保存。
+- 每个组件的请求都显式携带 `venue`；另一个场馆的 SSE 事件只更新后台数据。
+- 构建产物 `web/dist` 由 FastAPI 提供。
+
+## 10. 已知边界
+
+- 只服务单用户、单账号、单采集端；不做多用户、多机、队列、数据库或微服务。
+- 普通故障用重启解决，不追求企业级高可用。
+- 采集端与窗口操作只能在 Windows 实机验证。

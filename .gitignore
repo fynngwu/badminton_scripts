@@ -26,3 +26,5 @@ config.toml
 
 # 本地工作笔记
 .audit/
+.backup*/
+backup-*/
