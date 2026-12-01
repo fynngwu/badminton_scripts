@@ -86,13 +86,14 @@ class AutoTask(Task):
             self.finish(reason=FINISH_MISSED)
             return
         outcome = await self.ops.refresh_token(at_trigger(self.trigger_dt, TOKEN_LEAD))
-        if outcome is SKIPPED or not outcome.get("ok"):
-            # 提前获取失败不结束计划：仍有旧 Token 时到点由统一鉴权入口处理。
-            log.warning("%s 自动模式: Token 提前获取未成功（%s），到点时按需再获取", tag,
-                        "操作已跳过" if outcome is SKIPPED else outcome.get("msg"))
-            self.state.msg = "Token 未提前获取，到点时再获取"
-        else:
-            self.state.msg = "Token 已就绪"
+        if outcome is not SKIPPED:
+            if outcome.get("ok"):
+                log.info("%s Token 已就绪", tag)
+                self.state.msg = "Token 已就绪"
+            else:
+                # 仍有旧 Token 时不结束计划：到点由统一鉴权入口按需再获取。
+                log.warning("%s Token 提前获取失败：%s", tag, outcome.get("msg"))
+                self.state.msg = "Token 未提前获取，到点时按需获取"
         self.state.phase = "waiting"
         await self.ops.start_vid_pool(at_trigger(self.trigger_dt, VID_LEAD))
         if time.time() < self.trigger_at - ORDER_LEAD:

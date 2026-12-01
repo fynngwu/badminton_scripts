@@ -19,7 +19,7 @@ from protocol.messages import Credential
 
 from server import paths, setup
 from server.device import CollectorLink, CredentialStore, RefreshOutcome
-from server.operations import Operations
+from server.operations import SKIPPED, Operations
 from server.setup import SetupError
 from server.structures import settings as config
 from server.structures.common import ReservationTarget
@@ -798,10 +798,10 @@ class Engine:
         # 只发起一次刷新：采集端窗口操作不会因为 Server 重连而重来，失败原因已在
         # 刷新结果中说明，用户可以在页面点击「自动获取 Token」重试。
         result = await self.ops.refresh_token(time.time())
-        if result is None or not result.get("ok"):
+        if result is SKIPPED or not result.get("ok"):
             log.warning("[初始化] 自动获取 Token 失败：%s；"
                         "请在页面点击「自动获取 Token」重试",
-                        "操作已跳过" if result is None else result.get("msg", ""))
+                        "操作已跳过" if result is SKIPPED else result.get("msg", ""))
             return
         await self.request_sync(automatic=True)
 

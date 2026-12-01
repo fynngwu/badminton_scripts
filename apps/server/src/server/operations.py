@@ -148,28 +148,23 @@ class Operations:
     async def authenticated_request(self, send, *, account: str) -> dict:
         """唯一带 Token 的业务请求入口。
 
-            取当前 Token 发送；明确鉴权失败时恢复凭证并重发一次，第二次仍失败则
-            返回本次失败结果。send 只负责一次实际发送，不判断鉴权失败。
-            任务是否应当继续由 Task 自己决定，这里不处理停止与抢占。
+            用当前 Token 发送；明确鉴权失败时获取新 Token 并重发一次，返回最终结果。
+            send 只负责一次实际发送，不判断鉴权失败。
         """
-        result = None
-        for _ in range(2):
-            if not self.runtime.token:
-                await self.refresh_token(time.time())
-            token = self.runtime.token
-            if not token:
-                return result or auth_error("未取得 Token")
-            if account != self._account():
-                return result or auth_error("账号不一致，请重启服务")
-            reply = await send(token)
-            if reply.get("sent") is False:
-                return result or reply
-            result = reply
-            if not is_auth_fail(result):
-                break
+        if not self.runtime.token:
+            await self.refresh_token(time.time())
+        token = self.runtime.token
+        if not token:
+            return auth_error("未取得 Token")
+        if account != self._account():
+            return auth_error("账号不一致，请重启服务")
+        result = await send(token)
+        if is_auth_fail(result):
             recovered = await self.recover_token(token)
-            if not recovered.get("ok"):
-                break
+            if recovered.get("ok"):
+                if account != self._account():
+                    return auth_error("账号不一致，请重启服务")
+                return await send(self.runtime.token)
         return result
 
     async def _start_vid_pool(self) -> dict:
@@ -521,16 +516,15 @@ class Operations:
                 "settled_at": order.settled_at}
 
     async def _busy_reason(self) -> str | None:
-        """上一笔订单尚未核对完成时不允许提交新订单。"""
-        current = self.current_order
-        if current is None:
+        """上一笔订单尚未核对完成时不允许提交新订单。
+
+            订单刷新负责核对并清理已经确认的 current_order。
+        """
+        if self.current_order is None:
             return None
-        status = await self._refresh_and_status(current)
-        if status == "unknown":
-            # 核对请求本身失败：下一轮订单刷新时会再次核对。
-            return None
-        if status not in ("created", "none"):
-            return "上一笔订单结果未确认，无法提交新订单"
+        await self._refresh_orders()
+        if self.current_order is not None:
+            return "上一笔订单结果未确认"
         return None
 
     async def _try_order(self, order: OrderAttempt) -> tuple[str, str, dict]:

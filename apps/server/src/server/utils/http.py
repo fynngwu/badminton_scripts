@@ -158,7 +158,8 @@ def auth_error(message: str) -> dict:
 
         只说明原因，不标记 auth_fail：这不是服务端的鉴权拒绝，也不应再触发恢复。
     """
-    return {"ok": False, "auth_fail": False, "error": message, "msg": message}
+    return {"ok": False, "auth_fail": False, "error": message, "msg": message,
+            "sent": False}
 
 
 def _failed(error: str, auth_fail: bool = False) -> dict:

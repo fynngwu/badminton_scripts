@@ -13,6 +13,9 @@ from server.tasks.task import FINISH_STOPPED, Task
 
 log = logging.getLogger("court")
 
+# 调度周期：20Hz。
+TICK = 0.05
+
 
 class Scheduler:
     def __init__(self) -> None:
