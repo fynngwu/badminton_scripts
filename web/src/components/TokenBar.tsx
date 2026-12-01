@@ -1,8 +1,9 @@
 import { useState } from 'react'
 import {
-  Input, Label, ListBox, Select, TextField,
+  Chip, Input, Label, ListBox, Select, TextField,
 } from '@heroui/react'
 import { BusyButton, Hint } from './Feedback'
+import type { DeviceState } from '../types'
 
 const DATES = [
   { id: '0', label: '今天' },
@@ -10,7 +11,14 @@ const DATES = [
   { id: '2', label: '后天' },
 ]
 
-export function TokenBar({ tokenSet, offset, targetDate, onOffset, onSaveToken, onFetchToken }: {
+const DEVICE_LABEL = {
+  offline: { label: '采集端离线', color: 'default' },
+  online: { label: '采集端在线', color: 'success' },
+  refreshing: { label: '采集端刷新中', color: 'warning' },
+} as const
+
+export function TokenBar({ device, tokenSet, offset, targetDate, onOffset, onSaveToken, onFetchToken }: {
+  device: DeviceState | null
   tokenSet: boolean
   offset: number
   targetDate: string
@@ -20,7 +28,7 @@ export function TokenBar({ tokenSet, offset, targetDate, onOffset, onSaveToken, 
 }) {
   const [token, setToken] = useState('')
   const [saving, setSaving] = useState(false)
-  const [fetching, setFetching] = useState(false)
+  const status = device ? DEVICE_LABEL[device.status] : { label: '采集端状态同步中', color: 'default' as const }
 
   const save = async () => {
     if (!token.trim()) return
@@ -41,16 +49,16 @@ export function TokenBar({ tokenSet, offset, targetDate, onOffset, onSaveToken, 
       <BusyButton variant="primary" busy={saving} isDisabled={!token.trim()} onPress={save}>
         保存 Token
       </BusyButton>
-      <BusyButton
-        variant="secondary"
-        busy={fetching}
-        onPress={async () => {
-          setFetching(true)
-          try { await onFetchToken() } finally { setFetching(false) }
-        }}
-      >
-        🔑 自动获取 Token
-      </BusyButton>
+      <div className="flex flex-col items-start gap-1">
+        <span role="status" className="flex items-center gap-2">
+          <Chip variant="soft" color={status.color} size="sm">{status.label}</Chip>
+          {device?.device && <Hint>{device.device}</Hint>}
+        </span>
+        <BusyButton variant="secondary" busy={device?.status === 'refreshing'}
+          isDisabled={device?.status !== 'online'} onPress={onFetchToken}>
+          🔑 自动获取 Token
+        </BusyButton>
+      </div>
       <Select
         className="w-32"
         value={String(offset)}
@@ -69,6 +77,11 @@ export function TokenBar({ tokenSet, offset, targetDate, onOffset, onSaveToken, 
         </Select.Popover>
       </Select>
       <Hint>目标：{targetDate || '-'}</Hint>
+      {device?.last_refresh && device.status !== 'refreshing' && (
+        <p role="status" className={`basis-full text-xs ${device.last_refresh.ok ? 'text-success' : 'text-danger'}`}>
+          最近刷新：{device.last_refresh.msg}
+        </p>
+      )}
     </div>
   )
 }

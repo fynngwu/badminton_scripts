@@ -159,6 +159,16 @@ export type LeakRecord = {
   elapsed_ms?: number
 }
 
+export type TokenRefreshOutcome = { ok: boolean; msg: string }
+
+export type DeviceState = {
+  status: 'offline' | 'online' | 'refreshing'
+  device: string
+  token_set: boolean
+  issued_at: string
+  last_refresh: TokenRefreshOutcome | null
+}
+
 export type Snapshot = {
   config: Config
   jobs: Jobs
@@ -167,6 +177,7 @@ export type Snapshot = {
   leak_found: Record<string, LeakRecord>
   orders: OrdersState
   order: OrderState
+  device: DeviceState
 }
 
 export type SseEvent = {
@@ -183,5 +194,6 @@ export type Store = {
   leakFound: Record<string, LeakRecord>
   orders: OrdersState
   order: OrderState
+  device: DeviceState | null
   connected: boolean
 }

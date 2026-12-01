@@ -1,13 +1,9 @@
-# Collector configuration. Copy to data/collector.toml.
-# Affects only this machine's proxy and local delivery channel; no credentials are stored here.
-
 [mitm]
 host = "127.0.0.1"
 port = 8080
 inbox_port = 8765
 
 [device]
-# Address of the server, reached over the private network. The collector appends /api/device/ws.
+# Replace SERVER_HOST with the Server's Tailscale IP or MagicDNS name.
 server = "SERVER_HOST:8000"
-# Name shown in logs and in the web UI.
 name = "YOUR_DEVICE_NAME"

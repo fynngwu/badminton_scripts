@@ -10,6 +10,10 @@ from enum import StrEnum
 from typing import Any
 
 
+# 每轮先操作窗口，再等待 refresh_request.wait 秒接收凭证。
+WINDOW_REFRESH_BUDGET_SEC = 7.0
+
+
 class MessageType(StrEnum):
     HELLO = "hello"
     REFRESH_REQUEST = "refresh_request"

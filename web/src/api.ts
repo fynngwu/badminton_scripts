@@ -1,4 +1,4 @@
-import type { OrdersState, Snapshot } from './types'
+import type { OrdersState, Snapshot, TokenRefreshOutcome } from './types'
 
 export class ApiError extends Error {
   readonly status: number
@@ -38,7 +38,7 @@ export const api = {
     request<{ accepted: boolean; kind?: string; label?: string; msg?: string }>(
       '/api/reserve', { method: 'POST', body: JSON.stringify(body) }),
   fetchToken: () =>
-    request<{ ok: boolean; msg?: string; token_preview?: string }>(
+    request<TokenRefreshOutcome>(
       '/api/token/fetch', { method: 'POST', body: '{}' }),
   orders: () => request<OrdersState>('/api/orders'),
   cancelOrder: (id: string) =>

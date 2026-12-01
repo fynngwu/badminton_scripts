@@ -9,12 +9,13 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from protocol.messages import (
-    Envelope, MessageType, credential_report, hello, refresh_result,
+    Credential, Envelope, MessageType, credential_report, hello, refresh_result,
 )
 
 
@@ -27,8 +28,10 @@ PING_INTERVAL = 20.0
 
 
 class ServerConnection:
-    def __init__(self, url: str, device: str, refresh,
-                 reportable, mark_reported) -> None:
+    def __init__(self, url: str, device: str,
+                 refresh: Callable[[float, int], Awaitable[tuple[Credential | None, int]]],
+                 reportable: Callable[[], Credential | None],
+                 mark_reported: Callable[[Credential], None]) -> None:
         self.url = url
         self.device = device
         self.refresh = refresh
@@ -75,11 +78,11 @@ class ServerConnection:
         log.info("[device] 收到刷新请求 %s（%d 轮，每轮最多 %.1fs）",
                  request_id, rounds, wait)
         try:
-            credential = await self.refresh(wait, rounds)
-        except Exception as exc:
-            log.error("[device] 刷新请求 %s 处理失败：%r", request_id, exc)
-            credential = None
-            reason = f"采集端刷新失败：{exc}"
+            credential, attempts = await self.refresh(wait, rounds)
+        except Exception:
+            log.exception("[device] 刷新请求 %s 处理异常", request_id)
+            credential, attempts = None, 0
+            reason = "采集端刷新异常，请检查 collector.log"
         else:
             reason = "" if credential is not None else "刷新失败，未捕获新凭证"
         elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -87,7 +90,7 @@ class ServerConnection:
             await self._send(websocket, credential_report(credential))
             self.mark_reported(credential)
         await self._send(websocket, refresh_result(request_id, credential is not None,
-                                                   reason, rounds, elapsed_ms))
+                                                   reason, attempts, elapsed_ms))
         log.info("[device] 刷新请求 %s 结束：%s（%dms）", request_id,
                  "已捕获新凭证" if credential is not None else reason, elapsed_ms)
 

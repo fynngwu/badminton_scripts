@@ -168,7 +168,7 @@ async def device_ws(websocket: WebSocket):
 
 @app.post("/api/token/fetch")
 async def token_fetch():
-    return await engine.fetch_token()
+    return await engine.fetch_token(only_if_idle=True)
 
 
 @app.get("/api/orders")

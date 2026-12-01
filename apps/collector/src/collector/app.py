@@ -17,7 +17,7 @@ from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from threading import Thread
 
-from protocol.messages import Credential
+from protocol.messages import WINDOW_REFRESH_BUDGET_SEC, Credential
 
 from collector.connection import ServerConnection
 from collector.inbox import CredentialInbox
@@ -32,7 +32,6 @@ RESERVATION_HOST = "reservation.sustech.edu.cn"
 NAV_TITLE = "场地预约"
 SEARCH_TITLE = "请输入搜索的场馆"
 OPERATION_BUDGET = 5.0
-PROCESS_TIMEOUT = 7.0
 CONFIG_NAME = "collector.toml"
 LOG_NAME = "collector.log"
 
@@ -87,10 +86,10 @@ class WindowWorker:
                               name="window-refresh", daemon=True)
         started = time.monotonic()
         self._thread.start()
-        while self._thread.is_alive() and time.monotonic() - started < PROCESS_TIMEOUT:
+        while self._thread.is_alive() and time.monotonic() - started < WINDOW_REFRESH_BUDGET_SEC:
             await asyncio.sleep(0.05)
         if self._thread.is_alive():
-            log.warning("[refresh] 窗口操作超过 %.0fs 未返回", PROCESS_TIMEOUT)
+            log.warning("[refresh] 窗口操作超过 %.0fs 未返回", WINDOW_REFRESH_BUDGET_SEC)
             return False
         sent = bool(outcome.get("sent"))
         log.info("[refresh] 窗口操作完成 sent=%s (%.0fms)",
@@ -107,15 +106,15 @@ class WindowWorker:
 
 
 async def refresh_credential(inbox: CredentialInbox, worker: WindowWorker,
-                            wait: float, rounds: int) -> Credential | None:
+                            wait: float, rounds: int) -> tuple[Credential | None, int]:
     for round_no in range(1, rounds + 1):
         log.info("[refresh] 第 %d/%d 轮：触发窗口刷新，最多等待 %.1fs", round_no, rounds, wait)
         await worker.run()
         credential = await inbox.wait_for_change(wait)
         if credential is not None:
-            return credential
+            return credential, round_no
         log.warning("[refresh] 第 %d/%d 轮未捕获新凭证", round_no, rounds)
-    return None
+    return None, rounds
 
 
 def server_websocket(settings: Settings) -> str:

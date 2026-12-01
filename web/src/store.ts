@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useReducer } from 'react'
 import type {
-  Config, Jobs, LeakRecord, LogEntry, OrderState, OrdersState, RefreshResult,
+  Config, DeviceState, Jobs, LeakRecord, LogEntry, OrderState, OrdersState, RefreshResult,
   Snapshot, SseEvent, Store,
 } from './types'
 
@@ -11,9 +11,9 @@ type Notice = {
 }
 
 type Action =
-  | { type: 'snapshot'; data: Snapshot }
+  | { type: 'snapshot'; data: Snapshot; live: boolean }
   | { type: 'event'; topic: string; data: unknown }
-  | { type: 'connected'; value: boolean }
+  | { type: 'disconnected' }
   | { type: 'clear-notice' }
 
 export type AppStore = Store & { notice: Notice | null }
@@ -29,6 +29,7 @@ const initial: AppStore = {
   leakFound: {},
   orders: { ok: false, msg: '尚未查询', orders: [] },
   order: { busy: false },
+  device: null,
   connected: false,
   notice: null,
 }
@@ -36,7 +37,7 @@ const initial: AppStore = {
 const courtKey = (result: RefreshResult) =>
   `${result.venue}/${result.date}/${result.court}`
 
-function snapshotState(data: Snapshot): AppStore {
+function snapshotState(data: Snapshot, live: boolean): AppStore {
   return {
     ...initial,
     config: data.config,
@@ -46,13 +47,17 @@ function snapshotState(data: Snapshot): AppStore {
     leakFound: data.leak_found || {},
     orders: data.orders,
     order: data.order,
-    connected: true,
+    device: data.device,
+    connected: live,
   }
 }
 
 function reducer(state: AppStore, action: Action): AppStore {
-  if (action.type === 'snapshot') return snapshotState(action.data)
-  if (action.type === 'connected') return { ...state, connected: action.value }
+  if (action.type === 'snapshot') {
+    // 延迟返回的 HTTP 快照不能覆盖已经同步的 SSE 状态。
+    return !action.live && state.connected ? state : snapshotState(action.data, action.live)
+  }
+  if (action.type === 'disconnected') return { ...state, connected: false }
   if (action.type === 'clear-notice') return { ...state, notice: null }
   const topic = action.topic
   const data = action.data as never
@@ -79,6 +84,7 @@ function reducer(state: AppStore, action: Action): AppStore {
     return { ...state, courts }
   }
   if (topic === 'config.updated') return { ...state, config: data as Config }
+  if (topic === 'device.updated') return { ...state, device: data as DeviceState }
   if (topic === 'orders.updated') return { ...state, orders: data as OrdersState }
   if (topic === 'order.state') return { ...state, order: data as OrderState }
   if (topic === 'leak.found') {
@@ -111,23 +117,22 @@ export function useAppStore() {
         }
       })
     }
-    source.onopen = () => dispatch({ type: 'connected', value: true })
-    source.onerror = () => dispatch({ type: 'connected', value: false })
+    source.onerror = () => dispatch({ type: 'disconnected' })
     source.addEventListener('snapshot', (event) => {
       try {
-        dispatch({ type: 'snapshot', data: JSON.parse((event as MessageEvent).data) as Snapshot })
+        dispatch({ type: 'snapshot', data: JSON.parse((event as MessageEvent).data) as Snapshot, live: true })
       } catch {
-        dispatch({ type: 'connected', value: false })
+        dispatch({ type: 'disconnected' })
       }
     })
     for (const topic of [
-      'jobs', 'log', 'refresh.result', 'refresh.reset', 'config.updated',
+      'jobs', 'log', 'refresh.result', 'refresh.reset', 'config.updated', 'device.updated',
       'order.result', 'order.state', 'orders.updated', 'leak.found',
     ]) listen(topic)
     return () => source.close()
   }, [])
 
-  const hydrate = useCallback((data: Snapshot) => dispatch({ type: 'snapshot', data }), [])
+  const hydrate = useCallback((data: Snapshot) => dispatch({ type: 'snapshot', data, live: false }), [])
 
   return { store, dispatch, hydrate }
 }

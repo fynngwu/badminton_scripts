@@ -1,6 +1,5 @@
-# Booking server configuration. Copy to data/config.toml and fill in your own values.
-# The server reloads this file within about one second of saving.
-# Tokens are held in memory only: the collector reports them, or you paste one in the web UI.
+# Replace the YOUR_* values before using the Server with a real account.
+# Remove an entire venue block (including its sub-tables) if you do not use it.
 
 [user]
 id = "YOUR_USER_ID"
@@ -11,37 +10,22 @@ tel = "YOUR_PHONE"
 [order]
 token = ""
 
-# One block per venue. The keys are fixed: badminton and tennis. Each venue has its own
-# courts, preferences and tasks; the login session and order coordination are shared.
-# offset_days: 0 = today, 1 = tomorrow, 2 = the day after.
-# [auto] is written back by the web UI; court_no must be one of the keys under [courts].
-
 [venues.badminton]
-id = "YOUR_VENUE_ID"
-name = "YOUR_VENUE_NAME"
-offset_days = 1
+id = "YOUR_BADMINTON_VENUE_ID"
+name = "YOUR_BADMINTON_VENUE_NAME"
 
 [venues.badminton.auto]
-slot_start = "HH:MM"
-slot_end = "HH:MM"
-save_order_at = "HH:MM:SS"
-court_no = "COURT_NUMBER"
 daily_restart = false
 
 [venues.badminton.courts]
-COURT_NUMBER = "YOUR_COURT_ID"
+1 = "YOUR_BADMINTON_COURT_ID"
 
 [venues.tennis]
-id = "YOUR_OTHER_VENUE_ID"
-name = "YOUR_OTHER_VENUE_NAME"
-offset_days = 1
+id = "YOUR_TENNIS_VENUE_ID"
+name = "YOUR_TENNIS_VENUE_NAME"
 
 [venues.tennis.auto]
-slot_start = "HH:MM"
-slot_end = "HH:MM"
-save_order_at = "HH:MM:SS"
-court_no = "COURT_NUMBER"
 daily_restart = false
 
 [venues.tennis.courts]
-COURT_NUMBER = "YOUR_OTHER_COURT_ID"
+1 = "YOUR_TENNIS_COURT_ID"

@@ -116,14 +116,14 @@ Runtime（state.py）
 | 方法 | 路径 | 请求体 / 返回 |
 |---|---|---|
 | GET | `/api/state` | `engine.snapshot()`：`config`、`jobs`、`courts`、`logs`、`leak_found`、`orders`、`order`、`device` |
-| GET | `/api/stream` | SSE：`snapshot`、`jobs`、`log`、`config.updated`、`refresh.reset/done`、`order.state/settled`、`orders.updated`、`leak.found`；20s 无事件发 `: ping` |
+| GET | `/api/stream` | SSE：`snapshot`、`device.updated`、`jobs`、`log`、`config.updated`、`refresh.reset/done`、`order.state/settled`、`orders.updated`、`leak.found`；20s 无事件发 `: ping` |
 | PATCH | `/api/config` | `venue`、`offset_days`、`token`、`slot_start`、`slot_end`、`save_order_at`、`court_no`、`daily_restart` |
 | PUT | `/api/jobs/{name}` | `name ∈ {auto, refresh, leak, vid}`，`venue`、`running`、可选 `date` |
 | POST | `/api/reserve` | `venue`、`court_no`、`start`、`end`、可选 `date` |
 | GET | `/api/orders` | 经 `OrdersTask` 刷新订单列表并返回 |
 | DELETE | `/api/orders/{order_id}` | 经 `OrdersTask` 取消订单 |
 | POST | `/api/token/fetch` | 经 `CollectorLink` 请求采集端刷新 |
-| GET | `/api/device` | 采集端连接状态与凭证预览 |
+| GET | `/api/device` | 与 `/api/state.device` 相同的采集端状态 |
 | WS | `/api/device/ws` | 采集端连接（服务端最多接受一个，第二个以 4409 关闭；网络访问由 Tailscale 控制） |
 
 `venue` 由请求体显式给出，服务端不保存"当前选中场馆"。`snapshot().jobs` 包含按场馆的任务状态、VID 池状态与 `scheduler`（已注册任务与优先级、当前选中任务、当前 Operation、最近结果）；状态变化时以 1s 粒度发布 `jobs` 事件，不逐 tick 推送。
@@ -137,7 +137,9 @@ Runtime（state.py）
 | `refresh_request` | 主服务 → 采集端 | `id`、`wait`（每轮秒数，默认 5）、`rounds`（默认 3） |
 | `refresh_result` | 采集端 → 主服务 | `id`、`ok`、`reason`、`attempts`、`elapsed_ms` |
 
-`Envelope.to_dict()` / `from_dict()` 是唯一的序列化边界。主服务以请求 ID 关联在途刷新；连接断开时未完成的请求以明确错误结束。
+`Envelope.to_dict()` / `from_dict()` 是消息序列化边界。主服务按请求 ID 关联结果，且仅在本次收到新的凭证后确认成功。刷新等待上限涵盖每轮窗口操作、凭证等待及消息往返。连接断开、刷新失败或超时都会结束当前请求并记录原因。
+
+`CollectorLink` 由连接和在途请求派生 `offline`、`online`、`refreshing`，并保存最近一次刷新结果。HTTP 快照、`device.updated` 和 SSE 首帧使用同一状态；浏览器在 SSE 重新同步之前不允许发起自动获取。页面请求不会排队等待已有刷新，内部任务仍走同一刷新入口。
 
 ### 5.3 采集端内部
 

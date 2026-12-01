@@ -18,7 +18,7 @@ from server.structures import settings as config
 from server.booking import Booking
 from protocol.messages import Credential
 
-from server.device import CollectorLink, CredentialStore
+from server.device import REFRESH_BUSY, CollectorLink, CredentialStore, RefreshOutcome
 from server.utils.http import close_cffi_session, get_vid_once
 from server.structures.state import Runtime
 from server.tasks.auto import auto_state, start_auto, stop_auto
@@ -271,7 +271,7 @@ class Engine:
         self._token_fetch_lock = asyncio.Lock()
         self.credentials = CredentialStore()
         self.link = CollectorLink(
-            self.credentials, default_wait=float(self.tuning.token_refresh_wait_sec))
+            self.credentials, self.runtime.bus, self.tuning.token_refresh_wait_sec)
         self.credentials._listeners.append(self._publish_credential)
 
     # ── configuration ──────────────────────────────────────
@@ -425,8 +425,11 @@ class Engine:
         config.write_config(*writes)
 
     async def apply_config_change(self):
+        token = self.credentials.token
         self.reload_config(force=True)
         await self.runtime.bus.publish("config.updated", self.public_config())
+        if token != self.credentials.token:
+            await self.link.publish_state()
 
     # ── task entry points (used by app.py) ─────────────────
     async def control_job(self, name: str, venue: str, running: bool, **options):
@@ -482,7 +485,10 @@ class Engine:
         last_today = datetime.now().date()
         while True:
             try:
+                token = self.credentials.token
                 changed = self.reload_config()
+                if token != self.credentials.token:
+                    await self.link.publish_state()
                 today = datetime.now().date()
                 day_changed = today != last_today
                 if day_changed:
@@ -538,8 +544,10 @@ class Engine:
         self.runtime.token = self.credentials.token
 
     # ── token ───────────────────────────────────────────────
-    async def fetch_token(self, wait: float | None = None,
-                          rounds: int | None = None) -> dict:
+    async def fetch_token(self, wait: float | None = None, rounds: int | None = None,
+                          *, only_if_idle: bool = False) -> RefreshOutcome:
+        if only_if_idle and self._token_fetch_lock.locked():
+            return {"ok": False, "msg": REFRESH_BUSY}
         async with self._token_fetch_lock:
             result = await self.link.request_refresh(wait, rounds)
             if result["ok"]:

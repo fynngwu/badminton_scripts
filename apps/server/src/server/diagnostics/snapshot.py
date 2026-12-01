@@ -83,11 +83,10 @@ def _runtime() -> dict:
 def _collector() -> dict:
     state = engine.link.state()
     return {
-        "connected": bool(state.get("connected")),
-        "device": state.get("device") or "未连接",
-        "token_set": bool(state.get("token_set")),
-        "token_preview": state.get("token_preview") or "",
-        "issued_at": state.get("issued_at") or "",
+        "status": state["status"],
+        "device": state["device"] or "未连接",
+        "token_set": state["token_set"],
+        "issued_at": state["issued_at"],
     }
 
 
@@ -175,10 +174,9 @@ def render(report: dict) -> str:
         ("在途订单", runtime["order"]), ("Token 已配置", "是" if runtime["token_set"] else "否"),
         ("已缓存场地", runtime["courts"]),
     ]), "", "## 采集端", "",
-        f"连接 {'是' if collector['connected'] else '否'} · "
+        f"状态 {collector['status']} · "
         f"设备 {collector['device']} · "
-        f"Token {'已配置' if collector['token_set'] else '未配置'}"
-        f"（{collector['token_preview'] or '无'}） · "
+        f"Token {'已配置' if collector['token_set'] else '未配置'} · "
         f"签发时间 {collector['issued_at'] or '无'}",
         "", f"## 最近 {LOG_WINDOW_MIN} 分钟日志", ""]
     if logs["lines"]:

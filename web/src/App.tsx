@@ -89,8 +89,8 @@ export function App() {
   const fetchToken = async () => {
     try {
       const result = await api.fetchToken()
-      if (result.ok) toast.success(`Token 获取成功：${result.token_preview || ''}`)
-      else toast.danger(result.msg || '获取失败')
+      if (result.ok) toast.success(result.msg)
+      else toast.danger(result.msg)
     } catch (error) {
       toast.danger(`请求失败：${errorText(error)}`)
     }
@@ -203,7 +203,8 @@ export function App() {
           <VenueTabs config={config} current={current} note={note}
             onChange={(key) => { setCurrent(key); sessionStorage.setItem(VIEW_KEY, key) }} />
           <TokenBar
-            tokenSet={config.order.token_set}
+            device={store.connected ? store.device : null}
+            tokenSet={store.device?.token_set ?? false}
             offset={venue.offset_days}
             targetDate={venue.target_date}
             onOffset={changeOffset}
