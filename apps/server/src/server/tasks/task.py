@@ -7,6 +7,13 @@ from abc import ABC, abstractmethod
 
 log = logging.getLogger("court")
 
+# finish(reason=...) 的取值：结束原因由任务自己给出，前端直接展示。
+FINISH_SUCCESS = "success"
+FINISH_FAILED = "failed"
+FINISH_SKIPPED = "skipped"
+FINISH_STOPPED = "stopped"
+FINISH_MISSED = "missed"
+
 
 class Task(ABC):
     """一个可被调度器执行的业务任务。
@@ -25,8 +32,13 @@ class Task(ABC):
         self.completed = False
         self.stop_requested = False
         self.paused = True
+        # 是否曾经取得过执行权：从未进入的任务在面板上是等待执行，不是暂停。
+        self.entered = False
         self.result = None
         self.error: str | None = None
+        self.reason: str | None = None
+        # 让出执行权的通知：等待外部结果的只读阶段据此提前结束，安全退出。
+        self.yield_event = asyncio.Event()
         # 等待任务结果的 HTTP 调用方在这里等待 finish()。
         self._finished: asyncio.Future | None = None
 
@@ -36,9 +48,12 @@ class Task(ABC):
 
     def enter(self) -> None:
         self.paused = False
+        self.entered = True
+        self.yield_event.clear()
 
     def exit(self) -> None:
         self.paused = True
+        self.yield_event.set()
 
     def stop(self) -> None:
         self.stop_requested = True
@@ -55,15 +70,16 @@ class Task(ABC):
             await self._run()
         except Exception as exc:
             log.exception("任务 %s 执行失败: %s", self.id, exc)
-            self.finish(error=str(exc))
+            self.finish(error=str(exc), reason=FINISH_FAILED)
 
     @abstractmethod
     async def _run(self) -> None:
         """执行一次任务；任务在无法继续时自行 finish()。"""
 
-    def finish(self, result=None, error=None) -> None:
+    def finish(self, result=None, error=None, *, reason: str) -> None:
         self.result = result
         self.error = error
+        self.reason = reason
         self.completed = True
         self.priority = 0
         self.exit()

@@ -5,8 +5,9 @@ import asyncio
 import logging
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 
-from server.tasks.task import Task
+from server.tasks.task import FINISH_STOPPED, Task
 
 log = logging.getLogger("court")
 
@@ -27,6 +28,8 @@ class Scheduler:
         self.last_tick_at = 0.0
         self.next_tick_at = 0.0
         self._tick_task: asyncio.Task | None = None
+        # 注册、执行权切换与注销时通知 Engine 立即发布最新快照。
+        self.on_change: Callable[[], None] | None = None
 
     # ── registration ─────────────────────────────────────────
     def register(self, task: Task, *, replace: bool = True) -> None:
@@ -40,6 +43,7 @@ class Scheduler:
         self.tasks[task.id] = task
         self._refresh_hint()
         log.info("任务注册: %s", task.id)
+        self._changed()
 
     def stop(self, task_id: str) -> bool:
         """提交停止请求；被停止的任务在 worker 安全结束后注销。"""
@@ -49,6 +53,7 @@ class Scheduler:
         task.stop()
         self._refresh_hint()
         log.info("任务停止请求: %s", task_id)
+        self._changed()
         return True
 
     def stop_all(self) -> None:
@@ -74,13 +79,14 @@ class Scheduler:
         tasks = []
         highest = self._highest_priority_task()
         for task in self.tasks.values():
-            if self.current is task:
-                state = "handoff" if task.should_yield() else "executing"
-            elif task.stop_requested:
+            if task.stop_requested:
+                # 已提交停止请求：无论是否仍持有执行权都显示停止中。
                 state = "stopping"
+            elif self.current is task:
+                state = "handoff" if task.paused else "executing"
             elif task.priority > 0:
-                # 为更高优先级任务让出执行权的任务才是暂停；其余按顺序等待执行。
-                paused = (task.paused and highest is not None
+                # 为更高优先级任务让出执行权的任务才是暂停；从未进入过的任务属于排队。
+                paused = (task.paused and task.entered and highest is not None
                           and highest.priority > task.priority)
                 state = "paused" if paused else "ready"
             else:
@@ -97,6 +103,11 @@ class Scheduler:
             "history": self.history,
         }
 
+    def _changed(self) -> None:
+        """任务注册、执行权切换与注销后立即发布快照，短任务也能出现在面板上。"""
+        if self.on_change is not None:
+            self.on_change()
+
     def _refresh_hint(self) -> None:
         """登记为更高优先级任务让出执行权而暂停的任务；无竞争时清空。"""
         waiting = self._highest_priority_task()
@@ -108,10 +119,9 @@ class Scheduler:
                 self.hints.setdefault(task.id, f"等待 {waiting.name} 结束")
 
     def _record(self, task: Task) -> None:
-        """注销后保留任务的最新结果，供任务面板与调度代码之外核对。"""
-        if task.result is None and task.error is None:
-            return
-        self.history[task.id] = {"result": task.result, "error": task.error}
+        """注销后保留任务的结束记录，包括没有业务返回值（被去重）的任务。"""
+        self.history[task.id] = {"result": task.result, "error": task.error,
+                                 "reason": task.reason}
         self.history.move_to_end(task.id)
         while len(self.history) > 50:
             self.history.popitem(last=False)
@@ -137,17 +147,20 @@ class Scheduler:
             target = self._highest_priority_task()
             if target is not self.current:
                 # 旧任务先退出；它的 worker 安全结束前新任务不能进入。
-                if self.current is not None:
+                if self.current is not None and not self.current.paused:
                     self.current.exit()
+                    self._changed()
                 if self.worker is not None and not self.worker.done():
                     continue
                 self.current = target
                 if target is not None:
                     target.enter()
                     log.info("执行权切换 → %s（优先级 %d）", target.id, target.priority)
+                self._changed()
             elif target is not None and target.paused and not target.stop_requested:
                 # 交接未完成时执行权又回到已退出的任务：重新进入，避免永久暂停。
                 target.enter()
+                self._changed()
             if self.worker is not None and not self.worker.done():
                 continue
             if self.current is not None:
@@ -187,17 +200,17 @@ class Scheduler:
     def _unregister(self, task: Task) -> None:
         if self.tasks.get(task.id) is not task:
             return
-        stopped = task.stop_requested and not task.completed
         if not task.completed:
-            # 未执行或执行中被停止的任务也必须结束，等待结果的调用方才不会一直挂着。
-            task.finish()
+            # 未执行或执行中被停止、被替换、服务关闭的任务也必须结束，
+            # 等待结果的调用方才不会一直挂着。
+            task.finish(reason=FINISH_STOPPED)
         del self.tasks[task.id]
         if self.current is task:
             self.current = None
         self._refresh_hint()
         self._record(task)
-        log.info("任务注销: %s（%s）", task.id,
-                 task.error or ("已停止" if stopped else "完成"))
+        log.info("任务注销: %s（%s）", task.id, task.error or task.reason)
+        self._changed()
 
     async def start(self) -> None:
         if self._tick_task is None or self._tick_task.done():

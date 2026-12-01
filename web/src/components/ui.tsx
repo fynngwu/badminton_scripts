@@ -84,17 +84,19 @@ export function Chip({ tone = 'default', children, className = '' }: {
 }
 
 /** 运行 / 停止按钮：运行中用 danger 语气，停止用 secondary。 */
-export function ToggleButton({ running, label, busy, onPress, isDisabled }: {
+export function ToggleButton({ running, label, busy, onPress, isDisabled, stopping }: {
   running: boolean
   label: string
   busy?: boolean
   onPress: () => void
   isDisabled?: boolean
+  /** 旧任务仍在安全退出：显示停止中并禁止重复启动。 */
+  stopping?: boolean
 }) {
   return (
-    <BusyButton size="sm" busy={busy} isDisabled={isDisabled}
+    <BusyButton size="sm" busy={busy} isDisabled={isDisabled || stopping}
       variant={running ? 'danger' : 'secondary'} onPress={onPress}>
-      {running ? `停止${label}` : `启动${label}`}
+      {stopping ? `${label}停止中` : running ? `停止${label}` : `启动${label}`}
     </BusyButton>
   )
 }

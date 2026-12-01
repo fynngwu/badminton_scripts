@@ -100,10 +100,14 @@ export type RegisteredTask = {
   description: string
 }
 
-/** 已注销任务的结果：result 为 Operation 的实际返回值，被去重时为 null。 */
+/** 任务结束原因：由任务自己给出，前端直接展示，不再自行推断。 */
+export type FinishReason = 'success' | 'failed' | 'skipped' | 'stopped' | 'missed'
+
+/** 已注销任务的结束记录：result 为 Operation 的实际返回值，被跳过时为 null。 */
 export type TaskHistory = {
   result: unknown
   error: string | null
+  reason: FinishReason
 }
 
 export type VidStat = {

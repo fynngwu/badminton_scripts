@@ -18,11 +18,10 @@ from logging.handlers import TimedRotatingFileHandler
 from protocol.messages import Credential
 
 from server import paths, setup
-from server.device import REFRESH_BUSY, CollectorLink, CredentialStore, RefreshOutcome
-from server.operations import Operations
+from server.device import CollectorLink, CredentialStore, RefreshOutcome
+from server.operations import Operations, SKIPPED
 from server.setup import SetupError
 from server.structures import settings as config
-from server.operations import SKIPPED
 from server.structures.common import ReservationTarget
 from server.structures.job import AutoPlan, LeakRound
 from server.structures.settings import DeviceConfig
@@ -30,7 +29,7 @@ from server.structures.state import Runtime
 from server.tasks.action import ActionTask
 from server.tasks.auto import AutoTask
 from server.tasks.watch import WatchTask, leak_dates
-from server.utils.http import AuthRejected, close_cffi_session, get_vid_once
+from server.utils.http import close_cffi_session, get_vid_once
 from server.utils.timefmt import hm_minutes
 
 
@@ -270,15 +269,20 @@ class Engine:
         self.runtime.vids = self.vids
         self.ops = Operations(self.runtime)
         self._action_seq = 0
-        self._token_fetch_lock = asyncio.Lock()
         self.credentials = CredentialStore()
         self.link = CollectorLink(
             DeviceConfig(), self.credentials, self.runtime.bus,
             self.tuning.token_refresh_timeout_sec)
         self.credentials._listeners.append(self._publish_credential)
-        self.ops.bind(fetch_token=self._link_refresh, start_vid_pool=self.vids.start,
+        self.ops.bind(fetch_token=self._refresh_token_once,
+                      start_vid_pool=self.vids.start,
                       stop_vid_pool=self.vids.stop,
-                      reload_token=lambda: self.reload_config(force=True))
+                      reload_token=lambda: self.reload_config(force=True),
+                      account=self._account_id)
+        # 任务注册、执行权切换与注销时立即发布一次调度快照。
+        self.runtime.scheduler.on_change = self.publish_jobs
+        # 最近一次快照发布任务：持有引用，避免未完成的发布被回收。
+        self._jobs_publish_task: asyncio.Task | None = None
         self._watch_task: asyncio.Task | None = None
         self._state_task: asyncio.Task | None = None
         self._link_task: asyncio.Task | None = None
@@ -390,6 +394,16 @@ class Engine:
             "vid": self.vids.state(),
             "scheduler": self.runtime.scheduler.snapshot(),
         }
+
+    def publish_jobs(self) -> None:
+        """立即发布一次调度快照：Scheduler 在注册、切换执行权与注销时调用。"""
+        self._jobs_publish_task = asyncio.ensure_future(
+            self.runtime.bus.publish("jobs", self.job_states()))
+
+    def _account_id(self) -> str:
+        """当前凭证账号；没有完整凭证时退回配置中的账号。"""
+        user = self.credentials.user
+        return user.id if user is not None else self.runtime.config.user.id
 
     def _venue_jobs(self, venue: str) -> dict:
         state = self.runtime.state(venue)
@@ -513,7 +527,7 @@ class Engine:
                             "启动 VID 池" if running else "停止 VID 池",
                             description="与自动模式共享 Operation 时间戳")
         result = await task.wait()
-        return result or {"ok": False, "msg": "VID 池操作未执行"}
+        return result or {"ok": False, "msg": "操作已跳过"}
 
     async def _control_auto(self, venue: str, running: bool) -> dict:
         if running:
@@ -536,7 +550,11 @@ class Engine:
             return {"ok": True, "msg": "检漏模式已停止"}
         if not gym.supports_leak:
             return {"ok": False, "msg": f"{gym.label} 不支持检漏模式"}
-        if self.runtime.scheduler.registered(task_id):
+        existing = self.runtime.scheduler.get(task_id)
+        if existing is not None:
+            if existing.stop_requested:
+                # 旧任务尚未安全结束：不启动第二个任务，也不回报启动成功。
+                return {"ok": False, "msg": "检漏模式正在停止，请稍候"}
             return {"ok": True}
         if not gym.courts:
             return {"ok": False, "msg": f"请先配置 {gym.name} 的场地"}
@@ -589,22 +607,10 @@ class Engine:
         return task
 
     # ── user actions ───────────────────────────────────────
-    async def fetch_token(self, *, only_if_idle: bool = False) -> RefreshOutcome:
-        """请求一次平台 Token 刷新；重试由调用方按需要再次发起。"""
-        if not self.link.config.configured:
-            return {"ok": False, "msg": "config.toml 未配置采集端（[device] host）"}
-        if only_if_idle and self._token_fetch_lock.locked():
-            return {"ok": False, "msg": REFRESH_BUSY}
-        async with self._token_fetch_lock:
-            result = await self._refresh_token_once()
-        await self.request_sync(automatic=True)
-        await self.runtime.bus.publish("config.updated", self.public_config())
-        return result
-
     async def refresh_token_action(self) -> dict:
         """页面「自动获取 Token」：注册为 ActionTask，由调度器执行。"""
         result = await self._action(self.ops.refresh_token, "token", "获取 Token").wait()
-        return result or {"ok": False, "msg": "Token 获取未执行"}
+        return result or {"ok": False, "msg": "操作已跳过"}
 
     def reserve(self, venue: str, court_no: str, start: str, end: str,
                 date: str | None = None) -> dict:
@@ -652,7 +658,7 @@ class Engine:
                     "orders": []}
         result = await self._action(self.ops.refresh_orders, "orders", "刷新订单",
                                     description="查询服务端订单列表").wait()
-        return result or {"ok": False, "kind": "skipped", "msg": "订单任务本次未执行",
+        return result or {"ok": False, "kind": "skipped", "msg": "操作已跳过",
                           "orders": []}
 
     async def cancel_order(self, order_id: str) -> dict:
@@ -661,7 +667,7 @@ class Engine:
         result = await self._action(self.ops.cancel_order, "cancel", "取消订单",
                                     order_id,
                                     description=f"取消订单 {order_id}").wait()
-        return result or {"ok": False, "kind": "skipped", "msg": "取消任务本次未执行"}
+        return result or {"ok": False, "kind": "skipped", "msg": "操作已跳过"}
 
     # ── lifecycle ──────────────────────────────────────────
     async def _stop_all_jobs(self, timeout: float = 10.0) -> bool:
@@ -687,6 +693,7 @@ class Engine:
     async def stop(self):
         await self._stop_all_jobs()
         await self.runtime.scheduler.shutdown()
+        await self.ops.shutdown()
         self.link.on_connected = None
         tasks = [task for task in (self._watch_task, self._state_task, self._link_task,
                                    self._config_task, self._init_task)
@@ -752,7 +759,11 @@ class Engine:
         gym = self.runtime.venue(venue)
         if not self.runtime.token:
             return {"ok": False, "msg": "未配置 token"}
-        if self.runtime.scheduler.registered(f"auto:{venue}"):
+        existing = self.runtime.scheduler.get(f"auto:{venue}")
+        if existing is not None:
+            if existing.stop_requested:
+                # 旧任务尚未注销：返回停止中，避免与安全退出中的任务共用同一 ID。
+                return {"ok": False, "msg": f"{gym.label} 自动模式正在停止，请稍候"}
             return {"ok": False, "msg": f"{gym.label} 自动模式已在运行"}
         auto = self.runtime.config.auto(venue)
         target = auto.target
@@ -829,19 +840,17 @@ class Engine:
         log.info("[初始化] 尚无业务配置，自动获取 Token")
         # 只发起一次刷新：采集端窗口操作不会因为 Server 重连而重来，失败原因已在
         # 刷新结果中说明，用户可以在页面点击「自动获取 Token」重试。
-        result = await self.fetch_token(only_if_idle=True)
-        if not result.get("ok"):
+        result = await self.ops.refresh_token(time.time())
+        if result is SKIPPED or not result.get("ok"):
             log.warning("[初始化] 自动获取 Token 失败：%s；"
-                        "请在页面点击「自动获取 Token」重试", result.get("msg", ""))
+                        "请在页面点击「自动获取 Token」重试",
+                        "操作已跳过" if result is SKIPPED else result.get("msg", ""))
+            return
+        await self.request_sync(automatic=True)
 
     # ── token ───────────────────────────────────────────────
-    async def _link_refresh(self) -> RefreshOutcome:
-        """Operations 的 Token 获取：与页面请求共用同一把锁。"""
-        async with self._token_fetch_lock:
-            return await self._refresh_token_once()
-
     async def _refresh_token_once(self) -> RefreshOutcome:
-        """在持有 _token_fetch_lock 时执行一次采集端刷新；调用方不得再获取该锁。"""
+        """Operations 唯一的实际 Token 获取：向采集端请求一次刷新。"""
         if not self.link.config.configured:
             return {"ok": False, "msg": "config.toml 未配置采集端（[device] host）"}
         return await self.link.request_refresh()
@@ -931,22 +940,8 @@ class Engine:
                     f"（{task.id if task else '未知任务'}），请稍后重新同步配置")
         path = paths.config_path(paths.data_dir())
         try:
-            try:
-                await setup.sync_config(credential, path)
-            except AuthRejected:
-                # 缓存凭证可能已过期：走统一恢复入口，再用最新完整凭证重新查询。
-                result = await self.ops.refresh_token(time.time())
-                if result is SKIPPED or not result.get("ok"):
-                    return self._setup_failed(
-                        "Token 已失效且刷新失败" if result is SKIPPED else result["msg"])
-                new_credential = self.credentials.credential
-                if new_credential is None:
-                    return self._setup_failed("刷新后仍没有完整凭证")
-                if new_credential.user.id != credential.user.id:
-                    return self._setup_failed("刷新期间账号发生变化")
-                await setup.sync_config(new_credential, path)
-        except AuthRejected as exc:
-            return self._setup_failed(f"Token 已失效，请重新获取：{exc}")
+            # 场馆与场地查询走统一鉴权入口：鉴权失败由 Operations 恢复凭证并重发一次。
+            await setup.sync_config(credential, path, self.ops.authenticated_request)
         except SetupError as exc:
             return self._setup_failed(str(exc))
         except RuntimeError as exc:

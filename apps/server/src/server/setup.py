@@ -91,23 +91,37 @@ def _blocked(record: dict) -> str:
 
 async def collect_venues(
     credential: Credential,
+    request,
 ) -> dict:
     """{配置键: {"id", "name", "courts"} | [候选, ...]}。
 
         每个运动类别最多一个场馆；有多个有效候选时返回全部候选列表，
         由调用方决定（优先已有配置，其次交给用户选择），不静默挑选。
+        request 是唯一的带 Token 请求入口（Operations.authenticated_request），
+        鉴权失败由它恢复凭证并重发一次，这里只解析业务响应。
     """
-    user_id, token = credential.user.id, credential.token
-    gyms = await http.list_gyms_once(user_id, token)
+    user_id = credential.user.id
+
+    async def query(send) -> dict:
+        return await request(send, account=user_id)
+
+    gyms = await query(lambda token: http.list_gyms_once(user_id, token))
+    if not gyms["ok"]:
+        raise SetupError(gyms["error"])
     # 只有开放的同类场馆才查询场地，避免为已关闭场馆发出无效请求。
-    relevant = [record for record in gyms
+    relevant = [record for record in gyms["records"]
                 if venue_kind(record) in VENUE_KEYS and str(record.get("status")) == OPEN_STATUS]
-    grounds = {str(record["id"]): courts_of(
-        await http.list_grounds_once(user_id, token, str(record["id"])))
-        for record in relevant}
+    grounds = {}
+    for record in relevant:
+        gym_id = str(record["id"])
+        reply = await query(
+            lambda token, gym_id=gym_id: http.list_grounds_once(user_id, token, gym_id))
+        if not reply["ok"]:
+            raise SetupError(reply["error"])
+        grounds[gym_id] = courts_of(reply["records"])
     found: dict[str, list[Candidate]] = {key: [] for key in VENUE_KEYS}
     skipped: list[str] = []
-    for record in gyms:
+    for record in gyms["records"]:
         key = venue_kind(record)
         if key not in VENUE_KEYS:
             continue
@@ -238,10 +252,11 @@ def render_config(
 async def sync_config(
     credential: Credential,
     path: Path,
+    request,
 ) -> None:
     """查询业务数据并整份替换配置文件；成功返回，失败抛出异常且不触碰原文件。"""
     existing = settings.read_existing_config(path)
-    venues = await collect_venues(credential)
+    venues = await collect_venues(credential, request)
     text = render_config(existing, credential.user, venues)
     settings.parse_config(tomllib.loads(text))
     settings.write_config_atomically(text, path)

@@ -1,6 +1,7 @@
 import { Label, ListBox, Select, Switch } from '@heroui/react'
 import type {
-  AutoConfig, AutoState, Jobs, LeakRecord, LeakState, RefreshResult, TaskHistory, TaskState,
+  AutoConfig, AutoState, FinishReason, Jobs, LeakRecord, LeakState, RefreshResult,
+  TaskHistory, TaskState,
 } from '../../api'
 import type { App, VenueView } from '../../state'
 import { mergePlan, useAutoPlan } from '../../state'
@@ -25,6 +26,11 @@ export function Tasks({ app, venue, notify, onOpenSettings }: {
   const planValue = mergePlan(gym.auto, draft, dirty)
   const auto = jobs?.auto || { running: false, phase: 'idle', msg: '', applied: [] }
   const leak = jobs?.leak
+  // 旧任务已提交停止请求但仍在安全退出：面板显示停止中，并禁止重复启动。
+  const stopping = (id: string) => app.jobs.scheduler.tasks
+    .some((task) => task.id === id && task.state === 'stopping')
+  const autoStopping = stopping(`auto:${current}`)
+  const leakStopping = stopping(`watch:${current}`)
 
   /** 保存指定字段；成功后草稿立即对齐这批值，之后到达的旧配置不会覆盖它。 */
   const save = (values: Partial<AutoConfig>) => run('save', async () => {
@@ -53,7 +59,8 @@ export function Tasks({ app, venue, notify, onOpenSettings }: {
       <Panel
         title="自动预约"
         desc="到点后只发送一次下单请求；错过触发时刻本次取消，不补单"
-        actions={<ToggleButton running={auto.running} label="全自动" busy={busy === 'auto'} onPress={() => void toggleAuto()} />}
+        actions={<ToggleButton running={auto.running} label="全自动" busy={busy === 'auto'}
+          stopping={autoStopping} onPress={() => void toggleAuto()} />}
         contentClassName="flex flex-col gap-4"
       >
         <AutoStatus auto={auto} />
@@ -127,6 +134,7 @@ export function Tasks({ app, venue, notify, onOpenSettings }: {
           title="检漏模式"
           desc="一轮并发查询全部配置场地，发现空位立即预约；有有效预约的日期自动跳过"
           actions={<ToggleButton running={leak.running} label="检漏模式" busy={busy === 'leak'}
+            stopping={leakStopping}
             onPress={() => void run('leak', () => venue.job('leak', !leak.running))} />}
           contentClassName="flex flex-col gap-3"
         >
@@ -234,25 +242,41 @@ function Scheduler({ jobs, connected, busy, run, venue }: {
   )
 }
 
-/** 历史结果只展示用户能核对的关键字段：结果、原因、订单号与时间。 */
+/** 历史结果直接展示后端给出的结束原因，再附用户能核对的业务字段。 */
 function HistoryResult({ entry }: { entry: TaskHistory }) {
-  if (entry.error) return <span className="text-danger">{entry.error}</span>
-  const result = entry.result
-  // 被 Operation 时间戳去重的操作没有执行结果。
-  if (result === null || result === undefined) return <span className="text-muted">未执行（同一操作已执行过）</span>
-  if (typeof result !== 'object') return <span>{String(result)}</span>
-  const record = result as Record<string, unknown>
-  const ok = record.ok === true || record.result === 'ok'
-  const text = (key: string) => typeof record[key] === 'string' ? record[key] as string : ''
-  const outcome = ok ? '成功' : ['kind', 'result'].map(text).find(Boolean) || '失败'
+  const reason = FINISH_REASON[entry.reason] || FINISH_REASON.failed
   return (
     <>
-      <span className={ok ? 'text-success' : 'text-warning'}>{outcome}</span>
+      <span className={reason.className}>{reason.label}</span>
+      {entry.error && <span className="text-danger">{entry.error}</span>}
+      <HistoryDetail result={entry.result} />
+    </>
+  )
+}
+
+function HistoryDetail({ result }: { result: unknown }) {
+  if (result === null || result === undefined) {
+    // 被 Operation 时间戳去重的操作没有执行结果。
+    return <span className="text-muted">操作已跳过（同一操作已执行过）</span>
+  }
+  if (typeof result !== 'object') return <span>{String(result)}</span>
+  const record = result as Record<string, unknown>
+  const text = (key: string) => typeof record[key] === 'string' ? record[key] as string : ''
+  return (
+    <>
       {text('msg') && <span className="min-w-0 truncate">{text('msg')}</span>}
       {text('order_id') && <span className="font-mono">订单 {text('order_id')}</span>}
       {text('sent_at') && <span className="font-mono">下单 {text('sent_at')}</span>}
     </>
   )
+}
+
+const FINISH_REASON: Record<FinishReason, { label: string; className: string }> = {
+  success: { label: '成功', className: 'text-success' },
+  failed: { label: '失败', className: 'text-danger' },
+  skipped: { label: '已跳过', className: 'text-muted' },
+  stopped: { label: '已停止', className: 'text-warning' },
+  missed: { label: '错过计划时刻', className: 'text-warning' },
 }
 
 const TASK_STATE: Record<TaskState, { label: string; tone: 'success' | 'warning' | 'danger' | 'accent' | 'default' }> = {

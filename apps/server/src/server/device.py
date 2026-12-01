@@ -43,7 +43,6 @@ WINDOW_REFRESH_BUDGET_SEC = 7.0
 REFRESH_SLACK_SEC = 5.0
 OFFLINE = "采集端未连接，无法获取 Token"
 DISCONNECTED = "采集端连接已断开，本次获取 Token 已结束"
-REFRESH_BUSY = "采集端正在刷新 Token"
 
 
 @dataclass

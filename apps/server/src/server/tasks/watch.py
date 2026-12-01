@@ -9,7 +9,7 @@ from server.operations import Operations, SKIPPED, leak_slots
 from server.structures.common import ReservationTarget
 from server.structures.job import LeakRound
 from server.structures.state import Runtime
-from server.tasks.task import Task
+from server.tasks.task import FINISH_SUCCESS, Task
 
 log = logging.getLogger("court")
 
@@ -82,7 +82,7 @@ class WatchTask(Task):
                 return
             if self.already_booked():
                 self.state.msg = "预约已确认，检漏已停止"
-                self.finish()
+                self.finish(reason=FINISH_SUCCESS)
                 return
             dates = self.target_dates()
             if not dates:
@@ -94,9 +94,9 @@ class WatchTask(Task):
                     return
                 self.state.round = LeakRound(date=date)
                 result = await self.ops.scan_courts(
-                    time.time(), self.venue, date, should_stop=self.should_yield)
+                    time.time(), self.venue, date, yield_event=self.yield_event)
                 if result is SKIPPED:
-                    # 本轮扫描已被去重：正常进入下一轮等待。
+                    # 操作已跳过（同一扫描已执行过）：正常进入下一轮等待。
                     if not self.stop_requested:
                         self.plan_next_scan()
                     return
@@ -125,7 +125,7 @@ class WatchTask(Task):
             should_stop=self.should_yield
         )
         if order is SKIPPED:
-            # 全局去重：本次发现已被其他任务处理。
+            # 操作已跳过（同一预约已执行过）：下一轮重新查询。
             if not self.stop_requested:
                 self.plan_next_scan()
             return
@@ -146,7 +146,7 @@ class WatchTask(Task):
             log.info("%s 检漏预约成功：发现 %s | 下单 %s | 返回 %s | 耗时 %dms",
                      venue.label, record["found_at"], record["sent_at"],
                      record["returned_at"], record["elapsed_ms"])
-            self.finish(order)
+            self.finish(order, reason=FINISH_SUCCESS)
             return
         if self.stop_requested:
             return

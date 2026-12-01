@@ -18,8 +18,8 @@ from server.structures.order import Order, OrderAttempt
 from server.structures.state import Runtime
 from server.structures.venue import Court
 from server.utils.http import (
-    BASE_URL, classify_order_reply, get_cffi_session, get_order_once, is_auth_fail,
-    limited_get, save_order_once,
+    auth_error, classify_order_reply, get_order_once, is_auth_fail, order_request_once,
+    save_order_once,
 )
 from server.utils.timefmt import format_stamp
 
@@ -30,7 +30,11 @@ SKIPPED = object()
 
 
 class Operation:
-    """一个在计划时刻最多执行一次的异步业务操作。"""
+    """一个在计划时刻最多执行一次的异步业务操作。
+
+        时间戳在开始执行前写入：成功、失败、结果未确认与异常都保留本次时间戳，
+        只有业务明确返回 executed=False（因取消而没有执行）时恢复原值。
+    """
 
     def __init__(self, execute: Callable[..., Awaitable]):
         self.execute = execute
@@ -43,8 +47,14 @@ class Operation:
         if self.last_called_at >= due_at:
             return SKIPPED
         # 与判断之间没有异步等待：并发调用不会同时通过去重。
+        previous = self.last_called_at
         self.last_called_at = now
-        return await self.execute(*args, **kwargs)
+        result = await self.execute(*args, **kwargs)
+        if isinstance(result, dict) and result.get("executed") is False \
+                and self.last_called_at == now:
+            # 明确没有执行（取消）：恢复原时间戳，恢复执行时不被错误去重。
+            self.last_called_at = previous
+        return result
 
 
 class Operations:
@@ -52,8 +62,6 @@ class Operations:
 
     # 订单列表最多读取的页数；超出说明接口分页异常。
     MAX_ORDER_PAGES = 100
-    # 鉴权失败并取得新 Token 后，查询类操作的重试次数；已发出的下单请求不重试。
-    AUTH_RETRY = 1
     # 未确认订单在订单列表中缺失多久后判定为未创建。
     ORDER_CONFIRM_GRACE = 10.0
     # 全部刷新时首个场地的最大探测次数（包含首次探测）。
@@ -65,7 +73,11 @@ class Operations:
         self.orders_error = "尚未查询"
         self.current_order: OrderAttempt | None = None
 
-        self.refresh_token = Operation(self._refresh_token)
+        # 唯一的实际 Token 获取：主动刷新、自动任务、鉴权恢复与首次初始化都经它。
+        self._token_operation = Operation(self._fetch_new_token)
+        # 在途的共享 Token 获取任务：并发调用等待同一个结果。
+        self._token_fetch: asyncio.Task | None = None
+
         # VID 池由 Engine 持有；启动/停止作为普通 Operation 共享全局时间戳。
         self.start_vid_pool = Operation(self._start_vid_pool)
         self.stop_vid_pool = Operation(self._stop_vid_pool)
@@ -78,26 +90,103 @@ class Operations:
         self.cancel_order = Operation(self._cancel_order)
 
         self._orders_lock = asyncio.Lock()
-        # 鉴权恢复：并发失败共享同一次 Token 获取（在途任务与它的结果）。
-        self._auth_fetch: asyncio.Task | None = None
-        self._auth_outcome: dict | None = None
         self._fetch_token: Callable[[], Awaitable[dict]] | None = None
+        self._account: Callable[[], str] = lambda: ""
         self._reload_config: Callable[[], None] | None = None
         self._vid_start: Callable[[], Awaitable[dict]] | None = None
         self._vid_stop: Callable[[], Awaitable[dict]] | None = None
 
     def bind(self, *, fetch_token, start_vid_pool, stop_vid_pool,
-             reload_token) -> None:
-        """注入采集端与配置能力；Operations 只依赖这些回调，不依赖 Engine。"""
+             reload_token, account) -> None:
+        """注入采集端、配置与账号能力；Operations 只依赖这些回调，不依赖 Engine。"""
         self._fetch_token = fetch_token
         self._vid_start = start_vid_pool
         self._vid_stop = stop_vid_pool
         self._reload_config = reload_token
+        self._account = account
 
-    # ── token / vid ─────────────────────────────────────────
-    async def _refresh_token(self) -> dict:
-        """主动获取一次 Token，与其他调用共享 Token 获取过程。"""
-        return await self._recover_auth(self.runtime.token, action="获取 Token")
+    # ── token ───────────────────────────────────────────────
+    async def refresh_token(self, due_at: float):
+        """按计划时刻获取一次 Token；并发调用共享同一次实际获取。
+
+            到期判断与全局去重都在 _token_operation 内完成，它是时间戳的唯一写入者。
+        """
+        if time.time() < due_at:
+            return SKIPPED
+        fetch = self._token_fetch
+        if fetch is not None and not fetch.done():
+            return await asyncio.shield(fetch)
+        self._token_fetch = asyncio.create_task(
+            self._token_operation(due_at), name="token-fetch")
+        return await asyncio.shield(self._token_fetch)
+
+    async def recover_token(self, failed_token: str) -> dict:
+        """鉴权失败后取得可用的新 Token；已有新 Token 时直接复用。"""
+        if self.runtime.token and self.runtime.token != failed_token:
+            log.info("[鉴权] Token 已由其他请求恢复，直接复用")
+            return {"ok": True, "msg": "Token 已由其他请求恢复"}
+        outcome = await self.refresh_token(time.time())
+        if outcome is SKIPPED:
+            return {"ok": False, "msg": "Token 获取已跳过"}
+        if self.runtime.token and self.runtime.token != failed_token:
+            log.info("[鉴权] Token 恢复成功")
+            return {"ok": True, "msg": outcome.get("msg") or "Token 已恢复"}
+        reason = outcome.get("msg") or "没有取得新 Token"
+        log.warning("[鉴权] Token 恢复失败：%s", reason)
+        return {"ok": False, "msg": reason}
+
+    async def _fetch_new_token(self) -> dict:
+        """唯一的实际 Token 获取：请求采集端刷新一次，失败时重读配置。"""
+        result = await self._fetch_token()
+        if not result.get("ok"):
+            # 采集端的凭证上报可能晚于刷新结果：重读配置以拿到已落盘的 Token。
+            await asyncio.to_thread(self._reload_config)
+        log.log(logging.INFO if result.get("ok") else logging.WARNING,
+                "[鉴权] Token 获取%s：%s", "成功" if result.get("ok") else "失败",
+                result.get("msg"))
+        return result
+
+    async def shutdown(self) -> None:
+        """服务关闭：回收共享的 Token 获取任务。"""
+        fetch = self._token_fetch
+        self._token_fetch = None
+        if fetch is None or fetch.done():
+            return
+        fetch.cancel()
+        await asyncio.gather(fetch, return_exceptions=True)
+
+    async def authenticated_request(self, send, *, account: str,
+                                    should_stop: Callable[[], bool] | None = None
+                                    ) -> dict:
+        """唯一带 Token 的业务请求入口。
+
+            用当前 Token 发送；服务端明确鉴权拒绝时恢复凭证，账号不变且任务未停止时
+            重发原请求一次。每个原始请求最多自动重发一次；第二次仍被拒绝时只恢复凭证，
+            本次请求到此结束。send 只负责一次实际发送，不再自行判断鉴权失败。
+        """
+        token = self.runtime.token
+        if not token:
+            outcome = await self.refresh_token(time.time())
+            if outcome is SKIPPED or not outcome.get("ok"):
+                reason = "获取已跳过" if outcome is SKIPPED else outcome.get("msg")
+                return auth_error(f"未取得有效 Token：{reason}")
+            token = self.runtime.token
+        result = await send(token)
+        if not is_auth_fail(result):
+            return result
+        outcome = await self.recover_token(token)
+        if not outcome.get("ok"):
+            return result
+        if account != self._account():
+            log.warning("[鉴权] 登录账号已变化，旧账号的请求不再重发")
+            return result
+        if should_stop is not None and should_stop():
+            return result
+        result = await send(self.runtime.token)
+        if is_auth_fail(result):
+            # 第二次明确鉴权失败：仍恢复凭证供后续请求使用，本次请求到此结束。
+            await self.recover_token(self.runtime.token)
+        return result
 
     async def _start_vid_pool(self) -> dict:
         return await self._vid_start()
@@ -108,56 +197,16 @@ class Operations:
         self.start_vid_pool.last_called_at = float("-inf")
         return result
 
-    async def _recover_auth(self, failed_token: str, *, action: str) -> dict:
-        """鉴权失败后获取新 Token；并发失败共享同一次获取过程。"""
-        fetch = self._auth_fetch
-        if fetch is None or fetch.done():
-            if self.runtime.token and self.runtime.token != failed_token:
-                log.info("[鉴权] %s鉴权失败，Token 已被其他请求恢复", action)
-                return {"ok": True, "msg": "Token 已由其他请求恢复"}
-            log.info("[鉴权] %s鉴权失败，正在自动获取 Token", action)
-            # 主动获取、自动模式获取与鉴权恢复共用这一条实际获取记录。
-            self.refresh_token.last_called_at = time.time()
-            fetch = asyncio.create_task(self._fetch_new_token(failed_token),
-                                        name="auth-recovery")
-            self._auth_fetch = fetch
-        else:
-            log.info("[鉴权] %s鉴权失败，复用正在进行的 Token 获取", action)
-        try:
-            return {**await asyncio.shield(fetch)}
-        except Exception as exc:
-            return {"ok": False, "msg": f"Token 获取异常: {exc}"}
-
-    async def _fetch_new_token(self, failed_token: str) -> dict:
-        result = await self._fetch_token()
-        if not result.get("ok") or self.runtime.token == failed_token:
-            await asyncio.to_thread(self._reload_config)
-        if self.runtime.token and self.runtime.token != failed_token:
-            log.info("[鉴权] Token 恢复成功")
-            return {**result, "ok": True}
-        reason = result.get("msg") or "采集端没有返回新 Token"
-        log.warning("[鉴权] Token 恢复失败：%s", reason)
-        return {**result, "ok": False, "msg": reason}
-
     # ── court queries ───────────────────────────────────────
     async def _query_court(self, venue: str, court: Court, date: str, *,
-                           recover: bool = True) -> dict:
-        """查询一块场地；鉴权失败时取得新 Token 后重试一次。"""
+                           should_stop: Callable[[], bool] | None = None) -> dict:
+        """查询一块场地：唯一带 Token 的场地查询入口。"""
         gym = self.runtime.venue(venue)
-        token = self.runtime.token
-        result: dict = {"ok": False, "auth_fail": False, "error": "未发出查询"}
-        for attempt in range(1 + self.AUTH_RETRY):
-            result = await get_order_once(
-                gym.id, gym.name, court.id, court.name, date, token,
-                self.runtime.config.user.id)
-            if not result.get("auth_fail") or not recover:
-                break
-            if attempt == self.AUTH_RETRY:
-                break
-            outcome = await self._recover_auth(token, action="查询")
-            if not outcome.get("ok"):
-                break
-            token = self.runtime.token
+        account = self.runtime.config.user.id
+        result = await self.authenticated_request(
+            lambda token: get_order_once(
+                gym.id, gym.name, court.id, court.name, date, token, account),
+            account=account, should_stop=should_stop)
         result["venue_id"] = gym.id
         result["court_id"] = court.id
         result["court_no"] = court.no
@@ -229,50 +278,59 @@ class Operations:
             else f"刷新 {refreshed}/{len(courts)} 块场地成功"})
 
     async def _scan_courts(self, venue: str, date: str, *,
-                           should_stop: Callable[[], bool]) -> dict:
+                           yield_event: asyncio.Event) -> dict:
         """并发查询一个日期的全部场地，按完成顺序处理，首个可约场地即为答案。
 
-            收到退出通知后不再发起处理并回收全部并发查询子任务。
+            等待查询结果的同时监听让出执行权通知：收到通知后取消剩余查询并安全退出。
         """
         gym = self.runtime.venue(venue)
         courts = list(gym.courts.values())
         if not courts:
             return {"ok": False, "target": None, "found": None, "progress": None}
-        queries = [asyncio.create_task(self._query_court(venue, court, date))
-                   for court in courts]
+
+        async def query(court: Court) -> tuple[float, dict]:
+            result = await self._query_court(venue, court, date)
+            return time.monotonic(), result
+
+        pending = {asyncio.create_task(query(court)) for court in courts}
+        release = asyncio.create_task(yield_event.wait(), name="scan-release")
         progress = {"total": len(courts), "done": 0, "ok": 0, "failed": 0}
         try:
-            for query in asyncio.as_completed(queries):
-                if should_stop():
+            while pending:
+                done, _ = await asyncio.wait({*pending, release},
+                                             return_when=asyncio.FIRST_COMPLETED)
+                if release in done:
                     break
-                result = await query
-                if should_stop():
-                    break
-                progress["done"] += 1
-                if not result.get("ok"):
-                    progress["failed"] += 1
-                    log.warning("%s 检漏 %s 查询失败：%s", gym.label, date,
-                                result.get("error"))
+                pending -= done
+                for _, result in sorted((task.result() for task in done),
+                                        key=lambda item: item[0]):
+                    progress["done"] += 1
+                    if not result.get("ok"):
+                        progress["failed"] += 1
+                        log.warning("%s 检漏 %s 查询失败：%s", gym.label, date,
+                                    result.get("error"))
+                        await self.runtime.bus.publish("leak.scan", progress)
+                        continue
+                    progress["ok"] += 1
+                    live = self._apply_refresh(venue, result["court_no"], date, result)
+                    if live is not None:
+                        await self._publish_refresh(venue, live, date)
                     await self.runtime.bus.publish("leak.scan", progress)
-                    continue
-                progress["ok"] += 1
-                live = self._apply_refresh(venue, result["court_no"], date, result)
-                if live is not None:
-                    await self._publish_refresh(venue, live, date)
-                await self.runtime.bus.publish("leak.scan", progress)
-                if live is None:
-                    continue
-                target = self._leak_target(venue, live, date)
-                if target is not None:
-                    return {"ok": True, "target": target, "progress": progress,
-                            "found": {"found_at": format_stamp(), "venue": venue,
-                                      "court": live.no, "name": live.name, "date": date,
-                                      "start": target.start, "end": target.end}}
+                    if live is None:
+                        continue
+                    target = self._leak_target(venue, live, date)
+                    if target is not None:
+                        return {"ok": True, "target": target, "progress": progress,
+                                "found": {"found_at": format_stamp(), "venue": venue,
+                                          "court": live.no, "name": live.name,
+                                          "date": date,
+                                          "start": target.start, "end": target.end}}
             return {"ok": True, "target": None, "found": None, "progress": progress}
         finally:
-            for query in queries:
-                query.cancel()
-            await asyncio.gather(*queries, return_exceptions=True)
+            for task in pending:
+                task.cancel()
+            release.cancel()
+            await asyncio.gather(*pending, release, return_exceptions=True)
 
     def _leak_target(self, venue: str, court: Court,
                      date: str) -> ReservationTarget | None:
@@ -372,7 +430,7 @@ class Operations:
                         f"{order.date.replace('-', '/')} {order.target.start}-{order.target.end}",
                 }
                 await self._order_api(
-                    "operatOrder", method="POST", payload=payload, recover=False)
+                    "operatOrder", method="POST", payload=payload)
             except Exception as exc:
                 return {"ok": False, "msg": f"取消未确认：{exc}；请刷新订单核对"}
             try:
@@ -385,51 +443,20 @@ class Operations:
                     "orders_state": self.orders_state()}
 
     async def _order_api(self, endpoint, *, method="GET", params=None,
-                         payload=None, recover=True):
-        """订单接口：鉴权失败时取得新 Token；只读接口恢复后重试一次。
+                         payload=None):
+        """订单接口：唯一带 Token 的订单请求入口，失败抛出业务异常。
 
-            所有订单接口都是单次发送；取消类调用传 recover=False，只恢复凭证不重试，
-            取消结果仍按现有流程核对。
+            查询、详情、取消都走同一条路径：鉴权失败由统一入口恢复并重发一次。
         """
-        url = BASE_URL + "/api/blade-app/qywx/" + endpoint
-        retries = self.AUTH_RETRY if recover else 0
-        token = self.runtime.token
-        for attempt in range(1 + retries):
-            if not token:
-                outcome = await self._recover_auth("", action=f"订单接口 {endpoint}")
-                if not outcome.get("ok"):
-                    raise RuntimeError(f"未取得有效 Token：{outcome.get('msg')}")
-                token = self.runtime.token
-                continue
-            query = {**(params or {}), "userid": self.runtime.config.user.id,
-                     "token": token}
-            if method == "GET":
-                response = await limited_get(url, params=query, quiet=True)
-            else:
-                kwargs = {"params": query}
-                if payload is not None:
-                    kwargs["json"] = payload
-                response = await get_cffi_session().post(url, **kwargs)
-            try:
-                result = response.json()
-            except ValueError:
-                result = {}
-            if not isinstance(result, dict):
-                raise RuntimeError("订单接口响应格式异常")
-            if is_auth_fail(result, response.status_code):
-                if attempt == retries:
-                    raise RuntimeError(f"订单接口鉴权失败（HTTP {response.status_code}）")
-                outcome = await self._recover_auth(token, action=f"订单接口 {endpoint}")
-                if not outcome.get("ok"):
-                    raise RuntimeError(f"订单接口鉴权失败：{outcome.get('msg')}")
-                token = self.runtime.token
-                continue
-            if response.status_code != 200 or result.get("success") is not True:
-                raise RuntimeError(
-                    f"订单接口失败（HTTP {response.status_code}）："
-                    f"{result.get('msg', '未知错误')}")
-            return result.get("data")
-        raise RuntimeError("Token 恢复后仍无法查询订单")
+        account = self.runtime.config.user.id
+        result = await self.authenticated_request(
+            lambda token: order_request_once(
+                endpoint, method=method, params=params or {}, payload=payload,
+                token=token, user_id=account),
+            account=account)
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error") or "订单接口失败")
+        return result.get("data")
 
     @staticmethod
     def _active_order(row) -> bool:
@@ -525,7 +552,8 @@ class Operations:
         court = gym.court_by_id(target.court_id)
         link_id = f"{scope}:{venue}:{uuid4().hex}"
         cancelled = {"ok": False, "kind": "cancelled", "link_id": link_id,
-                     "sent_at": "", "msg": "任务已停止：未发出预约请求"}
+                     "sent_at": "", "msg": "任务已停止：未发出预约请求",
+                     "executed": False}
         if should_stop():
             return cancelled
         busy = await self._busy_reason(should_stop)
@@ -553,7 +581,9 @@ class Operations:
                 "sent_at": order.sent_at, "returned_at": order.returned_at,
                 "elapsed_ms": int(outcome.get("elapsed_ms") or 0),
                 "order_id": order.vid if order.sent_at else "", "link_id": link_id,
-                "settled_at": order.settled_at}
+                "settled_at": order.settled_at,
+                # 取消说明请求没有发出：Operation 据此恢复时间戳，恢复后再执行。
+                "executed": kind != "cancelled"}
 
     async def _busy_reason(self, should_stop: Callable[[], bool]) -> str | None:
         current = self.current_order
@@ -577,11 +607,7 @@ class Operations:
                 self._release_order(order)
                 return "cancelled", "任务已停止：未发出预约请求", {}
             order.phase = "sending"
-            token = self.runtime.token
-            reply = await self._save_order(order, token, should_stop)
-            if reply.get("auth_fail"):
-                # 下单保持单次发送、不重试；只恢复凭证供后续操作使用。
-                await self._recover_auth(token, action="下单")
+            reply = await self._save_order(order, should_stop)
             if reply.get("sent") is False:
                 # 限流放弃或等待期间停止：没有发出请求，不产生订单核对义务。
                 self._release_order(order)
@@ -637,26 +663,32 @@ class Operations:
             return "error", "确认未产生订单"
         return "uncertain", f"结果不明确且订单核对失败：{msg}"
 
-    async def _save_order(self, order: OrderAttempt, token: str,
+    async def _save_order(self, order: OrderAttempt,
                           should_stop: Callable[[], bool]) -> dict:
+        """发出下单请求：鉴权失败时由统一入口恢复凭证并重发一次。"""
         user = self.runtime.config.user
-        reply = await save_order_once(
-            vid=order.vid, venue_id=order.target.venue_id,
-            venue_name=order.venue_name,
-            court_id=order.target.court_id,
-            court_name=order.court_name,
-            date=order.date, start=order.target.start, end=order.target.end,
-            token=token,
-            user_id=user.id, customer_id=user.customer_id,
-            customer_name=user.name, customer_tel=user.tel,
-            # 下单发送限流按预约模式处理：自动模式不等待，直接在触发时刻发出。
-            mode=order.scope, should_stop=should_stop,
-        )
-        if reply.get("uncertain"):
-            # 超时或连接中断：结果不明，不能当作鉴权失败处理。
-            return reply
-        # 响应中的 http_status 与实际状态码一致；非 JSON 响应只有状态码可用。
-        return {**reply, "auth_fail": is_auth_fail(reply, reply.get("http_status"))}
+        first_attempt = True
+
+        def send(token: str):
+            nonlocal first_attempt
+            # 自动模式的首次发送必须在触发时刻发出，间隔不足即放弃；鉴权失败后的
+            # 重发遵守同一条最小发送间隔，等待后发送。
+            wait = not first_attempt or order.scope != "auto"
+            first_attempt = False
+            return save_order_once(
+                vid=order.vid, venue_id=order.target.venue_id,
+                venue_name=order.venue_name,
+                court_id=order.target.court_id,
+                court_name=order.court_name,
+                date=order.date, start=order.target.start, end=order.target.end,
+                token=token,
+                user_id=user.id, customer_id=user.customer_id,
+                customer_name=user.name, customer_tel=user.tel,
+                wait=wait, should_stop=should_stop,
+            )
+
+        return await self.authenticated_request(
+            send, account=user.id, should_stop=should_stop)
 
     def _release_order(self, order: OrderAttempt) -> None:
         if self.current_order is order:

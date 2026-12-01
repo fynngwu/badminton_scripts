@@ -39,6 +39,7 @@ URL_SAVE = BASE_URL + "/api/blade-app/qywx/saveOrder"
 URL_QUERY = BASE_URL + "/api/blade-app/qywx/getOrderTimeConfigList"
 URL_GYMS = BASE_URL + "/api/blade-app/qywx/getAppGymPageByCustomerId"
 URL_GROUNDS = BASE_URL + "/api/blade-app/qywx/getAppGroundPageByGymId"
+URL_ORDER_API = BASE_URL + "/api/blade-app/qywx/"
 
 _REFRESH_OPERATION_BUDGET = 5.0
 _REFRESH_PROCESS_TIMEOUT = 7.0
@@ -135,11 +136,14 @@ def is_auth_fail(payload: dict | None, status: int | None = None) -> bool:
     """业务接口是否因鉴权失败：HTTP 401/403，或业务响应中的鉴权错误。
 
         所有业务请求入口共用这一个判断，避免各处分别写状态码与 msg 匹配。
-        status 为 None 表示调用方无法提供状态码（如只拿到业务响应体）。
+        status 为 None 表示调用方无法提供状态码（如只拿到业务响应体）；
+        已由本函数标记过 auth_fail 的响应（各 *_once 的返回值）直接判为鉴权失败。
     """
     if status in AUTH_STATUS:
         return True
     payload = payload if isinstance(payload, dict) else {}
+    if payload.get("auth_fail") is True:
+        return True
     message = str(payload.get("msg", "") or "")
     if "鉴权失败" in message:
         return True
@@ -149,12 +153,22 @@ def is_auth_fail(payload: dict | None, status: int | None = None) -> bool:
     return payload.get("code") in AUTH_STATUS
 
 
+def auth_error(message: str) -> dict:
+    """没有可用 Token：本次请求未发出，按鉴权失败返回给统一入口的调用方。"""
+    return {"ok": False, "auth_fail": True, "sent": False,
+            "error": message, "msg": message}
+
+
+def _failed(error: str, auth_fail: bool = False) -> dict:
+    return {"ok": False, "auth_fail": auth_fail, "error": error}
+
+
 def classify_order_reply(reply: dict) -> tuple[str, str]:
     if reply.get("success"):
         return "ok", "✅ 预约成功"
     if reply.get("auth_fail"):
-        # 下单是单次发送：鉴权失败只说明请求被拒，本次不重发。
-        return "error", "❌ 鉴权失败（已自动恢复 Token，本次不重发）"
+        # 鉴权已被统一入口恢复并重发一次；仍然失败说明本次请求未被受理。
+        return "error", "❌ 鉴权失败（已尝试恢复 Token）"
     if reply.get("uncertain"):
         return "uncertain", "⚠ 结果不明确，正在核对订单"
     message = str(reply.get("msg", "") or "")
@@ -167,52 +181,52 @@ def classify_order_reply(reply: dict) -> tuple[str, str]:
     return "error", "❌ 下单失败"
 
 
-class AuthRejected(RuntimeError):
-    """服务端拒绝了 token：过期、被替换或与其它账号配对。"""
-
-
-async def _get_data(url: str, params: dict, what: str, method: str = "GET") -> object:
+async def _get_data(url: str, params: dict, what: str, method: str = "GET") -> dict:
+    """一次查询接口：{ok, auth_fail, data, error}，鉴权失败由同一判断标记。"""
     try:
         response = await limited_get(url, params=params, quiet=True, timeout=10.0,
                                      method=method)
     except Exception as exc:
-        raise RuntimeError(f"{what}查询网络异常: {exc}") from None
-    if response.status_code in AUTH_STATUS:
-        raise AuthRejected(f"{what}查询被拒绝（HTTP {response.status_code}）")
-    if response.status_code != 200:
-        raise RuntimeError(f"{what}查询 HTTP {response.status_code}")
+        return _failed(f"{what}查询网络异常: {exc}")
     try:
         payload = response.json()
     except ValueError:
-        raise RuntimeError(f"{what}查询返回非 JSON") from None
-    if not isinstance(payload, dict) or not payload.get("success"):
-        message = str((payload or {}).get("msg") or "").strip()
-        if is_auth_fail(payload or {}):
-            raise AuthRejected(f"{what}查询鉴权失败: {message or (payload or {}).get('code')}")
-        raise RuntimeError(f"{what}查询失败: {message or (payload or {}).get('code')}")
-    return payload.get("data")
+        payload = None
+    auth_fail = is_auth_fail(payload, response.status_code)
+    if response.status_code != 200:
+        return _failed(f"{what}查询 HTTP {response.status_code}", auth_fail)
+    if not isinstance(payload, dict):
+        return _failed(f"{what}查询返回非 JSON")
+    if not payload.get("success"):
+        message = str(payload.get("msg") or "").strip()
+        return _failed(f"{what}查询失败: {message or payload.get('code')}", auth_fail)
+    return {"ok": True, "auth_fail": False, "data": payload.get("data")}
 
 
-async def _page(url: str, params: dict, what: str, method: str = "GET") -> list[dict]:
-    """Read one list endpoint page by page until `total` records are collected."""
+async def _page(url: str, params: dict, what: str, method: str = "GET") -> dict:
+    """分页读取一个列表接口：{ok, auth_fail, records, error}，直到取满 total 条。"""
     records: list[dict] = []
     page = 1
     while True:
-        data = await _get_data(url, {**params, "current": page, "size": 50}, what, method)
+        reply = await _get_data(url, {**params, "current": page, "size": 50},
+                                what, method)
+        if not reply["ok"]:
+            return reply
+        data = reply["data"]
         if not isinstance(data, dict) or not isinstance(data.get("records"), list):
-            raise RuntimeError(f"{what}查询返回格式异常")
+            return _failed(f"{what}查询返回格式异常")
         page_records = [record for record in data["records"] if isinstance(record, dict)]
         records.extend(page_records)
         total = int(data.get("total") or 0)
         if not page_records or len(records) >= total:
-            return records
+            return {"ok": True, "auth_fail": False, "records": records}
         page += 1
 
 
 async def list_gyms_once(
     user_id: str,
     token: str,
-) -> list[dict]:
+) -> dict:
     """Every gym the account can see; paged until `total` records are collected."""
     return await _page(URL_GYMS, {"userid": user_id, "token": token, "gymName": ""},
                        "场馆列表")
@@ -222,7 +236,7 @@ async def list_grounds_once(
     user_id: str,
     token: str,
     gym_id: str,
-) -> list[dict]:
+) -> dict:
     """Every court of one gym; paged until `total` records are collected.
 
         平台该接口是 POST，但参数全部放在 query string，不发送请求体，
@@ -238,7 +252,8 @@ async def get_order_once(venue_id: str, venue_name: str, court_id: str,
                          timeout: float = 4.0, *, quiet: bool = False) -> dict:
     """Query one court's time blocks and the venue booking rules.
 
-        鉴权失败（HTTP 401/403 或业务鉴权错误）统一标记 auth_fail，由调用方决定是否恢复。
+        鉴权失败（HTTP 401/403 或业务鉴权错误）统一标记 auth_fail，
+        由统一入口 Operations.authenticated_request 决定是否恢复并重发。
     """
     try:
         response = await limited_get(
@@ -283,6 +298,47 @@ async def get_order_once(venue_id: str, venue_name: str, court_id: str,
             "rules": BookingRules.from_query(payload.get("data"))}
 
 
+async def order_request_once(
+    endpoint: str,
+    *,
+    method: str,
+    params: dict,
+    payload: dict | None,
+    token: str,
+    user_id: str,
+) -> dict:
+    """One order endpoint call: {ok, auth_fail, data, error}.
+
+        订单列表、订单详情与取消订单共用这一次发送；鉴权失败只标记，不恢复。
+    """
+    url = URL_ORDER_API + endpoint
+    query = {**params, "userid": user_id, "token": token}
+    try:
+        if method.upper() == "GET":
+            response = await limited_get(url, params=query, quiet=True)
+        else:
+            kwargs = {"params": query}
+            if payload is not None:
+                kwargs["json"] = payload
+            response = await get_cffi_session().post(url, **kwargs)
+    except Exception as exc:
+        return _failed(f"订单接口 {endpoint} 网络异常: {exc}")
+    try:
+        result = response.json()
+    except ValueError:
+        result = None
+    auth_fail = is_auth_fail(result, response.status_code)
+    if not isinstance(result, dict):
+        return _failed(
+            f"订单接口 {endpoint} 响应异常（HTTP {response.status_code}）", auth_fail)
+    if response.status_code != 200 or result.get("success") is not True:
+        message = result.get("msg", "未知错误")
+        return _failed(
+            f"订单接口 {endpoint} 失败（HTTP {response.status_code}）：{message}",
+            auth_fail)
+    return {"ok": True, "auth_fail": False, "data": result.get("data")}
+
+
 def _save_wait() -> float:
     """距离下一次允许发送 saveOrder 还需等待的秒数；0 表示现在可以发送。"""
     if _save_sent_at is None:
@@ -290,11 +346,11 @@ def _save_wait() -> float:
     return max(0.0, _SAVE_ORDER_MIN_INTERVAL - (time.monotonic() - _save_sent_at))
 
 
-async def _save_slot(mode: str, tag: str, should_stop) -> tuple[bool, str]:
+async def _save_slot(wait: bool, tag: str, should_stop) -> tuple[bool, str]:
     """取得下单发送权；返回 (是否可以发送, 不能发送的原因)。
 
-        所有模式与重试共用同一个发送时间记录。手动与检漏可以等待剩余间隔，等待后重新
-        检查任务是否已停止；自动模式必须在触发时刻发出，间隔不足时放弃本次下单。
+        所有发送共用同一个发送时间记录。wait=True 时等待剩余间隔后重新检查任务是否
+        已停止；wait=False（自动模式的首次发送）必须在触发时刻发出，间隔不足即放弃。
     """
     global _save_sent_at
     wall = datetime.now().strftime("%H:%M:%S.%f")[:-3]
@@ -303,17 +359,17 @@ async def _save_slot(mode: str, tag: str, should_stop) -> tuple[bool, str]:
         _save_sent_at = time.monotonic()
         log.info("下单 %s 发送 @ %s", tag, wall)
         return True, ""
-    if mode == "auto":
-        wait = _save_wait()
+    if not wait:
+        remain = _save_wait()
         log.warning("自动模式放弃本次下单：距上次下单不足 %.0fs（还需 %.1fs）",
-                    _SAVE_ORDER_MIN_INTERVAL, wait)
+                    _SAVE_ORDER_MIN_INTERVAL, remain)
         return False, f"距上次下单不足 {_SAVE_ORDER_MIN_INTERVAL:.0f}s，本次取消"
     async with _save_lane:
-        wait = _save_wait()
-        if wait > 0:
+        remain = _save_wait()
+        if remain > 0:
             log.info("下单限流 %s 等待 %.2fs（距上次下单不足 %.0fs）",
-                     tag, wait, _SAVE_ORDER_MIN_INTERVAL)
-            await asyncio.sleep(wait)
+                     tag, remain, _SAVE_ORDER_MIN_INTERVAL)
+            await asyncio.sleep(remain)
         if should_stop():
             log.info("下单 %s 等待限流期间任务已停止：未发出预约请求", tag)
             return False, "任务已停止：未发出预约请求"
@@ -327,12 +383,13 @@ async def save_order_once(
     *, vid: str, venue_id: str, venue_name: str, court_id: str,
     court_name: str, date: str, start: str, end: str, token: str,
     user_id: str, customer_id: str, customer_name: str, customer_tel: str,
-    mode: str = "manual", should_stop: Callable[[], bool] = lambda: False,
+    wait: bool = True, should_stop: Callable[[], bool] = lambda: False,
 ) -> dict:
-    """One POST saveOrder. Return the raw response dict; no events, no retry.
+    """One POST saveOrder. Return the raw response dict; no events, no recovery.
 
-        实际发送受全局最小间隔约束：manual / leak 等待剩余间隔后发送，auto 间隔不足时
-        返回 {"sent": False, "msg": 原因}，调用方据此取消本次下单。
+        实际发送受全局最小间隔约束：wait=True 时等待剩余间隔后发送，wait=False（自动
+        模式的首次发送）间隔不足时返回 {"sent": False, "msg": 原因}，调用方据此取消。
+        鉴权拒绝标记 auth_fail 且不算未确认；超时与连接中断仍标记 uncertain。
     """
     start_at = f"{date} {start}:00"
     end_at = f"{date} {end}:00"
@@ -351,7 +408,7 @@ async def save_order_once(
         "userNum": "1",
     }
     tag = f"[{venue_name}] {court_name}"
-    allowed, reason = await _save_slot(mode, tag, should_stop)
+    allowed, reason = await _save_slot(wait, tag, should_stop)
     if not allowed:
         return {"sent": False, "msg": reason}
     sent_at = format_stamp()
@@ -381,6 +438,13 @@ async def save_order_once(
         result = {"success": False, "msg": "响应格式异常", "uncertain": True}
     if http_status is not None:
         result.setdefault("http_status", http_status)
+    auth_fail = is_auth_fail(result, http_status)
+    if auth_fail:
+        # 明确的鉴权拒绝：请求未被受理，不属于"结果未确认"，必须走鉴权恢复。
+        result["uncertain"] = False
+        result["auth_fail"] = True
+    else:
+        result.setdefault("auth_fail", False)
     result.setdefault("sent_at", sent_at)
     result.setdefault("returned_at", returned_at)
     result.setdefault("elapsed_ms", elapsed_ms)

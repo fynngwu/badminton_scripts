@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import datetime, timedelta
 
 from server.operations import Operations, SKIPPED
 from server.structures.job import AutoPlan
 from server.structures.state import Runtime
-from server.tasks.task import Task
+from server.tasks.task import (
+    FINISH_FAILED, FINISH_MISSED, FINISH_SKIPPED, FINISH_STOPPED, FINISH_SUCCESS, Task,
+)
 from server.utils.timefmt import format_stamp
 
 log = logging.getLogger("court")
@@ -81,27 +82,31 @@ class AutoTask(Task):
             self.state.msg = "自动模式: 错过触发时刻，本次取消"
             log.warning("%s %s（迟到 %.0fms）", self.runtime.venue_label(self.venue),
                         self.state.msg, (now - self.trigger_dt).total_seconds() * 1000)
-            self.finish()
+            self.finish(reason=FINISH_MISSED)
+            return
+        if self.stop_requested:
+            self._stop()
             return
         # 每个阶段各调用一次 Operation：Operation 自己判断是否到期、是否已执行过。
-        token_at = at_trigger(self.trigger_dt, TOKEN_LEAD)
-        result = await self.ops.refresh_token(token_at)
-        if result is SKIPPED:
-            vid_at = at_trigger(self.trigger_dt, VID_LEAD)
-            result = await self.ops.start_vid_pool(vid_at)
-            if result is not SKIPPED:
-                self._vid_stage(result)
-            if self.should_yield():
-                return
-        else:
-            if self.stop_requested:
-                # 停止请求可能在获取 Token 期间到达：保留停止状态。
-                self.state.phase = "stopped"
-                self.state.msg = "自动模式已停止"
-            else:
-                self._token_stage(result)
+        outcome = await self.ops.refresh_token(at_trigger(self.trigger_dt, TOKEN_LEAD))
+        if outcome is not SKIPPED and not self._token_stage(outcome):
             return
-        if now < self.trigger_dt - timedelta(seconds=ORDER_LEAD):
+        # 停止请求可能在任何等待之后到达：先结束，再判断是否只是被抢占。
+        if self.stop_requested:
+            self._stop()
+            return
+        if self.should_yield():
+            return
+        vid = await self.ops.start_vid_pool(at_trigger(self.trigger_dt, VID_LEAD))
+        if vid is not SKIPPED:
+            log.info("%s 自动模式: 提前启动 VID 池（提前量 %ds）",
+                     self.runtime.venue_label(self.venue), VID_LEAD)
+        if self.stop_requested:
+            self._stop()
+            return
+        if self.should_yield():
+            return
+        if datetime.now() < self.trigger_dt - timedelta(seconds=ORDER_LEAD):
             self.state.phase = "critical"
             self.state.msg = (f"临界阶段：{self.critical_text} 起优先调度，"
                               f"等待 {self.plan.trigger_at} 下单")
@@ -109,16 +114,30 @@ class AutoTask(Task):
         # 本次执行的结束状态由 _order() 统一给出，这里不再覆盖。
         await self._order()
 
-    def _token_stage(self, result: dict) -> None:
-        self.state.phase = "waiting" if result.get("ok") else "done"
-        self.state.msg = ("Token 已捕获" if result.get("ok")
-                          else f"Token 刷新失败: {result.get('msg')}")
-        log.log(logging.INFO if result.get("ok") else logging.WARNING,
-                "%s 自动模式: %s", self.runtime.venue_label(self.venue), self.state.msg)
+    def _stop(self, msg: str = "自动模式已停止", result=None) -> None:
+        self.state.phase = "stopped"
+        self.state.msg = msg
+        self.finish(result, reason=FINISH_STOPPED)
 
-    def _vid_stage(self, result: dict) -> None:
-        log.info("%s 自动模式: 提前启动 VID 池（提前量 %ds）",
-                 self.runtime.venue_label(self.venue), VID_LEAD)
+    def _token_stage(self, result: dict) -> bool:
+        """Token 阶段的结果：返回任务是否继续。没有可用 Token 时结束任务。"""
+        tag = self.runtime.venue_label(self.venue)
+        if result.get("ok"):
+            self.state.phase = "waiting"
+            self.state.msg = "Token 已捕获"
+            log.info("%s 自动模式: Token 已捕获", tag)
+            return True
+        if not self.runtime.token:
+            self.state.phase = "done"
+            self.state.msg = f"Token 刷新失败：{result.get('msg')}"
+            log.warning("%s 自动模式: %s；本次计划结束", tag, self.state.msg)
+            self.finish(reason=FINISH_FAILED)
+            return False
+        # 仍有旧 Token：记录警告并继续计划，到点仍按现有 Token 下单。
+        self.state.phase = "waiting"
+        self.state.msg = f"Token 刷新失败（沿用现有 Token）：{result.get('msg')}"
+        log.warning("%s 自动模式: %s", tag, self.state.msg)
+        return True
 
     async def _order(self) -> None:
         plan = self.plan
@@ -132,26 +151,24 @@ class AutoTask(Task):
             date=plan.date, trigger_at=self.trigger_dt, scope="auto",
             should_stop=self.should_yield)
         if result is SKIPPED:
-            # 本次计划已被执行或全局去重：正常结束，不补单。
+            # 同一操作已执行过：操作已跳过，不补单。
             self.state.phase = "done"
-            self.state.msg = "自动模式: 本次计划已执行"
-            self.finish()
+            self.state.msg = "自动模式: 操作已跳过（本次计划已执行）"
+            self.finish(reason=FINISH_SKIPPED)
             return
         if result.get("kind") == "cancelled":
             if self.stop_requested:
-                self.state.phase = "stopped"
-                self.state.msg = result.get("msg") or "自动模式已停止"
-                self.finish(result)
+                self._stop(result.get("msg") or "自动模式已停止", result)
             elif self.paused:
-                # 被更高优先级的 ActionTask 抢占：保留任务，待其结束后恢复；
-                # 恢复时由 _run() 的触发时刻判断决定是否错过本次计划。
+                # 被更高优先级的 ActionTask 抢占：本次没有发出请求，Operation 已恢复
+                # 时间戳；恢复后 _run() 重新判断触发时刻，仍可真正执行本次计划。
                 return
             else:
                 # 限流放弃或等待期间已无法发送：本次没有发出请求。
                 self.state.phase = "done"
                 self.state.msg = (f"自动模式: 本次未发出预约请求"
                                   f"（{result.get('msg') or '已取消'}）")
-                self.finish(result)
+                self.finish(result, reason=FINISH_SKIPPED)
             return
         self.state.applied.append({
             "court": plan.court_no, "name": plan.court_name, "msg": result.get("msg", ""),
@@ -170,7 +187,8 @@ class AutoTask(Task):
                  f"{'成功' if result.get('ok') else '失败'}: {result.get('msg', '')}")
         self.state.phase = "done"
         self.state.msg = f"结束：{result.get('msg', '')}（目标 {plan.court_name}）"
-        self.finish(result)
+        self.finish(result,
+                    reason=FINISH_SUCCESS if result.get("ok") else FINISH_FAILED)
 
     def describe(self) -> str:
         phase = AUTO_PHASE.get(self.state.phase, self.state.phase)
