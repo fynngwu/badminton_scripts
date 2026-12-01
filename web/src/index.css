@@ -3,7 +3,9 @@
 
 @custom-variant dark (&:is(.dark *));
 
-/* 低亮度中性灰主题：深色为默认，卡片与背景只差一档明度，靠细边框分层。 */
+/* 低亮度中性灰主题：深色为默认，卡片与背景只差一档明度，靠细边框分层。
+   主题只由 html 上的 .dark/.light 类与 data-theme 决定：旧的本地偏好或系统深色
+   偏好都进不了这些选择器，明暗切换完全跟随内联脚本与 applyTheme()。 */
 :root,
 .light,
 [data-theme="light"] {

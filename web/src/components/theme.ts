@@ -2,7 +2,11 @@ import { createContext, useContext } from 'react'
 
 export type Theme = 'light' | 'dark'
 
-/** 明暗主题：偏好保存在 localStorage，首屏由 index.html 的内联脚本提前套用。 */
+/**
+ * 明暗主题：默认深色，只有用户手动切换过并保存为 light 时才用浅色。
+ * 首屏由 index.html 的内联脚本按同一规则提前套用；系统的 prefers-color-scheme
+ * 不参与判断，旧浏览器里的浅色系统偏好不会把界面刷成白色。
+ */
 export const ThemeContext = createContext<{ theme: Theme; setTheme: (theme: Theme) => void }>({
   theme: 'dark',
   setTheme: () => undefined,
