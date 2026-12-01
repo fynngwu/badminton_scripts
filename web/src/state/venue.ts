@@ -5,7 +5,7 @@ import type { App } from './app'
 
 const VIEW_KEY = 'court-view-venue'
 
-const JOB_LABEL: Record<string, string> = { auto: '全自动', refresh: '场地刷新', leak: '检漏' }
+const JOB_LABEL: Record<string, string> = { auto: '全自动', refresh: '场地刷新', leak: '检漏模式' }
 
 /** 页面当前显示的场馆；选择只保存在本浏览器会话，服务端不保存。 */
 export function useVenueView(app: App) {
@@ -41,7 +41,7 @@ export function useVenueView(app: App) {
       if (key === current) continue
       const labels = (['auto', 'refresh', 'leak'] as const)
         .filter((name) => group[name]?.running)
-        .map((name) => ({ auto: '全自动', refresh: '刷新场地', leak: '检漏' })[name])
+        .map((name) => ({ auto: '全自动', refresh: '刷新场地', leak: '检漏模式' })[name])
       if (labels.length) running.push(`${config.venues[key]?.name || key}：${labels.join(' / ')} 运行中`)
     }
     return running.length ? `后台仍在运行 → ${running.join('；')}` : ''

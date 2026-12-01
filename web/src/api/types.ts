@@ -59,7 +59,6 @@ export type AutoState = {
 
 export type RefreshState = {
   running: boolean
-  date: string
 }
 
 /** 检漏整轮进度：逐日期并发查询全部配置场地。 */
@@ -73,8 +72,6 @@ export type LeakState = {
   total: number
   /** 已返回结果的场地数。 */
   done: number
-  /** 本次查询在途与已完成的场地合计，running_count - done 即查询中数量。 */
-  running_count: number
   ok: number
   failed: number
 }
@@ -85,19 +82,27 @@ export type VenueJobs = {
   leak?: LeakState
 }
 
-/** 当前注册任务的调度状态：执行中 / 临界（独占调度）/ 等待调度 / 等待触发 / 停止中。 */
-export type TaskState = 'executing' | 'critical' | 'ready' | 'waiting' | 'stopping'
+/**
+ * 当前注册任务的状态：执行中 / 退出交接（已让出执行权，正在安全结束）/
+ * 暂停（为更高优先级任务让出，之后恢复）/ 等待（优先级 0）/ 停止中。
+ */
+export type TaskState = 'executing' | 'handoff' | 'paused' | 'waiting' | 'stopping'
 
 export type RegisteredTask = {
   id: string
   name: string
   /** 实时优先级（调度器实际用于排序的值）。 */
   priority: number
-  /** 非临界阶段的优先级；priority 更高说明任务处于临界阶段。 */
-  normal_priority: number
   state: TaskState
-  selected: boolean
+  /** 暂停原因；持有执行权的任务为空。 */
+  hint: string
   description: string
+}
+
+/** 已注销任务的结果：result 为 Operation 的实际返回值，被去重时为 null。 */
+export type TaskHistory = {
+  result: unknown
+  error: string | null
 }
 
 export type VidStat = {
@@ -113,10 +118,9 @@ export type Jobs = {
   venues: Record<string, VenueJobs>
   vid: { running: boolean; count: number; stats: VidStat[] }
   scheduler: {
-    registered: RegisteredTask[]
-    selected: string | null
-    operation: { owner: string | null; label: string }
-    results: Record<string, unknown>
+    tasks: RegisteredTask[]
+    holder: { id: string; name: string } | null
+    history: Record<string, TaskHistory>
   }
 }
 
@@ -245,7 +249,7 @@ export type SseEvent = {
 export type Topic =
   | 'jobs' | 'log' | 'refresh.result' | 'refresh.reset' | 'config.updated'
   | 'device.updated' | 'system.updated' | 'order.result' | 'order.state'
-  | 'orders.updated' | 'leak.found'
+  | 'orders.updated' | 'leak.found' | 'leak.scan'
 
 export type ConfigPatch = {
   venue?: string

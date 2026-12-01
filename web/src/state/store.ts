@@ -33,7 +33,7 @@ export const initialStore: AppStore = {
   config: null,
   jobs: {
     venues: {}, vid: { running: false, count: 0, stats: [] },
-    scheduler: { registered: [], selected: null, operation: { owner: null, label: '' }, results: {} },
+    scheduler: { tasks: [], holder: null, history: {} },
   },
   courts: {},
   logs: [],
@@ -114,6 +114,18 @@ function applyEvent(state: AppStore, topic: Topic, data: unknown): AppStore {
       return { ...state, orders: data as OrdersState }
     case 'order.state':
       return { ...state, order: data as OrderState }
+    case 'leak.scan': {
+      const progress = data as { total: number; done: number; ok: number; failed: number }
+      const venues = Object.fromEntries(Object.entries(state.jobs.venues).map(([key, group]) => {
+        const leak = group.leak
+        if (!leak || !leak.running) return [key, group]
+        return [key, { ...group, leak: {
+          ...leak, total: progress.total, done: progress.done,
+          ok: progress.ok, failed: progress.failed,
+        } }]
+      }))
+      return { ...state, jobs: { ...state.jobs, venues } }
+    }
     case 'leak.found': {
       const record = data as LeakRecord
       return record.venue

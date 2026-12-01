@@ -58,15 +58,18 @@ def _runtime() -> dict:
                  if (text := pick(value or {}))]
         return "；".join(parts) or "-"
 
-    running = [f"{names.get(key, key)}/{name}"
-               for key, group in venue_jobs.items()
-               for name in ("auto", "leak", "refresh")
-               if (group.get(name) or {}).get("running")]
+    running = [f"{names.get(key, venue)}/{task['name']}"
+               for task in (jobs.get("scheduler") or {}).get("tasks") or []
+               if task.get("state") in ("executing", "handoff", "ready")
+               for key, venue in [_task_venue(task)]]
     if (jobs.get("vid") or {}).get("running"):
         running.append("VID")
-    order = engine.booking.current_order
+    order = engine.ops.current_order
     return {
         "running": running,
+        "tasks": "；".join(
+            f"{t['name']}（优先级 {t['priority']}）"
+            for t in (jobs.get("scheduler") or {}).get("tasks") or []) or "-",
         "auto": by_venue(lambda job: (job.get("auto") or {}).get("msg")),
         "leak": by_venue(lambda job: (job.get("leak") or {}).get("msg")),
         "vid": int((jobs.get("vid") or {}).get("count") or 0),
@@ -78,6 +81,12 @@ def _runtime() -> dict:
         "token_set": bool((config.get("order") or {}).get("token_set")),
         "courts": len(snapshot.get("courts") or []),
     }
+
+
+def _task_venue(task: dict) -> tuple[str, str]:
+    """任务 ID 的场馆键与类型；ID 形如 auto:<venue>、reserve:<venue>:<court>:...。"""
+    kind, _, rest = str(task.get("id", "")).partition(":")
+    return kind, rest.split(":", 1)[0]
 
 
 def _collector() -> dict:
@@ -168,7 +177,8 @@ def render(report: dict) -> str:
         ("依赖", "，".join(f"{name} {version}" for name, version in env["deps"]) or "未知"),
     ]), "", "## 运行状态", "", *_table([
         ("运行中的任务", "，".join(runtime["running"]) or "无"),
-        ("自动模式", runtime["auto"]), ("检漏状态", runtime["leak"]),
+        ("注册任务", runtime["tasks"]),
+        ("自动模式", runtime["auto"]), ("检漏模式", runtime["leak"]),
         ("VID 队列", runtime["vid"]), ("订单查询", runtime["orders"]),
         ("未确认订单", "有" if runtime["unconfirmed"] else "无"),
         ("在途订单", runtime["order"]), ("Token 已配置", "是" if runtime["token_set"] else "否"),

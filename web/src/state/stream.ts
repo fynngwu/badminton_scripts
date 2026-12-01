@@ -5,6 +5,7 @@ import type { Action } from './store'
 const TOPICS: Topic[] = [
   'jobs', 'log', 'refresh.result', 'refresh.reset', 'config.updated', 'device.updated',
   'system.updated', 'order.result', 'order.state', 'orders.updated', 'leak.found',
+  'leak.scan',
 ]
 
 /** SSE 是唯一的实时同步源：首帧为完整快照，之后按 topic 增量更新同一个 store。 */

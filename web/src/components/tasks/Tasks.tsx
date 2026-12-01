@@ -1,6 +1,6 @@
 import { Label, ListBox, Select, Switch } from '@heroui/react'
 import type {
-  AutoConfig, AutoState, Jobs, LeakRecord, LeakState, RefreshResult, TaskState,
+  AutoConfig, AutoState, Jobs, LeakRecord, LeakState, RefreshResult, TaskHistory, TaskState,
 } from '../../api'
 import type { App, VenueView } from '../../state'
 import { mergePlan, useAutoPlan } from '../../state'
@@ -124,9 +124,9 @@ export function Tasks({ app, venue, notify, onOpenSettings }: {
 
       {gym.supports_leak && leak && (
         <Panel
-          title="检漏"
+          title="检漏模式"
           desc="一轮并发查询全部配置场地，发现空位立即预约；有有效预约的日期自动跳过"
-          actions={<ToggleButton running={leak.running} label="检漏" busy={busy === 'leak'}
+          actions={<ToggleButton running={leak.running} label="检漏模式" busy={busy === 'leak'}
             onPress={() => void run('leak', () => venue.job('leak', !leak.running))} />}
           contentClassName="flex flex-col gap-3"
         >
@@ -141,7 +141,7 @@ export function Tasks({ app, venue, notify, onOpenSettings }: {
   )
 }
 
-/** 任务调度面板：当前注册任务按实时优先级降序，附执行权、Operation 与历史结果。 */
+/** 任务调度面板：当前注册任务按实时优先级降序，附执行权持有者与历史结果。 */
 function Scheduler({ jobs, connected, busy, run, venue }: {
   jobs: Jobs
   connected: boolean
@@ -150,29 +150,29 @@ function Scheduler({ jobs, connected, busy, run, venue }: {
   venue: VenueView
 }) {
   const scheduler = jobs.scheduler
-  const tasks = [...scheduler.registered].sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
-  const holder = tasks.find((task) => scheduler.operation.owner === task.id)
-  const history = Object.entries(scheduler.results || {}).reverse()
+  const tasks = [...scheduler.tasks].sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
+  const holder = scheduler.holder
+  const history = Object.entries(scheduler.history || {}).reverse()
   const vid = jobs.vid
 
   return (
     <Panel
       title="任务调度"
-      desc="同一时刻只有一个任务持有执行权；全自动在开放时刻前两分钟取得最高优先级并独占调度"
+      desc="同一时刻只有一个任务持有执行权；全自动在开放时刻前两分钟取得最高优先级并独占调度，检漏模式随之暂停"
       contentClassName="flex flex-col gap-4"
     >
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
         <Stat label="注册任务" value={tasks.length} />
-        <Stat label="持有执行权" value={holder?.name || scheduler.selected || '空闲'}
+        <Stat label="持有执行权" value={holder?.name || '空闲'}
           tone={holder ? 'warning' : 'success'}
           hint={holder ? holder.id : '没有任务持有执行权'} />
-        <Stat label="当前 Operation" value={scheduler.operation.label || '无'}
-          hint={scheduler.operation.owner ? `所属任务 ${scheduler.operation.owner}` : 'Operation 空闲'} />
+        <Stat label="等待中" value={tasks.filter((task) => task.state === 'waiting' || task.state === 'paused').length}
+          hint="优先级 0 的任务不参与执行权竞争" />
         <Stat label="SSE" value={connected ? '已连接' : '未连接'} tone={connected ? 'success' : 'warning'} />
       </div>
 
       {tasks.length === 0
-        ? <Empty title="暂无注册任务">启动全自动、检漏或刷新场地后，任务会出现在这里</Empty>
+        ? <Empty title="暂无注册任务">启动全自动、检漏模式或刷新场地后，任务会出现在这里</Empty>
         : (
           <div className="flex flex-col gap-1.5">
             <div className="grid grid-cols-[minmax(0,2.2fr)_minmax(0,1fr)_4.5rem_6.5rem] gap-2 px-2 text-[11px] text-muted">
@@ -182,18 +182,16 @@ function Scheduler({ jobs, connected, busy, run, venue }: {
               <div key={task.id}
                 className={`grid grid-cols-[minmax(0,2.2fr)_minmax(0,1fr)_4.5rem_6.5rem] items-center gap-2 rounded-lg border px-2 py-1.5 text-xs ${
                   task.state === 'executing' ? 'border-warning/50 bg-warning-soft'
-                    : task.state === 'critical' ? 'border-warning/30' : 'border-separator'}`}>
+                    : task.state === 'handoff' || task.state === 'paused'
+                      ? 'border-warning/30' : 'border-separator'}`}>
                 <div className="flex min-w-0 flex-col">
                   <span className="truncate font-medium">{task.name}</span>
-                  {task.description && <span className="truncate text-[11px] text-muted">{task.description}</span>}
+                  {(task.hint || task.description) && (
+                    <span className="truncate text-[11px] text-muted">{task.hint || task.description}</span>
+                  )}
                 </div>
                 <span className="truncate font-mono text-[11px] text-muted">{task.id}</span>
-                <span className="text-right font-mono tabular-nums">
-                  {task.priority}
-                  {task.priority > task.normal_priority && (
-                    <span className="text-[10px] text-muted"> ↑{task.normal_priority}</span>
-                  )}
-                </span>
+                <span className="text-right font-mono tabular-nums">{task.priority}</span>
                 <TaskStateChip state={task.state} />
               </div>
             ))}
@@ -223,7 +221,7 @@ function Scheduler({ jobs, connected, busy, run, venue }: {
           : history.map(([key, value]) => (
             <span key={key} className="flex flex-wrap gap-x-2 rounded-md border border-separator px-2 py-1 text-[11px] text-muted">
               <span className="font-mono text-foreground">{key}</span>
-              <HistoryResult result={value} />
+              <HistoryResult entry={value} />
             </span>
           ))}
       </div>
@@ -232,8 +230,12 @@ function Scheduler({ jobs, connected, busy, run, venue }: {
 }
 
 /** 历史结果只展示用户能核对的关键字段：结果、原因、订单号与时间。 */
-function HistoryResult({ result }: { result: unknown }) {
-  if (!result || typeof result !== 'object') return <span>{String(result)}</span>
+function HistoryResult({ entry }: { entry: TaskHistory }) {
+  if (entry.error) return <span className="text-danger">{entry.error}</span>
+  const result = entry.result
+  // 被 Operation 时间戳去重的操作没有执行结果。
+  if (result === null || result === undefined) return <span className="text-muted">未执行（同一操作已执行过）</span>
+  if (typeof result !== 'object') return <span>{String(result)}</span>
   const record = result as Record<string, unknown>
   const ok = record.ok === true || record.result === 'ok'
   const text = (key: string) => typeof record[key] === 'string' ? record[key] as string : ''
@@ -250,9 +252,9 @@ function HistoryResult({ result }: { result: unknown }) {
 
 const TASK_STATE: Record<TaskState, { label: string; tone: 'success' | 'warning' | 'danger' | 'accent' | 'default' }> = {
   executing: { label: '执行中', tone: 'warning' },
-  critical: { label: '临界·独占', tone: 'warning' },
-  ready: { label: '等待调度', tone: 'accent' },
-  waiting: { label: '等待触发', tone: 'default' },
+  handoff: { label: '退出交接', tone: 'warning' },
+  paused: { label: '已暂停', tone: 'accent' },
+  waiting: { label: '等待', tone: 'default' },
   stopping: { label: '停止中', tone: 'danger' },
 }
 
@@ -282,8 +284,8 @@ function AutoStatus({ auto }: { auto: AutoState }) {
 }
 
 function LeakStatus({ leak, found }: { leak: LeakState; found?: LeakRecord }) {
-  // 整轮进度：查询中 = 在途合计 - 已完成；查询结束后保持最后一次整轮结果。
-  const querying = Math.max(0, leak.running_count - leak.done)
+  // 整轮进度：查询中 = 场地总数 - 已返回；查询结束后保持最后一次整轮结果。
+  const querying = Math.max(0, leak.total - leak.done)
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">

@@ -1,6 +1,6 @@
 """FastAPI shell: HTTP, SSE and static files only.
 
-    Booking, task scheduling and platform details live in their own modules.
+    Operations, task scheduling and platform details live in their own modules.
 """
 from __future__ import annotations
 
@@ -171,7 +171,7 @@ class ReserveIn(BaseModel):
 @app.post("/api/reserve")
 async def reserve_ep(d: ReserveIn):
     venue = _venue_or_404(d.venue)
-    return await engine.booking.reserve(
+    return engine.reserve(
         venue, d.court_no, d.start, d.end,
         d.date.isoformat() if d.date else None)
 
@@ -183,17 +183,17 @@ async def device_state():
 
 @app.post("/api/token/fetch")
 async def token_fetch():
-    return await engine.fetch_token(only_if_idle=True)
+    return await engine.refresh_token_action()
 
 
 @app.get("/api/orders")
 async def orders_ep():
-    return await engine.orders.submit("refresh")
+    return await engine.refresh_orders()
 
 
 @app.delete("/api/orders/{order_id}")
 async def cancel_order_ep(order_id: str):
-    return await engine.orders.submit("cancel", order_id=order_id)
+    return await engine.cancel_order(order_id)
 
 
 @app.get("/api/stream")
