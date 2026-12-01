@@ -36,10 +36,6 @@ from server.utils.timefmt import hm_minutes
 
 log = logging.getLogger("court")
 
-# 场地刷新、订单与 Token 操作的手动请求优先级。
-ACTION_PRIORITY = 70
-# 点击场地提交预约的优先级。
-RESERVE_PRIORITY = 100
 # 每类 ActionTask 最多保留的未结束任务数（同一操作只保留最近一次请求）。
 ACTION_BACKLOG = 3
 
@@ -507,8 +503,17 @@ class Engine:
         if name == "refresh":
             return await self._control_refresh(venue, running, **options)
         if name == "vid":
-            return await (self.vids.start() if running else self.vids.stop())
+            return await self._control_vid(running)
         raise ValueError(f"未知任务 {name!r}")
+
+    async def _control_vid(self, running: bool) -> dict:
+        """VID 池启停作为普通 ActionTask，与自动模式共享 Operation 时间戳。"""
+        operation = self.ops.start_vid_pool if running else self.ops.stop_vid_pool
+        task = self._action(operation, f"vid:{'start' if running else 'stop'}",
+                            "启动 VID 池" if running else "停止 VID 池",
+                            description="与自动模式共享 Operation 时间戳")
+        result = await task.wait()
+        return result or {"ok": False, "msg": "VID 池操作未执行"}
 
     async def _control_auto(self, venue: str, running: bool) -> dict:
         if running:
@@ -561,16 +566,25 @@ class Engine:
         for task_id in ids[ACTION_BACKLOG - 1:]:
             self.runtime.scheduler.stop(task_id)
         self._action(self.ops.refresh_courts, f"refresh:{venue}:{date}",
-                     f"刷新 {gym.label}", ACTION_PRIORITY, venue, date,
+                     f"刷新 {gym.label}", venue, date,
                      description=f"{date} · {len(gym.courts)} 块场地")
         return {"ok": True, "total": len(gym.courts)}
 
-    def _action(self, operation, key: str, name: str, priority: int, *args,
-                description: str = "") -> ActionTask:
-        """创建并注册一次性操作任务；key 标识这类操作。"""
-        self._action_seq += 1
-        task = ActionTask(f"{key}:{self._action_seq}", name, self.ops,
-                          operation, priority, *args, description=description)
+    def _action(self, operation, key: str, name: str, *args,
+                description: str = "", sequence: bool = True,
+                **kwargs) -> ActionTask:
+        """创建并注册一次性操作任务；key 标识这类操作。
+
+            手动预约按预约目标唯一注册（sequence=False），其余操作追加序号。
+        """
+        if sequence:
+            self._action_seq += 1
+            task_id = f"{key}:{self._action_seq}"
+        else:
+            task_id = key
+        task = ActionTask(task_id, name, self.ops,
+                          operation, *args,
+                          description=description, **kwargs)
         self.runtime.scheduler.register(task)
         return task
 
@@ -589,8 +603,7 @@ class Engine:
 
     async def refresh_token_action(self) -> dict:
         """页面「自动获取 Token」：注册为 ActionTask，由调度器执行。"""
-        result = await self._action(self.ops.refresh_token, "token", "获取 Token",
-                                    ACTION_PRIORITY).wait()
+        result = await self._action(self.ops.refresh_token, "token", "获取 Token").wait()
         return result or {"ok": False, "msg": "Token 获取未执行"}
 
     def reserve(self, venue: str, court_no: str, start: str, end: str,
@@ -605,7 +618,7 @@ class Engine:
             return {"accepted": False, "kind": "err",
                     "label": "❌ 未配置 Token", "msg": "请先保存或获取 Token"}
         court = gym.court(court_no)
-        invalid = self._check_slot(gym, date, start, end)
+        invalid = self._check_slot(gym, date, court_no, start, end)
         if invalid:
             return {"accepted": False, "kind": "err",
                     "label": "❌ 无法预约", "msg": invalid}
@@ -615,9 +628,9 @@ class Engine:
             return {"accepted": False, "kind": "warn",
                     "label": "⏳ 该时段已在提交", "msg": "同一时段已有请求在飞"}
         self._action(self.ops.reserve, task_id,
-                     f"手动预约 {court.name} {start}-{end}", RESERVE_PRIORITY,
+                     f"手动预约 {court.name} {start}-{end}",
                      target, description=f"{date} {gym.name} {court.name} {start}-{end}",
-                     venue=venue, date=date, scope="manual")
+                     sequence=False, venue=venue, date=date, scope="manual")
         return {"accepted": True, "venue": venue, "gym": gym.name,
                 "court": court.no, "name": court.name,
                 "start": start, "end": end, "date": date}
@@ -638,18 +651,17 @@ class Engine:
             return {"ok": False, "msg": "尚未生成配置：请先自动获取 Token", "kind": "setup",
                     "orders": []}
         result = await self._action(self.ops.refresh_orders, "orders", "刷新订单",
-                                    ACTION_PRIORITY,
                                     description="查询服务端订单列表").wait()
-        return result or {"ok": False, "kind": "cancelled", "msg": "订单任务已停止",
+        return result or {"ok": False, "kind": "skipped", "msg": "订单任务本次未执行",
                           "orders": []}
 
     async def cancel_order(self, order_id: str) -> dict:
         if not self.runtime.venues:
             return {"ok": False, "msg": "尚未生成配置：请先自动获取 Token", "kind": "setup"}
         result = await self._action(self.ops.cancel_order, "cancel", "取消订单",
-                                    ACTION_PRIORITY, order_id,
+                                    order_id,
                                     description=f"取消订单 {order_id}").wait()
-        return result or {"ok": False, "kind": "cancelled", "msg": "订单任务已停止"}
+        return result or {"ok": False, "kind": "skipped", "msg": "取消任务本次未执行"}
 
     # ── lifecycle ──────────────────────────────────────────
     async def _stop_all_jobs(self, timeout: float = 10.0) -> bool:
@@ -674,7 +686,7 @@ class Engine:
 
     async def stop(self):
         await self._stop_all_jobs()
-        await self.runtime.scheduler.stop()
+        await self.runtime.scheduler.shutdown()
         self.link.on_connected = None
         tasks = [task for task in (self._watch_task, self._state_task, self._link_task,
                                    self._config_task, self._init_task)
@@ -923,7 +935,7 @@ class Engine:
                 await setup.sync_config(credential, path)
             except AuthRejected:
                 # 缓存凭证可能已过期：走统一恢复入口，再用最新完整凭证重新查询。
-                result = await self.ops.refresh_token(0)
+                result = await self.ops.refresh_token(time.time())
                 if result is SKIPPED or not result.get("ok"):
                     return self._setup_failed(
                         "Token 已失效且刷新失败" if result is SKIPPED else result["msg"])

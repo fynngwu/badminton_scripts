@@ -21,6 +21,8 @@ class Scheduler:
         self.hints: dict[str, str] = {}
         self.current: Task | None = None
         self.worker: asyncio.Task | None = None
+        # worker 实际执行的任务；交接期间可能与 current 不同。
+        self.worker_owner: Task | None = None
         self.history: OrderedDict[str, dict] = OrderedDict()
         self.last_tick_at = 0.0
         self.next_tick_at = 0.0
@@ -34,9 +36,7 @@ class Scheduler:
                 raise RuntimeError(f"任务已注册: {task.id}")
             if old is self.current:
                 raise RuntimeError(f"任务正在执行，无法替换: {task.id}")
-            self.tasks.pop(task.id)
-            old.finish()
-            log.info("任务注销: %s", task.id)
+            self._unregister(old)
         self.tasks[task.id] = task
         self._refresh_hint()
         log.info("任务注册: %s", task.id)
@@ -70,23 +70,26 @@ class Scheduler:
 
     # ── snapshot ────────────────────────────────────────────
     def snapshot(self) -> dict:
-        """当前注册任务、执行权持有者与历史结果；按优先级降序排列。"""
+        """当前注册任务、执行权持有者与历史结果；按优先级降序、同级按注册顺序。"""
         tasks = []
+        highest = self._highest_priority_task()
         for task in self.tasks.values():
             if self.current is task:
                 state = "handoff" if task.should_yield() else "executing"
             elif task.stop_requested:
                 state = "stopping"
-            elif task.paused:
-                state = "paused"
             elif task.priority > 0:
-                state = "ready"
+                # 为更高优先级任务让出执行权的任务才是暂停；其余按顺序等待执行。
+                paused = (task.paused and highest is not None
+                          and highest.priority > task.priority)
+                state = "paused" if paused else "ready"
             else:
                 state = "waiting"
             hint = "" if state in ("executing", "handoff") else self.hints.get(task.id, "")
             tasks.append({"id": task.id, "name": task.name, "priority": task.priority,
                           "state": state, "hint": hint, "description": task.describe()})
-        tasks.sort(key=lambda item: (-item["priority"], item["id"]))
+        # OrderedDict 的插入顺序即注册顺序；稳定排序保留同优先级任务的排队顺序。
+        tasks.sort(key=lambda item: -item["priority"])
         return {
             "tasks": tasks,
             "holder": None if self.current is None else {
@@ -142,20 +145,25 @@ class Scheduler:
                 if target is not None:
                     target.enter()
                     log.info("执行权切换 → %s（优先级 %d）", target.id, target.priority)
+            elif target is not None and target.paused and not target.stop_requested:
+                # 交接未完成时执行权又回到已退出的任务：重新进入，避免永久暂停。
+                target.enter()
             if self.worker is not None and not self.worker.done():
                 continue
             if self.current is not None:
                 self.worker = asyncio.create_task(
                     self.current.run(), name=f"task-{self.current.id}")
+                self.worker_owner = self.current
 
     def _collect_finished_worker(self) -> None:
         if self.worker is not None and self.worker.done():
             if not self.worker.cancelled() and self.worker.exception() is not None:
-                task = self.current
+                task = self.worker_owner
                 exc = self.worker.exception()
                 log.error("任务 %s 执行异常: %s", task.id if task else "?",
                           exc, exc_info=(type(exc), exc, exc.__traceback__))
             self.worker = None
+            self.worker_owner = None
 
     def _highest_priority_task(self) -> Task | None:
         # 相同优先级时保留注册顺序中的第一个。
@@ -167,25 +175,35 @@ class Scheduler:
 
     def _remove_finished_tasks(self) -> None:
         for task in list(self.tasks.values()):
-            if task.completed or (task.stop_requested and self.worker is None):
+            finished = task.completed or task.stop_requested
+            if finished and not self._worker_running(task):
                 self._unregister(task)
+
+    def _worker_running(self, task: Task) -> bool:
+        """worker 是否仍在执行该任务；交接期间 worker 可能属于旧任务。"""
+        return (self.worker is not None and not self.worker.done()
+                and self.worker_owner is task)
 
     def _unregister(self, task: Task) -> None:
         if self.tasks.get(task.id) is not task:
             return
+        stopped = task.stop_requested and not task.completed
+        if not task.completed:
+            # 未执行或执行中被停止的任务也必须结束，等待结果的调用方才不会一直挂着。
+            task.finish()
         del self.tasks[task.id]
         if self.current is task:
             self.current = None
         self._refresh_hint()
         self._record(task)
         log.info("任务注销: %s（%s）", task.id,
-                 task.error or ("完成" if task.completed else "已停止"))
+                 task.error or ("已停止" if stopped else "完成"))
 
     async def start(self) -> None:
         if self._tick_task is None or self._tick_task.done():
             self._tick_task = asyncio.create_task(self.schedule(), name="scheduler")
 
-    async def stop(self) -> None:
+    async def shutdown(self) -> None:
         self.stop_all()
         if self._tick_task is not None:
             self._tick_task.cancel()
@@ -195,3 +213,7 @@ class Scheduler:
             self.worker.cancel()
             await asyncio.gather(self.worker, return_exceptions=True)
         self.worker = None
+        self.worker_owner = None
+        # 关闭后不再有调度周期：注销剩余任务，保证等待结果的调用方能结束。
+        for task in list(self.tasks.values()):
+            self._unregister(task)

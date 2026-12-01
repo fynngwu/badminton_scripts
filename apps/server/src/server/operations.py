@@ -66,9 +66,9 @@ class Operations:
         self.current_order: OrderAttempt | None = None
 
         self.refresh_token = Operation(self._refresh_token)
-        # VID 池由 Engine 持有；操作名与实现同名，直接转交。
-        self.start_vid_pool = Operation(lambda: self._vid_start())
-        self.stop_vid_pool = Operation(lambda: self._vid_stop())
+        # VID 池由 Engine 持有；启动/停止作为普通 Operation 共享全局时间戳。
+        self.start_vid_pool = Operation(self._start_vid_pool)
+        self.stop_vid_pool = Operation(self._stop_vid_pool)
 
         self.refresh_courts = Operation(self._refresh_courts)
         self.scan_courts = Operation(self._scan_courts)
@@ -99,14 +99,25 @@ class Operations:
         """主动获取一次 Token，与其他调用共享 Token 获取过程。"""
         return await self._recover_auth(self.runtime.token, action="获取 Token")
 
+    async def _start_vid_pool(self) -> dict:
+        return await self._vid_start()
+
+    async def _stop_vid_pool(self) -> dict:
+        result = await self._vid_stop()
+        # 池已停止：清除启动记录，下一次自动或手动启动必须真正执行。
+        self.start_vid_pool.last_called_at = float("-inf")
+        return result
+
     async def _recover_auth(self, failed_token: str, *, action: str) -> dict:
         """鉴权失败后获取新 Token；并发失败共享同一次获取过程。"""
         fetch = self._auth_fetch
         if fetch is None or fetch.done():
-            if failed_token and self.runtime.token != failed_token:
+            if self.runtime.token and self.runtime.token != failed_token:
                 log.info("[鉴权] %s鉴权失败，Token 已被其他请求恢复", action)
                 return {"ok": True, "msg": "Token 已由其他请求恢复"}
             log.info("[鉴权] %s鉴权失败，正在自动获取 Token", action)
+            # 主动获取、自动模式获取与鉴权恢复共用这一条实际获取记录。
+            self.refresh_token.last_called_at = time.time()
             fetch = asyncio.create_task(self._fetch_new_token(failed_token),
                                         name="auth-recovery")
             self._auth_fetch = fetch
@@ -204,10 +215,13 @@ class Operations:
             return await self._publish_refresh_done(
                 venue, date, {"ok": False, "refreshed": 0,
                               "msg": f"探测失败：{first['msg']}"})
-        remaining = await asyncio.gather(*(
-            self._land(venue, court, date,
-                       await self._query_court(venue, court, date))
-            for court in courts[1:]))
+
+        async def query_and_land(court: Court) -> dict:
+            result = await self._query_court(venue, court, date)
+            return await self._land(venue, court, date, result)
+
+        remaining = await asyncio.gather(
+            *(query_and_land(court) for court in courts[1:]))
         refreshed = 1 + sum(1 for result in remaining if result["ok"])
         return await self._publish_refresh_done(venue, date, {
             "ok": refreshed == len(courts), "refreshed": refreshed,
@@ -229,7 +243,11 @@ class Operations:
         progress = {"total": len(courts), "done": 0, "ok": 0, "failed": 0}
         try:
             for query in asyncio.as_completed(queries):
+                if should_stop():
+                    break
                 result = await query
+                if should_stop():
+                    break
                 progress["done"] += 1
                 if not result.get("ok"):
                     progress["failed"] += 1
@@ -242,7 +260,7 @@ class Operations:
                 if live is not None:
                     await self._publish_refresh(venue, live, date)
                 await self.runtime.bus.publish("leak.scan", progress)
-                if live is None or should_stop():
+                if live is None:
                     continue
                 target = self._leak_target(venue, live, date)
                 if target is not None:
@@ -498,13 +516,13 @@ class Operations:
         return "unknown" if self.current_order is order else order.result or "unknown"
 
     # ── reserve ─────────────────────────────────────────────
-    # 自动预约的计划快照自带场地；手动与检漏按下单时的场地编号定位。
+    # 预约目标自带完整场地 ID；自动、手动与检漏都用它定位下单场地。
     async def _reserve(self, target: ReservationTarget, *, venue: str, date: str,
-                       trigger_at: datetime | None = None, court_no: str = "",
+                       trigger_at: datetime | None = None,
                        scope: str = "auto",
                        should_stop: Callable[[], bool] = lambda: False) -> dict:
         gym = self.runtime.venue(venue)
-        court = gym.court(court_no) if court_no else gym.court_by_id(target.court_id)
+        court = gym.court_by_id(target.court_id)
         link_id = f"{scope}:{venue}:{uuid4().hex}"
         cancelled = {"ok": False, "kind": "cancelled", "link_id": link_id,
                      "sent_at": "", "msg": "任务已停止：未发出预约请求"}
@@ -561,7 +579,7 @@ class Operations:
             order.phase = "sending"
             token = self.runtime.token
             reply = await self._save_order(order, token, should_stop)
-            if reply.get("auth_fail") and not token:
+            if reply.get("auth_fail"):
                 # 下单保持单次发送、不重试；只恢复凭证供后续操作使用。
                 await self._recover_auth(token, action="下单")
             if reply.get("sent") is False:

@@ -14,9 +14,9 @@ from server.utils.timefmt import format_stamp
 
 log = logging.getLogger("court")
 
-# 临界阶段：触发时刻前两分钟取得最高优先级并独占调度。
+# 临界阶段：触发时刻前两分钟取得 50 优先级；ActionTask（100）仍可抢占。
 CRITICAL_LEAD = 120.0
-CRITICAL_PRIORITY = 110
+CRITICAL_PRIORITY = 50
 # VID 池在触发时刻前启动的提前量。
 VID_LEAD = 30
 # 下单准备与发送之间的余量：VID 须在此前就绪，限流不足时放弃本次下单。
@@ -94,19 +94,20 @@ class AutoTask(Task):
             if self.should_yield():
                 return
         else:
-            self._token_stage(result)
+            if self.stop_requested:
+                # 停止请求可能在获取 Token 期间到达：保留停止状态。
+                self.state.phase = "stopped"
+                self.state.msg = "自动模式已停止"
+            else:
+                self._token_stage(result)
             return
         if now < self.trigger_dt - timedelta(seconds=ORDER_LEAD):
             self.state.phase = "critical"
-            self.state.msg = (f"临界阶段：{self.critical_text} 起独占调度，"
+            self.state.msg = (f"临界阶段：{self.critical_text} 起优先调度，"
                               f"等待 {self.plan.trigger_at} 下单")
             return
+        # 本次执行的结束状态由 _order() 统一给出，这里不再覆盖。
         await self._order()
-        if not self.completed:
-            # 未发出下单请求（例如结果不明）：本任务到此结束，不补单。
-            self.state.phase = "done"
-            self.state.msg = "自动模式: 本次未发出预约请求"
-            self.finish()
 
     def _token_stage(self, result: dict) -> None:
         self.state.phase = "waiting" if result.get("ok") else "done"
@@ -134,10 +135,23 @@ class AutoTask(Task):
             # 本次计划已被执行或全局去重：正常结束，不补单。
             self.state.phase = "done"
             self.state.msg = "自动模式: 本次计划已执行"
+            self.finish()
             return
         if result.get("kind") == "cancelled":
-            self.state.phase = "stopped"
-            self.state.msg = result.get("msg") or "自动模式已停止"
+            if self.stop_requested:
+                self.state.phase = "stopped"
+                self.state.msg = result.get("msg") or "自动模式已停止"
+                self.finish(result)
+            elif self.paused:
+                # 被更高优先级的 ActionTask 抢占：保留任务，待其结束后恢复；
+                # 恢复时由 _run() 的触发时刻判断决定是否错过本次计划。
+                return
+            else:
+                # 限流放弃或等待期间已无法发送：本次没有发出请求。
+                self.state.phase = "done"
+                self.state.msg = (f"自动模式: 本次未发出预约请求"
+                                  f"（{result.get('msg') or '已取消'}）")
+                self.finish(result)
             return
         self.state.applied.append({
             "court": plan.court_no, "name": plan.court_name, "msg": result.get("msg", ""),

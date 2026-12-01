@@ -5,7 +5,7 @@ import logging
 import time
 from datetime import datetime, timedelta
 
-from server.operations import Operations
+from server.operations import Operations, SKIPPED, leak_slots
 from server.structures.common import ReservationTarget
 from server.structures.job import LeakRound
 from server.structures.state import Runtime
@@ -59,7 +59,7 @@ class WatchTask(Task):
         booked = self.ops.booked_dates_in(self.venue)
         now = datetime.now()
         return [date for date in leak_dates(now)
-                if date not in booked and self.ops.leak_slots(date)]
+                if date not in booked and leak_slots(date)]
 
     def already_booked(self) -> bool:
         found = self.state.found
@@ -71,9 +71,10 @@ class WatchTask(Task):
             orders = await self.ops.refresh_orders(time.time())
             if self.should_yield():
                 return
-            if orders is None:
+            if orders is SKIPPED:
                 # 同一操作在本次查询中被去重（例如刚执行过）：下一轮再查。
-                self.plan_next_scan()
+                if not self.stop_requested:
+                    self.plan_next_scan()
                 return
             if not orders.get("ok"):
                 self.state.msg = f"订单核对失败：{orders.get('msg') or '未知错误'}"
@@ -94,29 +95,42 @@ class WatchTask(Task):
                 self.state.round = LeakRound(date=date)
                 result = await self.ops.scan_courts(
                     time.time(), self.venue, date, should_stop=self.should_yield)
-                if result is not None and result["progress"] is not None:
+                if result is SKIPPED:
+                    # 本轮扫描已被去重：正常进入下一轮等待。
+                    if not self.stop_requested:
+                        self.plan_next_scan()
+                    return
+                if result["progress"] is not None:
                     self.state.round = LeakRound(date=date, **result["progress"])
-                if result is None or self.should_yield():
+                if self.should_yield():
                     return
                 if result["found"] is not None:
-                    await self._reserve(result["found"])
+                    await self._reserve(result["target"], result["found"])
                     return
             self.plan_next_scan()
         finally:
             self.state.scanning = False
 
-    async def _reserve(self, found: dict) -> None:
+    async def _reserve(self, target: ReservationTarget, found: dict) -> None:
         venue = self.runtime.venue(self.venue)
         self.state.msg = f"发现 {found['date']} {found['name']} {found['start']}-{found['end']}，正在自动预约"
         log.info("%s 检漏发现：%s %s %s-%s", venue.label, found["date"], found["name"],
                  found["start"], found["end"])
         order = await self.ops.reserve(
-            time.time(), ReservationTarget(venue.id, "", found["start"], found["end"]),
-            venue=self.venue, date=found["date"], scope="leak",
-            court_no=found["court"], should_stop=self.should_yield)
-        if order is None:
+            time.time(),
+            target,
+            venue=self.venue,
+            date=found["date"],
+            scope="leak",
+            should_stop=self.should_yield
+        )
+        if order is SKIPPED:
             # 全局去重：本次发现已被其他任务处理。
-            self.plan_next_scan()
+            if not self.stop_requested:
+                self.plan_next_scan()
+            return
+        if (self.stop_requested or self.paused) and order.get("kind") == "cancelled":
+            # 停止或被更高优先级任务抢占：本次未发出请求，恢复后再查询。
             return
         record = {**found, "sent_at": order.get("sent_at", ""),
                   "returned_at": order.get("returned_at", ""),
@@ -133,6 +147,8 @@ class WatchTask(Task):
                      venue.label, record["found_at"], record["sent_at"],
                      record["returned_at"], record["elapsed_ms"])
             self.finish(order)
+            return
+        if self.stop_requested:
             return
         self.state.msg = f"预约结果（继续检漏）：{order.get('msg', '')}"
         self.plan_next_scan()

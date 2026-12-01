@@ -83,10 +83,11 @@ export type VenueJobs = {
 }
 
 /**
- * 当前注册任务的状态：执行中 / 退出交接（已让出执行权，正在安全结束）/
- * 暂停（为更高优先级任务让出，之后恢复）/ 等待（优先级 0）/ 停止中。
+ * 当前注册任务的状态：执行中 / 交接中（已让出执行权，正在安全结束）/
+ * 等待执行（优先级大于 0，按调度顺序排队）/ 暂停（为更高优先级任务让出，之后恢复）/
+ * 尚未到期（优先级 0）/ 停止中。
  */
-export type TaskState = 'executing' | 'handoff' | 'paused' | 'waiting' | 'stopping'
+export type TaskState = 'executing' | 'handoff' | 'ready' | 'paused' | 'waiting' | 'stopping'
 
 export type RegisteredTask = {
   id: string

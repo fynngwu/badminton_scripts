@@ -9,21 +9,19 @@ from server.tasks.task import Task
 
 class ActionTask(Task):
     def __init__(self, task_id: str, name: str, ops: Operations,
-                 operation: Operation, priority: int, *args,
+                 operation: Operation, *args,
                  description: str = "", **kwargs):
         super().__init__(task_id, name, ops)
         self.operation = operation
-        self.normal_priority = priority
         self.due_at = time.time()
         self.args = args
         self.kwargs = kwargs
         self._description = description
 
     def update_priority(self) -> None:
-        if self.completed or self.stop_requested:
-            self.priority = 0
-        else:
-            self.priority = self.normal_priority
+        self.priority = (
+            0 if self.completed or self.stop_requested else 100
+        )
 
     async def _run(self) -> None:
         result = await self.operation(self.due_at, *self.args, **self.kwargs)

@@ -141,7 +141,7 @@ export function Tasks({ app, venue, notify, onOpenSettings }: {
   )
 }
 
-/** 任务调度面板：当前注册任务按实时优先级降序，附执行权持有者与历史结果。 */
+/** 任务调度面板：按 Scheduler 快照顺序（优先级降序、同级按注册顺序）展示全部任务。 */
 function Scheduler({ jobs, connected, busy, run, venue }: {
   jobs: Jobs
   connected: boolean
@@ -150,7 +150,8 @@ function Scheduler({ jobs, connected, busy, run, venue }: {
   venue: VenueView
 }) {
   const scheduler = jobs.scheduler
-  const tasks = [...scheduler.tasks].sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
+  // 直接使用服务端的有序快照，不在这里重新排序。
+  const tasks = scheduler.tasks
   const holder = scheduler.holder
   const history = Object.entries(scheduler.history || {}).reverse()
   const vid = jobs.vid
@@ -158,7 +159,7 @@ function Scheduler({ jobs, connected, busy, run, venue }: {
   return (
     <Panel
       title="任务调度"
-      desc="同一时刻只有一个任务持有执行权；全自动在开放时刻前两分钟取得最高优先级并独占调度，检漏模式随之暂停"
+      desc="同一时刻只有一个任务持有执行权；一次性操作优先级 100，全自动临界阶段 50，检漏模式 10；优先级降序、同级按注册顺序排队"
       contentClassName="flex flex-col gap-4"
     >
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
@@ -166,8 +167,9 @@ function Scheduler({ jobs, connected, busy, run, venue }: {
         <Stat label="持有执行权" value={holder?.name || '空闲'}
           tone={holder ? 'warning' : 'success'}
           hint={holder ? holder.id : '没有任务持有执行权'} />
-        <Stat label="等待中" value={tasks.filter((task) => task.state === 'waiting' || task.state === 'paused').length}
-          hint="优先级 0 的任务不参与执行权竞争" />
+        <Stat label="等待/暂停"
+          value={tasks.filter((task) => task.state === 'ready' || task.state === 'paused').length}
+          hint="等待执行与暂停后恢复的任务按调度顺序排队" />
         <Stat label="SSE" value={connected ? '已连接' : '未连接'} tone={connected ? 'success' : 'warning'} />
       </div>
 
@@ -175,6 +177,7 @@ function Scheduler({ jobs, connected, busy, run, venue }: {
         ? <Empty title="暂无注册任务">启动全自动、检漏模式或刷新场地后，任务会出现在这里</Empty>
         : (
           <div className="flex flex-col gap-1.5">
+            <span className="text-[11px] text-muted">按调度顺序排列：优先级降序，相同优先级按注册顺序。</span>
             <div className="grid grid-cols-[minmax(0,2.2fr)_minmax(0,1fr)_4.5rem_6.5rem] gap-2 px-2 text-[11px] text-muted">
               <span>任务</span><span>ID</span><span className="text-right">优先级</span><span>状态</span>
             </div>
@@ -187,7 +190,9 @@ function Scheduler({ jobs, connected, busy, run, venue }: {
                 <div className="flex min-w-0 flex-col">
                   <span className="truncate font-medium">{task.name}</span>
                   {(task.hint || task.description) && (
-                    <span className="truncate text-[11px] text-muted">{task.hint || task.description}</span>
+                    <span className="truncate text-[11px] text-muted">
+                      {[task.hint, task.description].filter(Boolean).join(' · ')}
+                    </span>
                   )}
                 </div>
                 <span className="truncate font-mono text-[11px] text-muted">{task.id}</span>
@@ -208,7 +213,7 @@ function Scheduler({ jobs, connected, busy, run, venue }: {
             busy={busy === 'vid'} onPress={() => void run('vid', () => venue.job('vid', !vid.running))}>
             {vid.running ? '停止 VID' : '启动 VID'}
           </BusyButton>
-          <Dot tone="default">VID 池不注册为任务，可与任意 Operation 并行</Dot>
+          <Dot tone="default">VID 池独立运行；启动/停止作为一次性操作参与调度</Dot>
         </div>
       </div>
 
@@ -252,9 +257,10 @@ function HistoryResult({ entry }: { entry: TaskHistory }) {
 
 const TASK_STATE: Record<TaskState, { label: string; tone: 'success' | 'warning' | 'danger' | 'accent' | 'default' }> = {
   executing: { label: '执行中', tone: 'warning' },
-  handoff: { label: '退出交接', tone: 'warning' },
+  handoff: { label: '交接中', tone: 'warning' },
+  ready: { label: '等待执行', tone: 'accent' },
   paused: { label: '已暂停', tone: 'accent' },
-  waiting: { label: '等待', tone: 'default' },
+  waiting: { label: '尚未到期', tone: 'default' },
   stopping: { label: '停止中', tone: 'danger' },
 }
 
@@ -263,7 +269,7 @@ function TaskStateChip({ state }: { state: TaskState }) {
   return <Chip tone={item.tone}>{item.label}</Chip>
 }
 
-/** 自动任务阶段的展示名称；critical 表示已取得最高优先级并独占调度。 */
+/** 自动任务阶段的展示名称；critical 表示已进入临界阶段（优先级 50）。 */
 const AUTO_PHASE: Record<string, string> = {
   init: '初始化', critical: '临界阶段', fetching_token: '获取 Token', ordering: '下单中',
   waiting: '等待下单', done: '已结束', stopped: '已停止', idle: '未运行',
