@@ -156,37 +156,46 @@ class Operations:
         await asyncio.gather(fetch, return_exceptions=True)
 
     async def authenticated_request(self, send, *, account: str,
-                                    should_stop: Callable[[], bool] | None = None
+                                    should_stop: Callable[[], bool] = lambda: False
                                     ) -> dict:
         """唯一带 Token 的业务请求入口。
 
-            用当前 Token 发送；服务端明确鉴权拒绝时恢复凭证，账号不变且任务未停止时
-            重发原请求一次。每个原始请求最多自动重发一次；第二次仍被拒绝时只恢复凭证，
-            本次请求到此结束。send 只负责一次实际发送，不再自行判断鉴权失败。
+            每次发送都走同一流程：检查停止与账号 → 取当前 Token 快照 → 发送 → 鉴权
+            失败时恢复凭证并重发。每个原始请求最多发送两次；第二次仍被拒绝时同样恢复
+            凭证，然后返回本次失败结果。send 只负责一次实际发送，不自行判断鉴权失败。
+            返回值累计本次调用的 sent：任意一次实际发出请求即为 True。
         """
-        token = self.runtime.token
-        if not token:
-            outcome = await self.refresh_token(time.time())
-            if outcome is SKIPPED or not outcome.get("ok"):
-                reason = "获取已跳过" if outcome is SKIPPED else outcome.get("msg")
-                return auth_error(f"未取得有效 Token：{reason}")
+        result = None
+        sent = False
+        for _ in range(2):
+            if should_stop() or account != self._account():
+                break
+            # 没有 Token 时先取一次；这同样是一次等待，之后必须重新检查停止与账号。
+            if not self.runtime.token:
+                outcome = await self.refresh_token(time.time())
+                if outcome is SKIPPED or not outcome.get("ok"):
+                    break
+                if should_stop() or account != self._account():
+                    break
             token = self.runtime.token
-        result = await send(token)
-        if not is_auth_fail(result):
-            return result
-        outcome = await self.recover_token(token)
-        if not outcome.get("ok"):
-            return result
-        if account != self._account():
-            log.warning("[鉴权] 登录账号已变化，旧账号的请求不再重发")
-            return result
-        if should_stop is not None and should_stop():
-            return result
-        result = await send(self.runtime.token)
-        if is_auth_fail(result):
-            # 第二次明确鉴权失败：仍恢复凭证供后续请求使用，本次请求到此结束。
-            await self.recover_token(self.runtime.token)
-        return result
+            if not token:
+                break
+            reply = await send(token)
+            if reply.get("sent") is False and result is None:
+                # 请求没有发出：保留真实原因，不再恢复或重发。
+                return reply
+            sent = sent or reply.get("sent", False)
+            # 保留最后一次真正发送的请求结果。
+            if reply.get("sent") is not False or result is None:
+                result = reply
+            if not is_auth_fail(reply):
+                break
+            recovered = await self.recover_token(token)
+            if not recovered.get("ok"):
+                break
+        if result is None:
+            result = auth_error("请求未执行")
+        return {**result, "sent": sent}
 
     async def _start_vid_pool(self) -> dict:
         return await self._vid_start()
@@ -198,15 +207,14 @@ class Operations:
         return result
 
     # ── court queries ───────────────────────────────────────
-    async def _query_court(self, venue: str, court: Court, date: str, *,
-                           should_stop: Callable[[], bool] | None = None) -> dict:
+    async def _query_court(self, venue: str, court: Court, date: str) -> dict:
         """查询一块场地：唯一带 Token 的场地查询入口。"""
         gym = self.runtime.venue(venue)
         account = self.runtime.config.user.id
         result = await self.authenticated_request(
             lambda token: get_order_once(
                 gym.id, gym.name, court.id, court.name, date, token, account),
-            account=account, should_stop=should_stop)
+            account=account)
         result["venue_id"] = gym.id
         result["court_id"] = court.id
         result["court_no"] = court.no
@@ -582,8 +590,9 @@ class Operations:
                 "elapsed_ms": int(outcome.get("elapsed_ms") or 0),
                 "order_id": order.vid if order.sent_at else "", "link_id": link_id,
                 "settled_at": order.settled_at,
-                # 取消说明请求没有发出：Operation 据此恢复时间戳，恢复后再执行。
-                "executed": kind != "cancelled"}
+                # 没有发出请求才算没有执行：Operation 据此恢复时间戳，恢复后再执行。
+                # 只要任意一次请求实际发出（包括鉴权失败后未再重发），都保留本次时间戳。
+                "executed": order.sent_at != ""}
 
     async def _busy_reason(self, should_stop: Callable[[], bool]) -> str | None:
         current = self.current_order
@@ -602,19 +611,16 @@ class Operations:
                          should_stop: Callable[[], bool]) -> tuple[str, str, dict]:
         started = datetime.now()
         try:
-            # 最后一次停止检查与发出 POST 之间没有挂起点。
-            if should_stop():
-                self._release_order(order)
-                return "cancelled", "任务已停止：未发出预约请求", {}
             order.phase = "sending"
             reply = await self._save_order(order, should_stop)
             if reply.get("sent") is False:
-                # 限流放弃或等待期间停止：没有发出请求，不产生订单核对义务。
+                # 没有发出请求时才会 sent=False（限流等待期间停止）：不产生订单核对。
                 self._release_order(order)
                 order.sent_at = ""
                 return "cancelled", str(reply.get("msg") or "未发出预约请求"), {}
             order.sent_at = str(reply.get("sent_at") or format_stamp())
             order.returned_at = str(reply.get("returned_at") or format_stamp())
+            kind, label = classify_order_reply(reply)
         except asyncio.CancelledError:
             if order.phase == "preparing":
                 self._release_order(order)
@@ -640,7 +646,6 @@ class Operations:
                 "returned_at": order.returned_at if kind == "uncertain" else "",
                 "elapsed_ms": int((datetime.now() - started).total_seconds() * 1000),
             }
-        kind, label = classify_order_reply(reply)
         if kind == "uncertain":
             order.phase = "unconfirmed"
         else:
@@ -665,17 +670,13 @@ class Operations:
 
     async def _save_order(self, order: OrderAttempt,
                           should_stop: Callable[[], bool]) -> dict:
-        """发出下单请求：鉴权失败时由统一入口恢复凭证并重发一次。"""
-        user = self.runtime.config.user
-        first_attempt = True
+        """发出下单请求：鉴权失败时由统一入口恢复凭证并重发一次。
 
-        def send(token: str):
-            nonlocal first_attempt
-            # 自动模式的首次发送必须在触发时刻发出，间隔不足即放弃；鉴权失败后的
-            # 重发遵守同一条最小发送间隔，等待后发送。
-            wait = not first_attempt or order.scope != "auto"
-            first_attempt = False
-            return save_order_once(
+            每次实际发送都遵循同一个 4 秒最小间隔，手动、检漏与自动模式没有区别。
+        """
+        user = self.runtime.config.user
+        return await self.authenticated_request(
+            lambda token: save_order_once(
                 vid=order.vid, venue_id=order.target.venue_id,
                 venue_name=order.venue_name,
                 court_id=order.target.court_id,
@@ -684,11 +685,8 @@ class Operations:
                 token=token,
                 user_id=user.id, customer_id=user.customer_id,
                 customer_name=user.name, customer_tel=user.tel,
-                wait=wait, should_stop=should_stop,
-            )
-
-        return await self.authenticated_request(
-            send, account=user.id, should_stop=should_stop)
+                should_stop=should_stop),
+            account=user.id, should_stop=should_stop)
 
     def _release_order(self, order: OrderAttempt) -> None:
         if self.current_order is order:

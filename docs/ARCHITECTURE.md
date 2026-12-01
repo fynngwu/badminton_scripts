@@ -177,6 +177,8 @@ Runtime（state.py）
 
 - `BASE_URL = https://reservation.sustech.edu.cn`；查询 `getOrderTimeConfigList`，下单 `saveOrder`，订单 `getOrderPageListByParam` / `getOrderDetailByParam` / `operatOrder`（统一由 `order_request_once()` 发送），验证码 `captcha/generate/d` + `captcha/check/d`，自动配置 `getAppGymPageByCustomerId`（场馆）与 `getAppGroundPageByGymId`（场地），两者共用 14 次 / 8.7 秒的 GET 限流。
 - 每个业务接口只有一个单次发送函数：`get_order_once()`（场地查询）、`save_order_once()`（下单）、`order_request_once()`（订单接口）、`list_gyms_once()` / `list_grounds_once()`（场馆与场地分页）。它们只发送请求、解析业务响应，返回 `{ok, auth_fail, error}`（下单另带 `sent` / `uncertain` / 时间信息），不判断是否恢复凭证、也不重试。
+- **下单最小间隔**：`save_order_once()` 自己保证任意两次实际发出 `saveOrder` 的间隔不少于 `_SAVE_ORDER_MIN_INTERVAL`（4s），间隔不足就等待剩余时间，等待结束后只做一次停止检查。手动、自动、检漏与鉴权重发走同一条路径，没有自动模式的特殊分支。业务任务由 Scheduler 串行执行，单飞请求不会与其他下单重叠，因此限流不需要锁，只用模块级 `_save_sent_at`（单调时钟）记录实际 HTTP 发送时间；它与 `Operation.last_called_at`（业务操作执行时间）职责不同。
+- **`sent` 语义**：`saveOrder` 真正发出即 `sent=True`，包括网络异常、超时与鉴权失败；只有限流等待期间任务被停止才返回 `sent=False`，此时没有任何请求离开本机。
 - `is_auth_fail(payload, status)` 是**唯一的鉴权失败判断**：HTTP 401/403（`AUTH_STATUS`）、业务响应中的鉴权错误（`msg` 含「鉴权失败」、token 失效/无效/过期，`code` 为 401/403），或已由该函数标记过 `auth_fail` 的返回结构。所有发送函数都用它标记结果，不再有 `AuthRejected` 之类的第二种判断。
 - 明确的 HTTP 401/403 表示请求未被受理：`save_order_once()` 因此清除 `uncertain` 并标记 `auth_fail`，非 JSON 响应也不会漏掉鉴权恢复；网络超时与连接中断仍标记 `uncertain`，保持未确认订单语义。
 
@@ -202,35 +204,41 @@ async def recover_token(self, failed_token):
     if runtime.token and runtime.token != failed_token:      return {"ok": True}
     return {"ok": False, ...}
 
-async def authenticated_request(self, send, *, account, should_stop=None):
-    token = runtime.token                        # 本次实际使用的 Token 快照
-    if not token:                                # 没有 Token：先取一次
-        outcome = await refresh_token(time.time())
-        SKIPPED 或失败 → 返回 auth_error(outcome)
-        token = runtime.token
-    result = await send(token)
-    if not is_auth_fail(result):                 return result
-    outcome = await recover_token(token)         # 传入失败时的 Token 快照
-    if not outcome["ok"]:                        return result
-    if account != 当前凭证账号:                    return result   # 账号已变化，不重发
-    if should_stop 且任务已停止:                    return result
-    result = await send(runtime.token)           # 每个原始请求最多重发一次
-    if is_auth_fail(result):                     await recover_token(runtime.token)
-    return result
+async def authenticated_request(self, send, *, account,
+                                should_stop=lambda: False):
+    result, sent = None, False
+    for _ in range(2):
+        if should_stop() or account != 当前凭证账号:      break   # 每次发送前都检查
+        if not runtime.token:                            # 没有 Token：先取一次
+            outcome = await refresh_token(time.time())
+            SKIPPED 或失败 → break
+            if should_stop() or account != 当前凭证账号:  break   # 等待后再检查一次
+        token = runtime.token                            # 本次实际发送的 Token 快照
+        if not token:                                    break
+        reply = await send(token)
+        if reply.get("sent") is False:                   return reply   # 请求没有发出
+        sent = sent or reply.get("sent", False)
+        result = reply                                   # 保留最后一次发送的结果
+        if not is_auth_fail(reply):                      break
+        recovered = await recover_token(token)           # 恢复失败时的那个 Token
+        if not recovered["ok"]:                          break
+    return {**(result or auth_error("请求未执行")), "sent": sent}
 ```
 
 - **单一入口**：场地查询 `_query_court`、订单列表 / 详情 / 取消 `_order_api`、预约 `_save_order`、配置同步中的场馆与场地列表（`setup.collect_venues` 使用 Engine 传入的同一个入口）全部经 `authenticated_request`。业务函数只发送请求并解析业务响应，不再自行判断鉴权失败或调用 Token 恢复。
+- **统一循环**：每一次发送都是同一套流程——检查停止与账号、取当前 Token 快照、发送、判断鉴权失败、恢复凭证、重发。每个原始请求最多发送两次；第二次仍被拒绝时同样执行 Token 恢复，然后返回本次失败结果。`should_stop` 默认值统一为始终返回 False 的函数，调用方不再各自判断是否为 `None`。
 - **单次业务请求层级**：恢复与重发只发生在一次请求内部，不重新执行整个 Operation，已经成功的子操作不会被重复执行。
-- **Token 快照**：失败时传入的是本次实际发送用的 Token，而不是可能已被其他请求替换的 `runtime.token`。
-- **重发条件**：账号未变化且任务未停止；每个原始请求最多重发一次。第二次仍明确鉴权失败时只恢复凭证，本次请求到此结束。
-- **写请求**：`saveOrder` 的重发同样遵守 4 秒最小发送间隔（等待后发送）并重新检查停止；自动模式的首次发送仍在触发时刻直接发出，间隔不足即放弃。
+- **Token 快照**：每次发送都用局部变量保存实际使用的 Token，鉴权失败时恢复的是这个 Token；绝不用响应到达时的 `runtime.token` 判断哪个 Token 失效。若等待响应期间其他请求已换成新 Token，`recover_token` 发现后直接复用。
+- **停止与账号**：每次实际发送前都检查任务是否停止、账号是否一致；等待 Token 获取完成后重新检查一次。没有请求发出时返回 `auth_error(原因)`（`sent=False`，不标记鉴权失败），停止、账号变化与 Token 获取失败各自给出真实原因，不设计额外的恢复流程。
+- **`sent` 累计**：返回值的 `sent` 由本入口累计，任意一次请求实际发出即为 True。`reserve` 据此决定 `executed`：整个调用没有发出过请求才返回 `executed=False` 并恢复 Operation 时间戳；只要任意一次 `saveOrder` 发出（即使鉴权失败后重发前被停止），就保留本次时间戳与首次的鉴权失败结果。网络超时等未确认结果继续走订单核对。
+- **写请求**：`saveOrder` 的每次发送（包括鉴权重发）都在 `save_order_once()` 内遵守同一个 4 秒最小间隔，自动模式没有「间隔不足即放弃」的特殊分支。
 - **取消订单**：不再有 `recover=False` 的特例，订单详情与取消走同一条路径；取消结果仍按订单核对语义处理。
 - **统一 Token 获取**：主动刷新（页面「自动获取 Token」的 ActionTask）、AutoTask 的提前获取、鉴权恢复与首次初始化都调用 `refresh_token(due_at)`，实际获取只有 `_token_operation`。同时发生的鉴权失败等待同一个 `_token_fetch`，不会各自请求采集端。
 - **不递归**：采集端凭证捕获 `CollectorLink.request_refresh()` 是原始请求，不经过 `authenticated_request`。
 - **账号变化**：`Operations.bind(account=...)` 注入当前凭证账号（没有凭证时退回配置账号）；旧账号的请求不会用新账号凭证重发。
 - **关闭**：`Operations.shutdown()` 取消并回收共享的 Token 获取任务。
-- 日志统一为 `[鉴权] Token 获取成功/失败：<原因>`、`[鉴权] Token 恢复成功/失败：<原因>`、`[鉴权] Token 已由其他请求恢复，直接复用`、`[鉴权] 登录账号已变化，旧账号的请求不再重发`。
-- 采集端凭证捕获流程（`CollectorLink.request_refresh`）、单 Operation 调度架构、14 次 / 8.7 秒 GET 限流与 4s 下单最小间隔均不变。
+- 日志统一为 `[鉴权] Token 获取成功/失败：<原因>`、`[鉴权] Token 恢复成功/失败：<原因>`、`[鉴权] Token 已由其他请求恢复，直接复用`。
+- 采集端凭证捕获流程（`CollectorLink.request_refresh`）、单 Operation 调度架构与 14 次 / 8.7 秒 GET 限流均不变。
 
 ## 6. Operation、Task 与 Scheduler
 
@@ -258,13 +266,13 @@ class Operation:
 
 - **全局去重**：每个 Operation 只有一个 `last_called_at`，不区分场馆、场地、任务与预约目标。同一 `due_at` 之后的新调用一律返回 `SKIPPED`，因此并发查询必须使用不同的 `due_at`（检漏整轮就是如此），而是否会抑制并发由 Operation 自己的实现决定，不由时间戳决定。
 - **时间戳**：统一使用 Unix 时间戳（`time.time()`）；`due_at` 是计划执行的绝对时刻。时间戳在开始执行前写入；成功、失败、结果未确认与异常（含超时）都保留本次时间戳，只有业务明确返回 `executed=False` 时才恢复原值，因此恢复执行的任务不会因为先前的取消被错误去重。
-- **执行的判定**：`reserve` 在请求没有发出时返回 `executed=False`（例如等待期间被停止或被抢占），其余结果（含 `busy`、`uncertain`、鉴权失败）都表示已经执行。
+- **执行的判定**：`reserve` 在整个调用没有发出过任何请求时返回 `executed=False`（等待期间被停止或被抢占），其余结果（含 `busy`、`uncertain`、鉴权失败）都表示已经执行。
 - **返回值**：`SKIPPED` 是一个独立对象，与实际执行的成功、失败结果（包括 `None`）区分；文案统一为「操作已跳过」，不会宣称预约已经执行。
 - **业务重试在内部**：鉴权恢复后的重发、未确认订单核对都在 Operation 内由统一鉴权入口完成；每个原始请求最多重发一次。
 - 全局清单：`_token_operation`（实际 Token 获取）、`start_vid_pool`、`stop_vid_pool`、`refresh_courts`、`scan_courts`、`reserve`、`refresh_orders`、`cancel_order`。Token 与单场地的 HTTP 查询分别是 `Operations.refresh_token()` / `_query_court()` 内部工具，不额外占用 `due_at`。
 - **全部刷新**：`refresh_courts` 先探测首个场地，成功后直接使用该结果并并发刷新其余场地；探测最多 `PROBE_MAX_TRIES = 2` 次（包含首次），两次都失败即结束本次刷新。
 - **检漏扫描**：外部 `due_at` 只决定一轮是否执行；一个日期的全部场地 `asyncio.create_task` 并发查询（时间戳不会阻止同一轮的多场地并发），按完成顺序处理，首个可预约场地立即返回为答案。等待结果为「查询完成」与 `yield_event` 的竞速：收到让出执行权通知后不再处理新结果，取消并回收全部剩余查询子任务。查询总量受 `utils/http.py` 的 14 次 / 8.7 秒 GET 共享限流约束。
-- 全局下单最小间隔 4 秒（`utils/http.py`）不变：手动与检漏等待剩余间隔后发送，自动模式的首次发送间隔不足时放弃本次下单。
+- 全局下单最小间隔 4 秒（`utils/http.py`）对所有实际发送一致：间隔不足就等待剩余时间，等待期间任务被停止则不发送（`sent=False`，Operation 恢复时间戳）。
 
 ### 6.2 Task
 

@@ -44,9 +44,9 @@ URL_ORDER_API = BASE_URL + "/api/blade-app/qywx/"
 _REFRESH_OPERATION_BUDGET = 5.0
 _REFRESH_PROCESS_TIMEOUT = 7.0
 # 下单接口的全局最小发送间隔：任意两次实际发出 saveOrder 的时间差不少于该值。
+# 业务任务由 Scheduler 串行执行，单飞请求不与其他下单重叠，因此不需要锁。
 _SAVE_ORDER_MIN_INTERVAL = 4.0
-_save_lane = asyncio.Lock()
-_save_sent_at: float | None = None
+_save_sent_at = float("-inf")
 _NAV_TITLE = "场地预约"
 _SEARCH_TITLE = "请输入搜索的场馆"
 
@@ -154,8 +154,11 @@ def is_auth_fail(payload: dict | None, status: int | None = None) -> bool:
 
 
 def auth_error(message: str) -> dict:
-    """没有可用 Token：本次请求未发出，按鉴权失败返回给统一入口的调用方。"""
-    return {"ok": False, "auth_fail": True, "sent": False,
+    """请求没有发出：没有可用 Token、任务已停止或登录账号已变化。
+
+        只说明原因，不标记 auth_fail：这不是服务端的鉴权拒绝，也不应再触发恢复。
+    """
+    return {"ok": False, "auth_fail": False, "sent": False,
             "error": message, "msg": message}
 
 
@@ -341,56 +344,23 @@ async def order_request_once(
 
 def _save_wait() -> float:
     """距离下一次允许发送 saveOrder 还需等待的秒数；0 表示现在可以发送。"""
-    if _save_sent_at is None:
-        return 0.0
     return max(0.0, _SAVE_ORDER_MIN_INTERVAL - (time.monotonic() - _save_sent_at))
-
-
-async def _save_slot(wait: bool, tag: str, should_stop) -> tuple[bool, str]:
-    """取得下单发送权；返回 (是否可以发送, 不能发送的原因)。
-
-        所有发送共用同一个发送时间记录。wait=True 时等待剩余间隔后重新检查任务是否
-        已停止；wait=False（自动模式的首次发送）必须在触发时刻发出，间隔不足即放弃。
-    """
-    global _save_sent_at
-    wall = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-    if _save_wait() <= 0:
-        # 快路径：满足间隔时不做额外等待，自动模式的触发时刻不被推迟。
-        _save_sent_at = time.monotonic()
-        log.info("下单 %s 发送 @ %s", tag, wall)
-        return True, ""
-    if not wait:
-        remain = _save_wait()
-        log.warning("自动模式放弃本次下单：距上次下单不足 %.0fs（还需 %.1fs）",
-                    _SAVE_ORDER_MIN_INTERVAL, remain)
-        return False, f"距上次下单不足 {_SAVE_ORDER_MIN_INTERVAL:.0f}s，本次取消"
-    async with _save_lane:
-        remain = _save_wait()
-        if remain > 0:
-            log.info("下单限流 %s 等待 %.2fs（距上次下单不足 %.0fs）",
-                     tag, remain, _SAVE_ORDER_MIN_INTERVAL)
-            await asyncio.sleep(remain)
-        if should_stop():
-            log.info("下单 %s 等待限流期间任务已停止：未发出预约请求", tag)
-            return False, "任务已停止：未发出预约请求"
-        _save_sent_at = time.monotonic()
-        log.info("下单 %s 发送 @ %s", tag,
-                 datetime.now().strftime("%H:%M:%S.%f")[:-3])
-        return True, ""
 
 
 async def save_order_once(
     *, vid: str, venue_id: str, venue_name: str, court_id: str,
     court_name: str, date: str, start: str, end: str, token: str,
     user_id: str, customer_id: str, customer_name: str, customer_tel: str,
-    wait: bool = True, should_stop: Callable[[], bool] = lambda: False,
+    should_stop: Callable[[], bool] = lambda: False,
 ) -> dict:
     """One POST saveOrder. Return the raw response dict; no events, no recovery.
 
-        实际发送受全局最小间隔约束：wait=True 时等待剩余间隔后发送，wait=False（自动
-        模式的首次发送）间隔不足时返回 {"sent": False, "msg": 原因}，调用方据此取消。
+        所有实际发送（手动、自动、检漏、鉴权重发）共用同一个最小间隔，间隔不足时
+        等待剩余时间。真正发出的请求一律标记 sent=True，包括网络异常与鉴权失败；
+        只有限流等待期间任务被停止才返回 {"sent": False, "msg": 原因}。
         鉴权拒绝标记 auth_fail 且不算未确认；超时与连接中断仍标记 uncertain。
     """
+    global _save_sent_at
     start_at = f"{date} {start}:00"
     end_at = f"{date} {end}:00"
     now = datetime.now()
@@ -408,9 +378,15 @@ async def save_order_once(
         "userNum": "1",
     }
     tag = f"[{venue_name}] {court_name}"
-    allowed, reason = await _save_slot(wait, tag, should_stop)
-    if not allowed:
-        return {"sent": False, "msg": reason}
+    delay = _save_wait()
+    if delay > 0:
+        log.info("下单限流 %s 等待 %.2fs（距上次下单不足 %.0fs）",
+                 tag, delay, _SAVE_ORDER_MIN_INTERVAL)
+        await asyncio.sleep(delay)
+    if should_stop():
+        log.info("下单 %s 等待限流期间任务已停止：未发出预约请求", tag)
+        return {"sent": False, "msg": "任务已停止：未发出预约请求"}
+    _save_sent_at = time.monotonic()
     sent_at = format_stamp()
     started = time.monotonic()
     log.info("→ 下单 %s 发送 @ %s (vid=%s…)", tag, sent_at[11:], vid[:8])
@@ -445,6 +421,7 @@ async def save_order_once(
         result["auth_fail"] = True
     else:
         result.setdefault("auth_fail", False)
+    result.setdefault("sent", True)
     result.setdefault("sent_at", sent_at)
     result.setdefault("returned_at", returned_at)
     result.setdefault("elapsed_ms", elapsed_ms)
