@@ -4,6 +4,7 @@ port = 8080
 inbox_port = 8765
 
 [device]
-# Replace SERVER_HOST with the Server's Tailscale IP or MagicDNS name.
-server = "SERVER_HOST:8000"
-name = "YOUR_DEVICE_NAME"
+# The Server dials this channel over Tailscale. Listen on all interfaces so the
+# Tailscale address is reachable; restrict reachability with your tailnet policy.
+host = "0.0.0.0"
+port = 8766

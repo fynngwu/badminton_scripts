@@ -1,42 +1,45 @@
 """Windows 凭证采集端入口。
 
-    采集端只负责本机 Windows 操作：托管 mitmdump、捕获签发凭证，并在本机设备通道上
-    响应主服务下发的刷新请求（P6.2：由主服务主动连接采集端）。
-    它不读主服务的配置，不保存凭证，也不主动连接任何主服务。
+    采集端只负责本机 Windows 操作：托管 mitmdump、保存捕获到的凭证，并在本机设备
+    通道上响应主服务下发的刷新请求。连接由主服务发起；采集端不读主服务的配置，
+    不保存凭证到磁盘，也不主动连接任何主服务。
+
+    运行态只有一份：credential 是唯一的完整凭证，connection 是唯一的 Server 连接，
+    ready 表示该连接已完成握手、可以（且只应）接收刷新请求。凭证与连接状态都只在
+    本事件循环里修改，accept 是凭证的唯一更新入口。
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
-import sys
-import time
 import tomllib
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
-from threading import Thread
+from time import monotonic
 
-from websockets.asyncio.server import serve
+from websockets.asyncio.server import ServerConnection, serve
+from websockets.exceptions import ConnectionClosed
 
-from protocol.messages import WINDOW_REFRESH_BUDGET_SEC, Credential
+from protocol.messages import (
+    PROTOCOL_VERSION, Credential, Envelope, MessageType, credential_report, hello, refresh_result,
+)
 
-from collector.connection import CollectorConnection
-from collector.inbox import CredentialInbox
-from collector.mitmdump import MitmProxy
-if sys.platform == "win32":
-    from collector.window import refresh as refresh_window
+from collector.capture import Capture, TokenUpdate
 
 
 log = logging.getLogger("collector")
 
-RESERVATION_HOST = "reservation.sustech.edu.cn"
-NAV_TITLE = "场地预约"
-SEARCH_TITLE = "请输入搜索的场馆"
-OPERATION_BUDGET = 5.0
 CONFIG_NAME = "collector.toml"
 LOG_NAME = "collector.log"
+CLOSE_BUSY = 4409
+CLOSE_PROTOCOL_MISMATCH = 4000
+HANDSHAKE_TIMEOUT = 5.0
+SEND_TIMEOUT = 5.0
 
 
 def data_dir(explicit: Path | None) -> Path:
@@ -72,64 +75,153 @@ class Settings:
         return settings
 
 
-class WindowWorker:
-    """串行执行本机窗口操作。
+def _window_refresh() -> Callable[[], Awaitable[bool]]:
+    from collector.window import refresh
 
-        window.refresh 自带操作预算并负责释放输入独占；这里只再加一道进程级超时。
-        线程必须是守护线程：超时后采集端仍能立即退出，而不是被卡住的窗口操作拖住。
-    """
+    return refresh
 
-    def __init__(self) -> None:
-        self._thread: Thread | None = None
 
-    @property
-    def busy(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
+class Collector:
+    """采集端运行态：唯一的凭证、唯一的 Server 连接与唯一的窗口刷新入口。"""
 
-    async def run(self) -> bool:
-        if self.busy:
-            log.warning("[refresh] 上一次窗口操作仍在进行，跳过本次刷新")
-            return False
-        outcome: dict = {}
-        self._thread = Thread(target=self._work, args=(outcome,),
-                              name="window-refresh", daemon=True)
-        started = time.monotonic()
-        self._thread.start()
-        while self._thread.is_alive() and time.monotonic() - started < WINDOW_REFRESH_BUDGET_SEC:
-            await asyncio.sleep(0.05)
-        if self._thread.is_alive():
-            log.warning("[refresh] 窗口操作超过 %.0fs 未返回", WINDOW_REFRESH_BUDGET_SEC)
-            return False
-        sent = bool(outcome.get("sent"))
-        log.info("[refresh] 窗口操作完成 sent=%s (%.0fms)",
-                 sent, (time.monotonic() - started) * 1000)
-        return sent
+    def __init__(self, settings: Settings, *, mitm: bool = True) -> None:
+        self.settings = settings
+        # 采集只提供两种凭证更新；初始化与否由本地的 credential 决定。
+        self.capture = Capture(settings, mitm=mitm, on_update=self.accept)
+        # 窗口操作依赖 Windows 库：在启动时确定入口，缺少依赖在启动阶段暴露。
+        self.refresh_window: Callable[[], Awaitable[bool]] = _window_refresh()
 
-    def _work(self, outcome: dict) -> None:
+        self.credential: Credential | None = None
+        self.connection: ServerConnection | None = None
+        self.ready = False
+        self.send_lock = asyncio.Lock()
+
+    async def run(self) -> None:
         try:
-            outcome["sent"] = refresh_window(RESERVATION_HOST, NAV_TITLE,
-                                             SEARCH_TITLE, OPERATION_BUDGET)
-        except Exception as exc:
-            log.error("[refresh] 窗口操作异常：%r", exc)
-            outcome["sent"] = False
+            await self.capture.start()
+
+            async with serve(self.session, self.settings.device_host,
+                             self.settings.device_port, ping_interval=20.0,
+                             ping_timeout=20.0, max_queue=None):
+                log.info("[device] 设备通道已就绪：ws://%s:%d/device（等待主服务连接）",
+                         self.settings.device_host, self.settings.device_port)
+                await asyncio.Future()
+        finally:
+            await self.capture.stop()
+
+    # ── Server 连接 ────────────────────────────────────────
+    async def session(self, ws: ServerConnection) -> None:
+        """主服务唯一的连接：握手、同步当前凭证，然后响应刷新请求。"""
+        peer = ws.remote_address[0]
+        if self.connection is not None:
+            log.warning("[device] 拒绝第二个主服务连接：%s", peer)
+            await ws.close(CLOSE_BUSY, "Collector busy")
+            return
+
+        self.connection = ws
+        self.ready = False
+        try:
+            if not await self.handshake(ws):
+                await ws.close(CLOSE_PROTOCOL_MISMATCH, "protocol mismatch")
+                return
+            log.info("[device] 主服务已连接：%s", peer)
+
+            async with self.send_lock:
+                self.ready = True
+                if self.credential is not None:
+                    await send(ws, credential_report(self.credential))
+
+            async for raw in ws:
+                message = Envelope.from_dict(json.loads(raw))
+                if message.type is not MessageType.REFRESH_REQUEST:
+                    log.warning("[device] 收到主服务不处理的消息：%s", message.type)
+                    continue
+                await self.on_refresh_request(ws, message.id)
+
+        except ConnectionClosed as exc:
+            log.info("[device] 主服务连接已断开：%s", exc)
+        except (OSError, TimeoutError, ValueError) as exc:
+            log.warning("[device] 设备通道异常：%s", exc)
+        finally:
+            self.ready = False
+            self.connection = None
+            log.info("[device] 主服务已离线：%s", peer)
+
+    async def handshake(self, ws: ServerConnection) -> bool:
+        """交换 hello 并校验协议版本；等待对端的第一条消息有明确时限。"""
+        async with asyncio.timeout(HANDSHAKE_TIMEOUT):
+            await send(ws, hello(PROTOCOL_VERSION))
+            reply = Envelope.from_dict(json.loads(await ws.recv()))
+
+        if reply.type is not MessageType.HELLO:
+            log.warning("[device] 握手失败：主服务首条消息为 %s", reply.type)
+            return False
+        version = reply.payload.get("protocol")
+        if version != PROTOCOL_VERSION:
+            log.error("[device] 协议版本不一致：采集端 %d，主服务 %r；请同时更新两端",
+                      PROTOCOL_VERSION, version)
+            return False
+        return True
+
+    async def on_refresh_request(self, ws: ServerConnection, request_id: str) -> None:
+        """一次刷新请求只做一次窗口操作，并回答是否成功发出刷新快捷键。"""
+        log.info("[device] 收到刷新请求 %s", request_id)
+        started = monotonic()
+        try:
+            ok = await self.refresh_window()
+        except Exception:
+            # 窗口操作的未预期异常只影响这一次请求，不能把主服务连接一起断掉。
+            log.exception("[device] 刷新请求 %s 执行异常", request_id)
+            ok = False
+        message = refresh_result(
+            request_id, ok, "" if ok else "窗口刷新失败",
+            elapsed_ms=int((monotonic() - started) * 1000),
+        )
+        log.log(logging.INFO if ok else logging.WARNING,
+                "[device] 刷新请求 %s 结束：%s（%dms）", request_id,
+                "已发送刷新快捷键" if ok else "窗口刷新失败", message.payload["elapsed_ms"])
+        try:
+            async with self.send_lock:
+                await send(ws, message)
+        except (ConnectionClosed, OSError, TimeoutError) as exc:
+            # 连接已不可用：关闭它，主服务重连后再发起新的刷新请求。
+            log.warning("[device] 发送刷新结果失败：%s", exc)
+            await ws.close()
+
+    # ── 凭证 ───────────────────────────────────────────────
+    async def accept(self, update: Credential | TokenUpdate) -> None:
+        """凭证的唯一更新入口：初始化只接受一次，之后只接受新 Token。
+
+            记录成功就代表本地已经持有该凭证；改了才上报，上报失败不回滚本地状态，
+            主服务重连时按当前完整凭证重新同步。
+        """
+        async with self.send_lock:
+            if isinstance(update, Credential):
+                if self.credential is not None:
+                    return
+                self.credential = update
+            else:
+                if self.credential is None:
+                    log.warning("[TOKEN] 初始化尚未完成，忽略新 Token")
+                    return
+                if update.token == self.credential.token:
+                    return
+                self.credential = self.credential.with_token(update.token, update.issued_at)
+
+            log.info("[TOKEN] 已更新凭证 @ %s", self.credential.issued_at)
+
+            if not self.ready or self.connection is None:
+                return
+            try:
+                await send(self.connection, credential_report(self.credential))
+            except (ConnectionClosed, OSError, TimeoutError) as exc:
+                # 本地凭证已保留：关闭连接，主服务重连后同步。
+                log.warning("[device] 凭证上报失败：%s", exc)
+                await self.connection.close()
 
 
-async def refresh_credential(inbox: CredentialInbox, worker: WindowWorker,
-                            timeout: float) -> Credential | None:
-    """一次刷新请求对应一次窗口刷新：先登记等待，再操作窗口，最后等待新 Token。"""
-    inbox.waiter = asyncio.get_running_loop().create_future()
-    deadline = time.monotonic() + timeout
-    try:
-        log.info("[refresh] 触发窗口刷新，最多等待新 Token %.1fs", timeout)
-        await worker.run()
-        # timeout 是整次刷新的预算：扣除窗口操作已用时间，避免主服务先判定超时。
-        return await asyncio.wait_for(inbox.waiter,
-                                      timeout=max(0.0, deadline - time.monotonic()))
-    except asyncio.TimeoutError:
-        log.warning("[refresh] %.1fs 内未捕获新 Token", timeout)
-        return None
-    finally:
-        inbox.waiter = None
+async def send(ws: ServerConnection, message: Envelope) -> None:
+    await asyncio.wait_for(ws.send(json.dumps(message.to_dict())), timeout=SEND_TIMEOUT)
 
 
 def setup_logging(folder: Path) -> None:
@@ -144,34 +236,6 @@ def setup_logging(folder: Path) -> None:
                         datefmt="%Y-%m-%d %H:%M:%S")
 
 
-async def run(settings: Settings, mitm: bool = True) -> None:
-    inbox = CredentialInbox("127.0.0.1", settings.inbox_port)
-    proxy = MitmProxy(settings.mitm_host, settings.mitm_port, settings.inbox_port)
-    worker = WindowWorker()
-    connection = CollectorConnection(
-        lambda timeout: refresh_credential(inbox, worker, timeout),
-        lambda: inbox.credential)
-    # 凭证一更新就主动加入发送队列，不等待主服务再发消息。
-    inbox.on_update = connection.on_credential
-    try:
-        if mitm:
-            if not await proxy.ensure():
-                raise SystemExit("mitmdump 未就绪，采集端退出；请检查 collector.log")
-            log.info("[collector] 本地就绪：mitm %s:%d，凭证接收 127.0.0.1:%d",
-                     settings.mitm_host, settings.mitm_port, settings.inbox_port)
-        else:
-            log.warning("[collector] --no-mitm：未启动 mitmdump，不会捕获 Token")
-        async with serve(connection.session, settings.device_host, settings.device_port,
-                         ping_interval=20.0, ping_timeout=20.0, max_queue=None):
-            log.info("[device] 设备通道已就绪：ws://%s:%d/device（等待主服务连接）",
-                     settings.device_host, settings.device_port)
-            await asyncio.Future()
-    finally:
-        log.info("[collector] 正在停止：关闭凭证接收与 mitmdump")
-        inbox.stop()
-        proxy.stop()
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m collector.app",
                                      description="场馆预约助手采集端（仅 Windows）")
@@ -182,7 +246,7 @@ def main() -> None:
     args = parser.parse_args()
     folder = data_dir(Path(args.data_dir) if args.data_dir else None)
     setup_logging(folder)
-    if sys.platform != "win32" and not args.no_mitm:
+    if not args.no_mitm and os.name != "nt":
         log.error("[collector] 采集端只在 Windows 运行：窗口刷新依赖 pywin32/pywinauto；"
                   "非 Windows 上仅 --no-mitm 可用于联调设备链路")
         raise SystemExit(2)
@@ -191,7 +255,7 @@ def main() -> None:
         parser.error(f"{config_file} 不存在：请先复制 collector.example.toml 并填写")
     settings = Settings.from_file(config_file)
     try:
-        asyncio.run(run(settings, mitm=not args.no_mitm))
+        asyncio.run(Collector(settings, mitm=not args.no_mitm).run())
     except KeyboardInterrupt:
         log.info("[collector] 收到中断，退出")
 

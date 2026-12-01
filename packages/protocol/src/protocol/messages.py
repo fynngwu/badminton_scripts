@@ -2,10 +2,13 @@
 
     两端只共享这一份定义：采集端不知道场馆与订单，主服务不知道窗口与 mitmproxy。
     连接由主服务发起：采集端在本机监听 WebSocket，主服务拨号并主动握手。
-    请求与应答都用请求 ID 关联；连接断开时，未完成的请求由两端各自以明确错误结束。
+    刷新请求与结果用请求 ID 关联；凭证上报是独立事件，不与刷新请求绑定。
 
     凭证只有一种形态：token、签发时间与用户资料。初始化时一次提供完整凭证；
     平台重新签发 Token 时只替换 token 与 issued_at，用户资料沿用已捕获的值。
+
+    刷新事务完全属于主服务：采集端只执行一次窗口操作并回答"是否发出刷新快捷键"，
+    是否拿到新 Token 由主服务比较凭证上报前后的 token 判断。
 """
 from __future__ import annotations
 
@@ -14,12 +17,8 @@ from enum import StrEnum
 from typing import Any
 
 
-# 一次窗口刷新完成后，等待平台重新签发 Token 的预算（秒）。
-WINDOW_REFRESH_BUDGET_SEC = 7.0
-
-
 # 主服务连接后第一句话的协议版本；两端版本不一致时拒绝握手，避免静默不兼容。
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 
 
 class MessageType(StrEnum):
@@ -111,14 +110,9 @@ class Credential:
 
 
 @dataclass(frozen=True)
-class RefreshRequest:
-    """一次窗口刷新请求；重试由主服务按需要再次发起。"""
-
-    timeout: float
-
-
-@dataclass(frozen=True)
 class RefreshResult:
+    """一次窗口刷新的结果：是否成功发出刷新快捷键；失败时给出原因。"""
+
     ok: bool
     reason: str = ""
     elapsed_ms: int = 0
@@ -134,12 +128,11 @@ def credential_report(credential: Credential) -> Envelope:
                     asdict(credential))
 
 
-def refresh_request(request_id: str, timeout: float) -> Envelope:
-    return Envelope(MessageType.REFRESH_REQUEST, request_id,
-                    asdict(RefreshRequest(timeout)))
+def refresh_request(request_id: str) -> Envelope:
+    return Envelope(MessageType.REFRESH_REQUEST, request_id)
 
 
 def refresh_result(request_id: str, ok: bool, reason: str = "",
                    elapsed_ms: int = 0) -> Envelope:
     return Envelope(MessageType.REFRESH_RESULT, request_id,
-                    asdict(RefreshResult(ok, reason, elapsed_ms=elapsed_ms)))
+                    asdict(RefreshResult(ok, reason, elapsed_ms)))
