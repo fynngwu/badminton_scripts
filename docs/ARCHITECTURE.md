@@ -21,8 +21,8 @@
                                                             reservation.sustech.edu.cn
 ```
 
-- **主服务**不导入任何 Windows 库，不启动、不感知 mitmdump；只知道"有一个采集端连接"。采集端地址存在 `config.toml` 的 `[device]`，首次启动时经 `tailscale status --json` 发现 Windows 设备并由用户确认后写入。
-- **采集端**是被动监听方：不导入主服务模块，只依赖 `packages/protocol`；不读主服务的 `config.toml`，不保存任何凭证，也不需要知道自身或主服务地址。设备通道监听 `0.0.0.0:8766`，访问控制由 Windows 防火墙与 Tailscale ACL 负责。
+- **主服务**不导入任何 Windows 库，不启动、不感知 mitmdump；只知道"有一个采集端连接"。采集端地址存在 `config.toml` 的 `[device]`：首次启动时经 `tailscale status --json` 发现在线 Windows 设备并由用户确认后写入，之后由 `CollectorLink` 按该地址主动拨号。
+- **采集端**是被动监听方：不导入主服务模块，只依赖 `packages/protocol`；不读主服务的 `config.toml`，不保存任何凭证，也不需要知道自身或主服务地址。设备通道监听 `0.0.0.0:8766`，访问控制由 Windows 防火墙与 Tailscale ACL 负责，采集端不做来源判断。
 - 凭证只由采集端产生、由主服务持有（内存），不写入日志、前端状态或普通配置文件。
 
 ## 2. 目录与模块职责
@@ -204,7 +204,7 @@ async def schedule():
 ## 8. 配置
 
 - 主服务的 Linux 和 Windows 启动脚本从仓库根目录运行 `uv run --package badminton-server`，只同步主服务及其依赖。默认数据目录是脚本目录，监听回环地址；不覆盖现有配置。主服务写 `logs/debug.log`。若 `tailscale ip -4` 返回有效的 Tailnet IPv4，同时绑定该地址（不绑定 LAN 或通配地址）。Tailnet 只开放页面、静态资源、健康检查和只读状态；完整接口仅限回环。Tailnet 的访问策略由 Tailscale ACL 管理。
-- 首次启动的 Collector 发现（`server.app.configure_collector`）：`config.toml` 骨架初始化完成后、`listeners.run()` 之前执行；`[device].host` 已有值时直接沿用，不查询 Tailscale。否则执行 `tailscale status --json`，取 `Peer` 中 `OS == windows` 且带 IPv4 的设备（HostName / 地址 / Online），按在线优先、名称排序后经 `print` / `input` 展示，并要求用户确认（单设备 `[Y/n]`，多设备按编号选择），确认后复用 `write_config` 只写 `[device] host` 与 `port`，保留其它字段。查询失败或无设备时提示并允许手动输入或跳过；非交互式启动不调用 `input`，直接带着已有配置启动。设备在线不代表采集端已启动，连接以 `CollectorLink` 握手成功为准。不提供扫描、后台发现或自动切换。
+- 首次启动的 Collector 发现（`server.app.configure_collector`，在 `config.toml` 骨架初始化之后、`listeners.run()` 之前）：先用 `parse_device` 读取 `[device]`，`host` 已有值时直接沿用，不查询 Tailscale；否则执行 `tailscale status --json`，只取 `Peer` 中 `OS == windows`、`Online` 为 true 且带 Tailscale IPv4 的设备，按名称排序后用 `print` / `input` 展示清单，单设备请求 `[Y/n]` 确认、多设备按编号选择（0 跳过），确认后复用 `write_config` 只写 `[device] host` 与 `port`（8766），保留其它字段。Tailscale 未安装、未登录或无在线 Windows 设备时打印原因，主服务以采集端离线状态照常启动；非交互式启动不调用 `input`，直接带着已保存地址启动。设备在线只代表候选，实际连接以 `CollectorLink` 的 WebSocket 协议握手成功为准；后续启动沿用已保存地址与现有断线重连。不提供端口扫描、后台发现或自动切换。
 - 采集端是 Windows 专用程序，数据目录由 `--data-dir` 指定（默认当前工作目录），写 `collector.log`。不需要配置文件，也不读取任何端口配置：mitm 127.0.0.1:8080、凭证接收 127.0.0.1:8765、设备通道 0.0.0.0:8766，与启动脚本 `start-collector.ps1` 的端口一致。设备通道由主服务经 Tailscale 主动拨号，采集端不获取自身地址、不做来源判断；8766 携带凭证与控制能力，必须由 Windows 防火墙与 Tailscale ACL 限制为可信设备访问。
 - 主服务配置结构：`[user]`、`[order].token`、`[venues.<key>]`（`id`、`name`、`icon`、`offset_days`）、`[venues.<key>.auto]`（`slot_start`、`slot_end`、`save_order_at`、`court_no`、`daily_restart`）、`[venues.<key>.courts]`。
 - `key` 只能是 `badminton` 或 `tennis`；场地编号与 ID 一律为字符串。

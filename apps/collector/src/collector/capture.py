@@ -23,7 +23,7 @@ from time import monotonic
 
 from protocol.messages import Credential
 
-from collector.settings import INBOX_PATH, INBOX_TIMEOUT, inbox_url
+from collector.settings import INBOX_PATH, INBOX_TIMEOUT
 
 log = logging.getLogger("collector")
 
@@ -180,18 +180,16 @@ def _listening(host: str, port: int) -> bool:
 
 
 def _spawn(settings) -> subprocess.Popen:
-    """按当前解释器所在目录找到 mitmdump，加载 mitm_addon 并指定投递端口。
-
-        mitmdump 只把它加载的脚本当作模块导入，工具函数不进入 mitmproxy 的插件机制；
-        addon 入口是显式声明的，按原文件路径加载。
-    """
+    """按当前解释器所在目录找到 mitmdump，并以标准 -s 方式加载 mitm_addon。"""
     exe = Path(sys.executable).with_name("mitmdump.exe")
     if not exe.is_file():
         raise OSError(f"未找到 {exe}；请重新安装采集端依赖")
-    # 投递地址作为脚本参数传给 addon：不依赖可能残留旧值的环境变量。
-    command = [str(exe), "--listen-host", settings.mitm_host,
-               "--listen-port", str(settings.mitm_port), "-s", str(ADDON),
-               "-s", f"scripts={inbox_url(settings.inbox_host, settings.inbox_port)}"]
+    command = [
+        str(exe),
+        "--listen-host", settings.mitm_host,
+        "--listen-port", str(settings.mitm_port),
+        "-s", str(ADDON),
+    ]
     log.info("[mitm] 启动命令: %s", " ".join(command))
     return subprocess.Popen(
         command, cwd=str(ADDON.parent), stdin=subprocess.DEVNULL,
