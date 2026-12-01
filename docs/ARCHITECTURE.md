@@ -206,32 +206,38 @@ async def recover_token(self, failed_token):
 
 async def authenticated_request(self, send, *, account,
                                 should_stop=lambda: False):
-    result, sent = None, False
+    result = None
     for _ in range(2):
-        if should_stop() or account != 当前凭证账号:      break   # 每次发送前都检查
+        if should_stop():                        return result or cancelled_error(...)
+        if account != 当前凭证账号:                 return result or auth_error("账号已变化")
         if not runtime.token:                            # 没有 Token：先取一次
             outcome = await refresh_token(time.time())
-            SKIPPED 或失败 → break
-            if should_stop() or account != 当前凭证账号:  break   # 等待后再检查一次
+            if not runtime.token:                          # 仍未取得：操作失败，不重试
+                reason = "获取已跳过" if outcome is SKIPPED else outcome.get("msg")
+                return result or auth_error(f"Token 获取失败：{reason}")
+            if should_stop():                    return result or cancelled_error(...)
+            if account != 当前凭证账号:             return result or auth_error("账号已变化")
         token = runtime.token                            # 本次实际发送的 Token 快照
-        if not token:                                    break
         reply = await send(token)
-        if reply.get("sent") is False:                   return reply   # 请求没有发出
-        sent = sent or reply.get("sent", False)
-        result = reply                                   # 保留最后一次发送的结果
-        if not is_auth_fail(reply):                      break
+        if reply.get("sent") is False:                   # 没有发出：停止 / 获取失败 / 账号变化
+            return result if result is not None else reply
+        result = {**reply, "sent": True}                 # 真正发送过：带本次发送结果
+        if not is_auth_fail(result):                     break
         recovered = await recover_token(token)           # 恢复失败时的那个 Token
-        if not recovered["ok"]:                          break
-    return {**(result or auth_error("请求未执行")), "sent": sent}
+        if not recovered["ok"]:                          break   # 第二次拒绝也先恢复，再返回
+    return result
 ```
 
 - **单一入口**：场地查询 `_query_court`、订单列表 / 详情 / 取消 `_order_api`、预约 `_save_order`、配置同步中的场馆与场地列表（`setup.collect_venues` 使用 Engine 传入的同一个入口）全部经 `authenticated_request`。业务函数只发送请求并解析业务响应，不再自行判断鉴权失败或调用 Token 恢复。
-- **统一循环**：每一次发送都是同一套流程——检查停止与账号、取当前 Token 快照、发送、判断鉴权失败、恢复凭证、重发。每个原始请求最多发送两次；第二次仍被拒绝时同样执行 Token 恢复，然后返回本次失败结果。`should_stop` 默认值统一为始终返回 False 的函数，调用方不再各自判断是否为 `None`。
+- **统一循环**：每一次发送都是同一套流程——检查停止与账号、取当前 Token 快照、发送、判断鉴权失败、恢复凭证、重发。每个原始请求最多发送两次；第二次仍被拒绝时同样执行 Token 恢复，然后返回本次失败结果。`should_stop` 默认值统一为始终返回 False 的函数。
 - **单次业务请求层级**：恢复与重发只发生在一次请求内部，不重新执行整个 Operation，已经成功的子操作不会被重复执行。
 - **Token 快照**：每次发送都用局部变量保存实际使用的 Token，鉴权失败时恢复的是这个 Token；绝不用响应到达时的 `runtime.token` 判断哪个 Token 失效。若等待响应期间其他请求已换成新 Token，`recover_token` 发现后直接复用。
-- **停止与账号**：每次实际发送前都检查任务是否停止、账号是否一致；等待 Token 获取完成后重新检查一次。没有请求发出时返回 `auth_error(原因)`（`sent=False`，不标记鉴权失败），停止、账号变化与 Token 获取失败各自给出真实原因，不设计额外的恢复流程。
-- **`sent` 累计**：返回值的 `sent` 由本入口累计，任意一次请求实际发出即为 True。`reserve` 据此决定 `executed`：整个调用没有发出过请求才返回 `executed=False` 并恢复 Operation 时间戳；只要任意一次 `saveOrder` 发出（即使鉴权失败后重发前被停止），就保留本次时间戳与首次的鉴权失败结果。网络超时等未确认结果继续走订单核对。
-- **写请求**：`saveOrder` 的每次发送（包括鉴权重发）都在 `save_order_once()` 内遵守同一个 4 秒最小间隔，自动模式没有「间隔不足即放弃」的特殊分支。
+- **停止与账号**：每次实际发送前都检查任务是否停止、账号是否一致；等待 Token 获取完成后重新检查一次。没有请求发出时直接返回原因，不设计额外的恢复流程。
+- **`sent`**：本入口只有真正发出请求时才返回 `sent=True`（值即本次发送的结果）；没有发出时返回 `sent=False` 的结果对象，查询类的 `get_order_once()` / `order_request_once()` 不返回 `sent`，因此成功的查询不再被误标为未发送。
+- **`cancelled`**：只有任务主动停止或被抢占、请求没有发出时才为 `True`；`save_order_once()` 限流等待期间的停止也返回 `cancelled=True`。Token 获取失败与账号变化属于操作失败，不带 `cancelled`。
+- **保留已发送结果**：第一次已发送、第二次未发送（被停止）时返回第一次的已发送结果与其 `sent_at`，本次调用的时间戳不会被误判为未执行。
+- **Token 获取失败**：未取得 Token 时返回 `auth_error("Token 获取失败：<原因>")`（`sent=False`、不带 `cancelled`），属于操作失败而不是取消；`refresh_token()` 的 `SKIPPED` 只在没有实际取到时才进入该分支，原因记为「获取已跳过」。
+- **写请求**：`saveOrder` 的每次发送（包括鉴权重发）都在 `save_order_once()` 内遵守同一个 4 秒最小间隔，间隔不足就等待后发送，自动模式没有特殊分支。
 - **取消订单**：不再有 `recover=False` 的特例，订单详情与取消走同一条路径；取消结果仍按订单核对语义处理。
 - **统一 Token 获取**：主动刷新（页面「自动获取 Token」的 ActionTask）、AutoTask 的提前获取、鉴权恢复与首次初始化都调用 `refresh_token(due_at)`，实际获取只有 `_token_operation`。同时发生的鉴权失败等待同一个 `_token_fetch`，不会各自请求采集端。
 - **不递归**：采集端凭证捕获 `CollectorLink.request_refresh()` 是原始请求，不经过 `authenticated_request`。
@@ -266,7 +272,8 @@ class Operation:
 
 - **全局去重**：每个 Operation 只有一个 `last_called_at`，不区分场馆、场地、任务与预约目标。同一 `due_at` 之后的新调用一律返回 `SKIPPED`，因此并发查询必须使用不同的 `due_at`（检漏整轮就是如此），而是否会抑制并发由 Operation 自己的实现决定，不由时间戳决定。
 - **时间戳**：统一使用 Unix 时间戳（`time.time()`）；`due_at` 是计划执行的绝对时刻。时间戳在开始执行前写入；成功、失败、结果未确认与异常（含超时）都保留本次时间戳，只有业务明确返回 `executed=False` 时才恢复原值，因此恢复执行的任务不会因为先前的取消被错误去重。
-- **执行的判定**：`reserve` 在整个调用没有发出过任何请求时返回 `executed=False`（等待期间被停止或被抢占），其余结果（含 `busy`、`uncertain`、鉴权失败）都表示已经执行。
+- **执行的判定**：`reserve` 在本次调用没有发出过任何请求时返回 `executed=False`（等待期间被停止或被抢占），其余结果都表示已经执行。`executed = bool(order.sent_at) or kind == "uncertain"`，在订单核对**之前**求值：核对可能把 `uncertain` 改写为 `ok` / `error`，但未确认订单本身已经执行，必须保留 Operation 时间戳。
+- **未发送的分类**：同一 `sent=False` 按原因区分——任务主动停止或被抢占（`cancelled=True`）为 `cancelled` 并恢复时间戳；Token 获取失败与账号变化为 `error`，属于操作失败，保留本次时间戳。
 - **返回值**：`SKIPPED` 是一个独立对象，与实际执行的成功、失败结果（包括 `None`）区分；文案统一为「操作已跳过」，不会宣称预约已经执行。
 - **业务重试在内部**：鉴权恢复后的重发、未确认订单核对都在 Operation 内由统一鉴权入口完成；每个原始请求最多重发一次。
 - 全局清单：`_token_operation`（实际 Token 获取）、`start_vid_pool`、`stop_vid_pool`、`refresh_courts`、`scan_courts`、`reserve`、`refresh_orders`、`cancel_order`。Token 与单场地的 HTTP 查询分别是 `Operations.refresh_token()` / `_query_court()` 内部工具，不额外占用 `due_at`。

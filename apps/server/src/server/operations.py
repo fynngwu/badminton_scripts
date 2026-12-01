@@ -18,8 +18,8 @@ from server.structures.order import Order, OrderAttempt
 from server.structures.state import Runtime
 from server.structures.venue import Court
 from server.utils.http import (
-    auth_error, classify_order_reply, get_order_once, is_auth_fail, order_request_once,
-    save_order_once,
+    auth_error, cancelled_error, classify_order_reply, get_order_once, is_auth_fail,
+    order_request_once, save_order_once,
 )
 from server.utils.timefmt import format_stamp
 
@@ -163,39 +163,39 @@ class Operations:
             每次发送都走同一流程：检查停止与账号 → 取当前 Token 快照 → 发送 → 鉴权
             失败时恢复凭证并重发。每个原始请求最多发送两次；第二次仍被拒绝时同样恢复
             凭证，然后返回本次失败结果。send 只负责一次实际发送，不自行判断鉴权失败。
-            返回值累计本次调用的 sent：任意一次实际发出请求即为 True。
+
+            返回值只有实际发送过请求时才标记 sent=True（并带本次发送的结果）；没有
+            发出时返回具体原因：任务停止带 cancelled=True，其余为 auth_error()。
+            第一次已发送、第二次未发送时返回第一次的结果。
         """
         result = None
-        sent = False
         for _ in range(2):
-            if should_stop() or account != self._account():
-                break
-            # 没有 Token 时先取一次；这同样是一次等待，之后必须重新检查停止与账号。
+            if should_stop():
+                return result or cancelled_error("任务已停止")
+            if account != self._account():
+                return result or auth_error("账号已变化")
             if not self.runtime.token:
+                # 没有 Token 时先取一次；这同样是一次等待，之后必须重新检查停止与账号。
                 outcome = await self.refresh_token(time.time())
-                if outcome is SKIPPED or not outcome.get("ok"):
-                    break
-                if should_stop() or account != self._account():
-                    break
+                if not self.runtime.token:
+                    reason = ("获取已跳过" if outcome is SKIPPED
+                              else outcome.get("msg"))
+                    return result or auth_error(f"Token 获取失败：{reason}")
+                if should_stop():
+                    return result or cancelled_error("任务已停止")
+                if account != self._account():
+                    return result or auth_error("账号已变化")
             token = self.runtime.token
-            if not token:
-                break
             reply = await send(token)
-            if reply.get("sent") is False and result is None:
-                # 请求没有发出：保留真实原因，不再恢复或重发。
-                return reply
-            sent = sent or reply.get("sent", False)
-            # 保留最后一次真正发送的请求结果。
-            if reply.get("sent") is not False or result is None:
-                result = reply
-            if not is_auth_fail(reply):
+            if reply.get("sent") is False:
+                return result if result is not None else reply
+            result = {**reply, "sent": True}
+            if not is_auth_fail(result):
                 break
             recovered = await self.recover_token(token)
             if not recovered.get("ok"):
                 break
-        if result is None:
-            result = auth_error("请求未执行")
-        return {**result, "sent": sent}
+        return result
 
     async def _start_vid_pool(self) -> dict:
         return await self._vid_start()
@@ -578,12 +578,14 @@ class Operations:
             vid=vid, link_id=link_id)
         self.current_order = order
         kind, msg, outcome = await self._try_order(order, should_stop)
+        # 核对可能把 uncertain 改写为 ok / error：先记下本次是否已经执行。
+        executed = bool(order.sent_at) or kind == "uncertain"
         if kind == "uncertain":
             kind, msg = await self._resolve_uncertain(order, msg)
         order.result = kind
         order.sent_at = str(outcome.get("sent_at") or "")
         order.returned_at = str(outcome.get("returned_at") or "")
-        if kind != "cancelled":
+        if kind not in ("cancelled", "error") or executed:
             await self._publish_order_result(venue, order, kind, msg, outcome)
         return {"ok": kind == "ok", "kind": kind, "msg": msg,
                 "sent_at": order.sent_at, "returned_at": order.returned_at,
@@ -591,8 +593,7 @@ class Operations:
                 "order_id": order.vid if order.sent_at else "", "link_id": link_id,
                 "settled_at": order.settled_at,
                 # 没有发出请求才算没有执行：Operation 据此恢复时间戳，恢复后再执行。
-                # 只要任意一次请求实际发出（包括鉴权失败后未再重发），都保留本次时间戳。
-                "executed": order.sent_at != ""}
+                "executed": executed}
 
     async def _busy_reason(self, should_stop: Callable[[], bool]) -> str | None:
         current = self.current_order
@@ -614,10 +615,12 @@ class Operations:
             order.phase = "sending"
             reply = await self._save_order(order, should_stop)
             if reply.get("sent") is False:
-                # 没有发出请求时才会 sent=False（限流等待期间停止）：不产生订单核对。
+                # 没有发出请求：任务停止或被抢占才是取消，Token 获取失败等是失败。
                 self._release_order(order)
                 order.sent_at = ""
-                return "cancelled", str(reply.get("msg") or "未发出预约请求"), {}
+                kind = "cancelled" if reply.get("cancelled") else "error"
+                msg = str(reply.get("msg") or "未发出预约请求")
+                return kind, msg, {}
             order.sent_at = str(reply.get("sent_at") or format_stamp())
             order.returned_at = str(reply.get("returned_at") or format_stamp())
             kind, label = classify_order_reply(reply)

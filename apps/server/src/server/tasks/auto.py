@@ -20,7 +20,7 @@ CRITICAL_LEAD = 120.0
 CRITICAL_PRIORITY = 50
 # VID 池在触发时刻前启动的提前量。
 VID_LEAD = 30
-# 下单准备与发送之间的余量：VID 须在此前就绪，限流不足时放弃本次下单。
+# 下单准备与发送之间的余量：VID 须在此前就绪；间隔不足时等待后发送。
 ORDER_LEAD = 0.2
 # Token 获取在触发时刻前的提前量。
 TOKEN_LEAD = 120
@@ -164,7 +164,7 @@ class AutoTask(Task):
                 # 时间戳；恢复后 _run() 重新判断触发时刻，仍可真正执行本次计划。
                 return
             else:
-                # 限流放弃或等待期间已无法发送：本次没有发出请求。
+                # 限流等待期间被停止：本次没有发出请求，Operation 已恢复时间戳。
                 self.state.phase = "done"
                 self.state.msg = (f"自动模式: 本次未发出预约请求"
                                   f"（{result.get('msg') or '已取消'}）")
