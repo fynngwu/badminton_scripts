@@ -42,8 +42,8 @@ apps/server/src/server/
 │   ├── common.py          ReservationTarget
 │   ├── config.py          User / AutoConfig / Config（用户意图）
 │   ├── venue.py           Venue / Court / CourtAvailability / BookingRules（客观场地与预约规则）
-│   ├── job.py             AutoPlan / ManualPlan / RefreshPlan、AutoState / RefreshState / LeakState、
-│   │                      VenueState、EventBus、Task 基类、Operation
+│   ├── job.py             AutoPlan / ManualPlan / RefreshPlan、AutoState / RefreshState /
+│   │                      LeakState + LeakRound、VenueState、EventBus、Task 基类、Operation
 │   ├── order.py           Order（服务端订单）与 OrderAttempt（一次下单的独立快照）
 │   ├── settings.py        config.toml 解析（parse_config）、原子写入、整树替换、授权采集端
 │   └── state.py           Runtime：Config / Venues / Jobs / Orders / token / EventBus 的根
@@ -72,7 +72,7 @@ packages/protocol/src/protocol/messages.py   两端共享的消息与数据结�
 web/src/                                     React 前端：SSE 唯一实时源，请求体携带 venue
 ```
 
-依赖方向单向：`app.py → engine.py → booking.py / tasks/* / device.py / structures/* / utils/*`。`structures/job.py` 只被任务模块与 `scheduler.py` 使用；`structures/state.py` 依赖 `tasks/scheduler.py`（`Jobs` 是运行态根的一支），其余结构模块不依赖任务模块。模块依赖无环。
+依赖方向单向：`app.py → engine.py → booking.py / tasks/* / device.py / structures/* / utils/*`。`structures/job.py` 只被任务模块、`scheduler.py` 与 `engine.py`（调度快照）使用；`structures/state.py` 依赖 `tasks/scheduler.py`（`Jobs` 是运行态根的一支），其余结构模块不依赖任务模块。模块依赖无环。
 
 ## 3. 数据归属树
 
@@ -105,10 +105,11 @@ Runtime（state.py）
 | `Court` | `id`、`no`（字符串）、`name`（配置时确定，如 `练习场A场`）、`availability{date: CourtAvailability}` |
 | `BookingRules` | `block`（默认 30 分钟）、`max_minutes`（默认 120）、`grid`、`closed`；`from_query` 从服务端 `getOrderTimeConfigList` 解析，`open_minutes()` 派生运营时段 |
 | `AutoState` / `RefreshState` / `LeakState` | 每场馆的任务阶段、消息与本次结果；`VenueState` 是三者之和，由 `Jobs.state(venue)` 持有 |
+| `LeakRound` | 检漏整轮查询进度：`date`（当前查询日期）、`total`（本次查询场地总数，来自实际配置）、`done`（已返回）、`running`（在途与已完成合计）、`ok`、`failed`；查询中数量 = `running - done` |
 | `Order` | 服务端订单：`id`、`target`、`date`、`venue_name`、`court_name`；`matches()` 按场馆 + 日期 + 时段匹配，双方都有 `court_id` 时严格比较 ID，否则回退名称 |
 | `OrderAttempt` | 一次下单的独立快照：`scope`（manual/auto/leak）、`venue`、`target`、`date`、`court_no/name`、`phase`（preparing/sending/unconfirmed/result）、`sent_at`、`returned_at`、`link_id`、`result` |
 | `Operation` | `owner`、`label`、`worker`；`occupied` 覆盖从启动到结果交接完成 |
-| `Task` | `id`、`priority`、`update_priority()`（只算优先级）、`run()`（同步且快速返回）、`on_result()`、`on_stop()`、`finish()` |
+| `Task` | `id`、`name`（调度面板显示名）、`priority`（实时优先级）、`normal_priority`（非临界阶段优先级）、`update_priority()`（只算优先级）、`run()`（同步且快速返回）、`on_result()`、`on_stop()`、`describe()`（调度面板描述）、`finish()` |
 
 ## 5. 通信接口
 
@@ -129,7 +130,17 @@ Runtime（state.py）
 | GET | `/api/device` | 与 `/api/state.device` 相同的采集端状态 |
 | WS | `/api/device/ws` | 采集端连接（服务端最多接受一个，第二个以 4409 关闭；网络访问由 Tailscale 控制） |
 
-`venue` 由请求体显式给出，服务端不保存"当前选中场馆"。`snapshot().jobs` 包含按场馆的任务状态、VID 池状态与 `scheduler`（已注册任务与优先级、当前选中任务、当前 Operation、最近结果）；状态变化时以 1s 粒度发布 `jobs` 事件，不逐 tick 推送。
+`venue` 由请求体显式给出，服务端不保存"当前选中场馆"。`snapshot().jobs` 包含按场馆的任务状态、VID 池状态与 `scheduler`；状态变化时以 1s 粒度发布 `jobs` 事件，不逐 tick 推送。`scheduler` 由 `Engine.scheduler_state()` 生成：
+
+| 字段 | 含义 |
+|---|---|
+| `registered[]` | 全部当前注册任务，按 `priority` 降序：`id`、`name`、`priority`（调度器实际用于排序的实时值）、`normal_priority`、`state`、`selected`、`description` |
+| `state` | `executing`（持有执行权的任务）、`stopping`（已提交停止请求）、`critical`（实时优先级高于常规优先级，处于临界阶段）、`ready`（优先级 > 0，等待调度）、`waiting`（优先级 0，等待触发） |
+| `selected` | 调度器最近一次选择的任务 ID |
+| `operation` | 当前 Operation 的 `owner` 与 `label` |
+| `results` | 历史任务结果（按 `link_id` 或任务 ID 索引，保留最近 50 条） |
+
+`description` 由各任务的 `Task.describe()` 给出：检漏为整轮进度，自动为计划与临界时刻，刷新的日期/场地数与探测次数，订单任务的动作对象。
 
 ### 5.2 主服务 ↔ 采集端（`packages/protocol`）
 
@@ -178,16 +189,43 @@ async def schedule():
 ```
 
 - `run()` 同步、快速返回；耗时网络请求交给 Operation（`asyncio.Task`）异步执行，从启动到结果交接完成全程占用，不被抢占。
+- **优先级只由 `update_priority()` 决定**：`start_operation()` 不改动优先级；任务是否注销只由自身 `finish()`（或停止请求）决定。`update_priority()` 与 `run()` 中的具体执行阶段解耦——优先级是时间的函数，`run()` 只按到期顺序推进阶段。
 - 任务之间**不互相判断运行状态**，互斥只存在于订单层（`Booking.current_order`）。
 - 调度器不针对具体任务写分支：新增任务只需实现 `Task` 接口并注册。
 
 | 任务 | 优先级 | 行为 |
 |---|---:|---|
 | `ManualTask` (`manual:*`) | 100 | 注册后立即启动下单 Operation，完成后注销 |
-| `AutoTask` (`auto:<venue>`) | 0 / 90 / 85 / 110 | 触发前 `token_refresh_lead_sec`（90）主动取 Token、`vid_pool_lead_sec`（85）启动 VID 池、剩余 ≤200ms（110）精确下单；其余时间为 0 |
+| `AutoTask` (`auto:<venue>`) | 20 / **110** | 触发时刻前 `CRITICAL_LEAD`（120s）起为 110 并独占调度；此外为 20。停止或完成后为 0 |
 | `RefreshTask` (`refresh:<venue>`) | 70 | 先探测一个场地，再逐场地刷新，完成后注销 |
 | `OrdersTask` (`orders:*`) | 70 | 订单刷新/取消 Operation 完成后注销 |
-| `LeakTask` (`leak:<venue>`) | 0 / 10 | 到达检查时刻为 10，等待期间为 0；仅羽毛球 |
+| `LeakTask` (`leak:<venue>`) | 0 / 10 | 到达检查时刻为 10，等待下一轮期间为 0；仅羽毛球 |
+
+**全自动临界阶段**（以 20:00:00 开放为例）：
+
+```python
+def update_priority(self):
+    if self.completed or self.stop_requested:
+        self.priority = 0
+    elif now >= self.critical_start:          # trigger_dt - 120s，即 19:58:00
+        self.priority = 110
+    else:
+        self.priority = 20
+
+def run(self):
+    if token_refresh_due:      start_operation(fetch_token)
+    elif vid_pool_due:         start_operation(start_vid_pool)
+    elif order_due:            start_operation(order)
+    else:                      return        # 保持最高优先级，等待下一调度周期
+```
+
+- 19:58:00 起自动任务的优先级即为 110，高于其他任何任务；中间没有可启动的 Operation 时 `run()` 什么都不做，但优先级保持 110，调度器不会把执行权交给低优先级任务。
+- 检漏等任务保持注册：在安全边界结束当前查询 Operation（Operation 是原子单位，从不中断），随后因优先级低于 110 而自行等待，直到自动任务结束、失败或被停止、释放执行权后重新获得执行机会。
+- 已经发出的下单请求照常处理结果，不受临界阶段结束影响。
+
+**执行权释放**：Operation 被回收后，同一 tick 的优先级计算立即重新选择任务。自动任务 `finish()`（下单成功或失败）、停止请求或异常终止都会使其不再注册，调度器随即按优先级选择其他任务（如检漏 10）。
+
+**检漏并发与整轮进度**：一个检漏 Operation = 订单核对 + 逐目标日期一轮查询。每轮对**全部已配置场地**用 `asyncio.create_task` 同时发起查询、以 `asyncio.as_completed` 按完成顺序处理（不硬编码场地数量）；查询总量由 `utils/http.py` 的 14 次 / 8.7 秒 GET 共享限流约束。`LeakRound` 记录当前日期、场地总数、已完成、查询中、成功与失败，作为 `LeakState.round` 由 `leak_state()` 输出给前端。检漏不使用固定时间暂停：执行权统一由调度器分配。
 
 **精确预约**：本次下单 Operation 内依次准备 VID、等待到 `trigger_at` 后发出唯一一次请求。若到达触发时刻才获得执行机会，记录 `自动模式: 错过触发时刻，本次取消` 并结束，不补单。日志记录计划触发、占用、VID 就绪、实际下单、返回与触发偏差。
 
@@ -218,6 +256,8 @@ async def schedule():
 - `@heroui/react` v3 + Tailwind；`store.ts` 维护单一状态树，`/api/stream` 是唯一实时源，断线自动重连；页面首次加载拉取 `/api/state`。
 - 顶部 `VenueTabs` 只切换页面显示的场馆，选择存在于该浏览器会话中，服务端不保存。
 - 每个组件的请求都显式携带 `venue`；另一个场馆的 SSE 事件只更新后台数据。
+- 场馆预约页（`Reservation.tsx`）的手动预约只有一条交互流程：刷新场地 → 可抢场地（`Availability`）→ 点击具体场地与时段 → `POST /api/reserve` → 注册 `ManualTask`。不提供场地/时段手工表单。
+- 任务中心（`Tasks.tsx`）以全自动为最上方主面板；其下为检漏整轮进度（`并发查询中 done/total` 与场地总数、已完成、查询中、成功、失败）、任务调度面板与目标日期场地空闲概览。任务调度面板渲染 `jobs.scheduler.registered`（名称、ID、实时优先级、状态）、持有执行权与当前 Operation，VID 池单独展示，历史结果（`scheduler.results`）与注册任务分开显示。
 - Vite 将页面构建到 `apps/server/src/server/web_dist`，静态资源随 Server wheel 分发，由 FastAPI 提供。
 
 ## 10. 已知边界
