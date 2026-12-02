@@ -61,9 +61,10 @@ export type RefreshState = {
   running: boolean
 }
 
-/** 检漏整轮进度：逐日期并发查询全部配置场地。 */
+/** 检漏状态：running 为任务是否已注册，scanning 为本轮是否正在查询，其余为本轮进度。 */
 export type LeakState = {
   running: boolean
+  scanning: boolean
   msg: string
   dates: string[]
   /** 当前查询日期；本轮开始前为空。 */
@@ -94,17 +95,6 @@ export type RegisteredTask = {
   /** 实时优先级（调度器实际用于排序的值）。 */
   priority: number
   state: TaskState
-  description: string
-}
-
-/** 任务结束原因：由任务自己给出，前端直接展示，不再自行推断。 */
-export type FinishReason = 'success' | 'failed' | 'skipped' | 'stopped' | 'missed'
-
-/** 已注销任务的结束记录：result 为 Operation 的实际返回值，被跳过时为 null。 */
-export type TaskHistory = {
-  result: unknown
-  error: string | null
-  reason: FinishReason
 }
 
 export type VidStat = {
@@ -119,10 +109,10 @@ export type VidStat = {
 export type Jobs = {
   venues: Record<string, VenueJobs>
   vid: { running: boolean; count: number; stats: VidStat[] }
+  /** tasks 已按优先级降序、同级按注册顺序排好，holder 为正在执行的任务。 */
   scheduler: {
     tasks: RegisteredTask[]
     holder: { id: string; name: string } | null
-    history: Record<string, TaskHistory>
   }
 }
 
@@ -251,7 +241,7 @@ export type SseEvent = {
 export type Topic =
   | 'jobs' | 'log' | 'refresh.result' | 'refresh.reset' | 'config.updated'
   | 'device.updated' | 'system.updated' | 'order.result' | 'order.state'
-  | 'orders.updated' | 'leak.found' | 'leak.scan'
+  | 'orders.updated' | 'leak.found'
 
 export type ConfigPatch = {
   venue?: string

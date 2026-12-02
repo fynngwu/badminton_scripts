@@ -17,8 +17,6 @@ const icon = (paths: string[]) => (props: IconProps) => (
 export const CalendarIcon = icon(['M8 2v4', 'M16 2v4', 'M3 10h18',
   'M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z'])
 
-export const TasksIcon = icon(['M9 11l3 3 8-8', 'M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h9'])
-
 export const OrdersIcon = icon(['M6 2h12l2 5H4l2-5z', 'M4 7v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7',
   'M9 11h6'])
 

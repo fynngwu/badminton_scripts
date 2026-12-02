@@ -36,6 +36,8 @@ class Scheduler:
             if not replace:
                 raise RuntimeError(f"任务已注册: {task.id}")
             self._unregister(old)
+        # 立即算出优先级：快照里新注册的任务不会显示成 0。
+        task.update_priority()
         self.tasks[task.id] = task
         log.info("任务注册: %s", task.id)
         self._changed()
@@ -72,6 +74,9 @@ class Scheduler:
         """当前注册任务、执行中的任务与历史结果；按优先级降序、同级按注册顺序。"""
         tasks = []
         for task in self.tasks.values():
+            # 有任务正在执行时调度协程停在 run() 里，其余任务的优先级只在快照时刷新。
+            if task is not self.current:
+                task.update_priority()
             if task.stop_requested:
                 state = "stopping"
             elif task is self.current:

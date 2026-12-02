@@ -52,7 +52,7 @@ apps/server/src/server/
 │   ├── scheduler.py       Scheduler：50ms 周期调度、优先级选择、执行权切换、任务快照
 │   ├── auto.py            AutoTask：自动预约（计划快照 + 临界阶段 + 精确触发）
 │   ├── watch.py           WatchTask：检漏模式（逐日期并发查询 + 发现即预约）
-│   └── action.py          ActionTask：一次性用户操作（刷新、下单、订单、Token、VID）
+│   ├── action.py          ActionTask：一次性用户操作（刷新、下单、订单、Token、VID）
 ├── setup.py               由完整凭证查询场馆/场地并生成 config.toml（Engine 调用的普通业务模块）
 ├── utils/
 │   ├── http.py            外部 HTTP 客户端、验证码、saveOrder 单次发送、订单接口单次发送、场馆/场地分页查询
@@ -105,7 +105,7 @@ Runtime（state.py）
 | `Court` | `id`、`no`（字符串）、`name`（配置时确定，如 `练习场A场`）、`availability{date: CourtAvailability}` |
 | `BookingRules` | `block`（默认 30 分钟）、`max_minutes`（默认 120）、`grid`、`closed`；`from_query` 从服务端 `getOrderTimeConfigList` 解析，`open_minutes()` 派生运营时段 |
 | `AutoState` / `LeakState` | 每场馆的自动预约阶段与检漏进度；`VenueState` 是二者之和，由 `Runtime.state(venue)` 持有 |
-| `LeakRound` | 检漏整轮查询进度：`date`（当前查询日期）、`total`（本次查询场地总数，来自实际配置）、`done`（已返回）、`ok`、`failed`；查询中数量 = `total - done` |
+| `LeakRound` | 检漏整轮查询进度：`date`（当前查询日期）、`total`（本次查询场地总数，来自实际配置）、`done`（已返回）、`ok`、`failed`；查询中数量 = `total - done`。由 WatchTask 写入 `LeakState.round` 并交给 `scan_courts()` 直接累加，只有这一份进度 |
 | `Order` | 服务端订单：`id`、`target`、`date`、`venue_name`、`court_name`；`matches()` 按场馆 + 日期 + 时段匹配，双方都有 `court_id` 时严格比较 ID，否则回退名称 |
 | `OrderAttempt` | 一次下单的独立快照：`scope`（manual/auto/leak）、`venue`、`target`、`date`、`court_no/name`、`phase`（preparing/sending/unconfirmed/result）、`sent_at`、`returned_at`、`link_id`、`result` |
 | `Operation` | `execute`、`last_called_at`；`__call__(due_at, *args, **kwargs)` 返回实际结果或 `SKIPPED`；开始执行即记录时间戳 |
@@ -119,7 +119,7 @@ Runtime（state.py）
 |---|---|---|
 | GET | `/api/health` | 固定应用标识 `badminton-server` 与运行状态 `ok` |
 | GET | `/api/state` | `engine.snapshot()`：`config`（含 `ready` / `syncing`）、`jobs`、`courts`、`logs`、`leak_found`、`orders`、`order`、`device`、`system` |
-| GET | `/api/stream` | SSE：`snapshot`、`device.updated`、`jobs`、`log`、`config.updated`、`refresh.result/reset/done`、`order.state/settled/result`、`orders.updated`、`leak.found`、`leak.scan`；20s 无事件发 `: ping` |
+| GET | `/api/stream` | SSE：`snapshot`、`device.updated`、`jobs`、`log`、`config.updated`、`refresh.result/reset/done`、`order.state/settled/result`、`orders.updated`、`leak.found`；20s 无事件发 `: ping` |
 | PATCH | `/api/config` | `venue`、`offset_days`、`token`、`slot_start`、`slot_end`、`save_order_at`、`court_no`、`daily_restart` |
 | PUT | `/api/jobs/{name}` | `name ∈ {auto, refresh, leak, vid}`，`venue`、`running`、可选 `date`；旧任务仍在安全退出时 `auto` / `leak` 返回「正在停止，请稍候」而不是启动成功 |
 | POST | `/api/reserve` | `venue`、`court_no`、`start`、`end`、可选 `date` |
@@ -131,18 +131,16 @@ Runtime（state.py）
 | GET | `/api/device` | 与 `/api/state.device` 相同的采集端状态 |
 | WS | `/api/device/ws` | 采集端连接（服务端最多接受一个，第二个以 4409 关闭；网络访问由 Tailscale 控制） |
 
-`venue` 由请求体显式给出，服务端不保存"当前选中场馆"。`snapshot().jobs` 包含按场馆的任务状态、VID 池状态与 `scheduler`；状态变化时以 1s 粒度发布 `jobs` 事件，不逐 tick 推送（`leak.scan` 等事件之后的下一轮会补发一次），任务注册、执行权切换与注销另外立即发布。`scheduler` 由 `Scheduler.snapshot()` 生成：
+`venue` 由请求体显式给出，服务端不保存"当前选中场馆"。`snapshot().jobs` 包含按场馆的任务状态、VID 池状态与 `scheduler`；状态变化时以 1s 粒度发布 `jobs` 事件，不逐 tick 推送（等待期间有其他事件时结束时补发一次），任务注册、执行权切换与注销另外立即发布。`scheduler` 由 `Scheduler.snapshot()` 生成；前端只用 `tasks` 与 `holder`（任务队列），`history` 保留在接口中供诊断：
 
 | 字段 | 含义 |
 |---|---|
-| `tasks[]` | 全部当前注册任务，按 `priority` 降序、相同优先级按注册顺序（稳定排序）：`id`、`name`、`priority`（调度器实际用于排序的实时值）、`state`、`hint`、`description` |
+| `tasks[]` | 全部当前注册任务，按 `priority` 降序、相同优先级按注册顺序（稳定排序）：`id`、`name`、`priority`（调度器实际用于排序的实时值）、`state` |
 | `state` | `executing`（正在执行）、`ready`（已到期，优先级大于 0，按顺序排队）、`waiting`（尚未到期，优先级 0）、`stopping`（已提交停止请求，本次执行结束后注销；优先于其他状态显示） |
 | `holder` | 当前持有执行权的任务 `id` 与 `name`，空闲时为 `null` |
 | `history` | 全部已注销任务的结束记录：`{任务 ID: {result, error, reason}}`，保留最近 50 条；`reason` 由任务自己给出（`success` / `failed` / `skipped` / `stopped` / `missed`），`result` 为 Operation 的实际返回值，被时间戳去重（`skipped`）时为 `null` |
 
-注册、开始执行与注销都会立即发布一次 `jobs` 事件（`Scheduler.on_change` → `Engine.publish_jobs`），短任务因此在面板上仍然可见；1s 粒度的状态发布仍然保留。`state` 完全由任务自身字段与 `current` 派生，不另存副本。
-
-`description` 由各任务的 `Task.describe()` 给出：检漏为整轮进度与目标日期，自动为计划、临界时刻与阶段，ActionTask 为操作对象。
+注册、开始执行与注销都会立即发布一次 `jobs` 事件（`Scheduler.on_change` → `Engine.publish_jobs`），短任务因此在面板上仍然可见；1s 粒度的状态发布仍然保留。`state` 完全由任务自身字段与 `current` 派生，不另存副本。`priority` 在注册时计算一次，`Scheduler.snapshot()` 生成快照前再刷新除 `current` 之外的全部任务，因此有任务在执行时其余任务（新注册的一次性操作、进入临界阶段的自动任务）的优先级仍然实时。
 
 任务 ID：`auto:<venue>`、`watch:<venue>`、`refresh:<venue>:<date>:<序号>`、`reserve:<venue>:<court>:<date>:<start>-<end>`、`orders:<序号>`、`cancel:<序号>`、`token:<序号>`、`vid:start:<序号>`、`vid:stop:<序号>`。`refresh:*`、`reserve:*` 的固定前缀用于判断场馆的运行状态与重复提交。
 
@@ -321,7 +319,7 @@ async def schedule(self):
 - **唯一执行**：`run()` 直接在调度协程里 `await`，不创建独立 worker，也没有执行权交接。业务 Operation 因此始终串行执行。
 - **注册顺序**：`tasks` 是普通 dict，插入顺序即注册顺序；`max()` 取第一个最大值，因此同优先级先注册先执行。
 - **注销**：已完成或已停止的任务在选择前注销；正在执行的那个任务只在本次 `run()` 返回后注销。结束记录（`result` / `error` / `reason`）进入 `history`。
-- **快照发布**：`register()`、`stop()`、开始执行与注销通过 `on_change` 通知 Engine 立即发布一次 `jobs` 事件。
+- **快照发布**：`register()`、`stop()`、开始执行与注销通过 `on_change` 通知 Engine 立即发布一次 `jobs` 事件；`snapshot()` 在生成前刷新除 `current` 外全部任务的优先级，执行期间前端也能看到最新优先级。
 - **不包含任务分支**：Scheduler 只比较数值，不判断 AutoTask / WatchTask / ActionTask。
 
 ### 6.4 AutoTask（精确预约）
@@ -368,7 +366,8 @@ async def _run(self):
 ```
 
 - 目标日期：最近三天内（20 点后多看一天）的周二与周四，已有有效预约的日期跳过；每块场地取 18:00–20:00 起算、尚未开始的第一个两小时时段。
-- 一轮 = 订单核对 + 逐目标日期并发查询；`LeakRound` 记录当前日期、场地总数、已完成、成功与失败，由 Operation 以 `leak.scan` 事件推送。
+- 一轮 = 订单核对 + 逐目标日期并发查询；`LeakRound` 记录当前日期、场地总数、已完成、成功与失败，任务与 `scan_courts()` 共享同一个对象，进度随 `jobs` 快照发布。
+- **状态语义**：`running` 为任务是否已注册；`scanning` 为本轮查询（含订单核对）是否进行中；`round` 为当前日期的实际查询进度。
 - **查询被去重或失败**：本轮没有可用结果，直接等待下一轮（`SKIPPED` 不派生额外状态）。
 - **发现即预约**：找到目标后立即下单；预约成功即结束任务（`success`），失败则记录结果并等待下一轮。剩余查询协程在该轮结束时取消并回收。
 - **非抢占**：一轮执行结束才返回调度器；自动任务进入临界阶段（优先级 50）时，检漏的下一轮自然排在它之后。
@@ -424,11 +423,12 @@ class ActionTask(Task):
 ## 9. 前端（`web/src`）
 
 - `@heroui/react` v3 + Tailwind；`store.ts` 维护单一状态树，`/api/stream` 是唯一实时源，断线自动重连；页面首次加载拉取 `/api/state`。
-- 顶部 `VenueTabs` 只切换页面显示的场馆，选择存在于该浏览器会话中，服务端不保存。
+- 顶部场馆选择器只切换页面显示的场馆，选择存在于该浏览器会话中，服务端不保存。
+- 导航为「场馆预约 / 订单管理 / 系统设置」三页；全局右侧 `TaskQueue.tsx` 以 240px 窄栏展示 `jobs.scheduler.tasks`（名称与实时优先级），`holder` 对应的任务高亮，无任务时显示「暂无任务」；该栏 `xl` 以下隐藏。
 - 每个组件的请求都显式携带 `venue`；另一个场馆的 SSE 事件只更新后台数据。
 - 场馆预约页（`Reservation.tsx`）的手动预约只有一条交互流程：刷新场地 → 可抢场地（`Availability`）→ 点击具体场地与时段 → `POST /api/reserve` → 注册 `ActionTask(ops.reserve)`。不提供场地/时段手工表单，也没有独立的手动模式面板。
-- 任务中心（`Tasks.tsx`）以全自动为最上方主面板；其下为检漏模式（整轮进度 `并发查询中 done/total` 与场地总数、已完成、查询中、成功、失败）、任务调度面板与目标日期场地空闲概览。所有场馆共用同一个 `jobs.scheduler`；任务调度面板直接按快照顺序展示全部注册任务（名称、ID、实时优先级、目标详情与状态：执行中 / 排队中 / 等待到期 / 停止中）、当前任务、历史结果，不自行重新排序。VID 池单独展示，启动/停止作为一次性操作参与调度。
-- 历史记录直接展示后端给出的结束原因（成功 / 失败 / 已跳过 / 已停止 / 错过计划时刻），再附错误、消息、订单号与下单时间；`skipped` 显示为「操作已跳过」，不推断为成功。
+- 场馆预约页从上到下为：自动预约（`AutoPanel.tsx`）、检漏模式（`WatchPanel.tsx`，仅 `supports_leak` 场馆）、日期与场地刷新、可抢场地与占用情况。检漏状态由 `running` / `scanning` / `round` 派生：未启动、等待下一轮、正在查询 `done/total`、正在预约、预约成功。
+- VID 池状态与启停位于系统设置的「采集端连接」面板，启动/停止作为一次性操作参与调度。
 - 全自动与检漏按钮按调度快照中的 `state === 'stopping'` 显示「停止中」并禁止重复启动；服务端在旧任务安全注销前返回「正在停止，请稍候」，不会回报启动成功。
 - Vite 将页面构建到 `apps/server/src/server/web_dist`，静态资源随 Server wheel 分发，由 FastAPI 提供。
 

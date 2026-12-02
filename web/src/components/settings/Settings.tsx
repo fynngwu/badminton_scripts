@@ -1,8 +1,9 @@
 import { useState } from 'react'
 import { Alert, Button, Input, Label, TextField } from '@heroui/react'
 import { api, errorText } from '../../api'
-import type { Config, DeviceState, SystemState } from '../../api'
+import type { Config, DeviceState, Jobs, SystemState } from '../../api'
 import type { App } from '../../state'
+import { vid } from '../../state'
 import { useThemePreference } from '../theme'
 import type { Theme } from '../theme'
 import { BusyButton, Chip, Dot, Panel, useAction } from '../ui'
@@ -93,6 +94,8 @@ export function Settings({ app, notify, onReload }: {
           </p>
         )}
         {device?.issued_at && <p className="text-xs text-muted">凭证签发：{device.issued_at}</p>}
+        <VidStatus vid={app.jobs.vid} busy={busy === 'vid'}
+          onToggle={() => void run('vid', () => vid(!app.jobs.vid.running))} />
       </Panel>
 
       <Panel
@@ -119,6 +122,31 @@ export function Settings({ app, notify, onReload }: {
         </p>
       </Panel>
     </>
+  )
+}
+
+/** 验证码池：独立运行，启动/停止作为一次性操作参与调度。 */
+function VidStatus({ vid: pool, busy, onToggle }: {
+  vid: Jobs['vid']
+  busy: boolean
+  onToggle: () => void
+}) {
+  const last = pool.stats.at(-1)
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-separator pt-3">
+      <span className="text-xs font-medium">VID 池</span>
+      <Chip tone={pool.running ? 'success' : 'default'}>{pool.running ? '运行中' : '未运行'}</Chip>
+      <span className="text-xs text-muted">队列 <b className="font-semibold text-foreground tabular-nums">{pool.count}</b></span>
+      <span className="text-xs text-muted">
+        最近 solve <b className="font-semibold text-foreground tabular-nums">
+          {last ? (last.ok ? `${Math.round(last.total_ms || 0)}ms` : '失败') : '-'}
+        </b>
+      </span>
+      <BusyButton size="sm" variant={pool.running ? 'danger' : 'secondary'}
+        busy={busy} onPress={onToggle}>
+        {pool.running ? '停止 VID' : '启动 VID'}
+      </BusyButton>
+    </div>
   )
 }
 

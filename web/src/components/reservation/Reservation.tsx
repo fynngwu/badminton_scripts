@@ -3,15 +3,18 @@ import type { App } from '../../state'
 import type { VenueView } from '../../state'
 import { Chip, Dot, Panel, SetupGuide, ToggleButton, useAction } from '../ui'
 import { Availability, Occupancy } from './Availability'
+import { AutoPanel } from './AutoPanel'
 import { DatePicker } from './DatePicker'
+import { WatchPanel } from './WatchPanel'
 
-/** 场馆预约：场馆 / 日期切换、场地刷新、可抢场地（点击即手动预约）与占用情况。 */
+/** 场馆预约：自动预约、检漏模式、日期与场地刷新、可抢场地（点击即手动预约）与占用情况。 */
 export function Reservation({ app, venue, notify, onOpenSettings }: {
   app: App
   venue: VenueView
   notify: (kind: 'ok' | 'warn' | 'err', text: string) => void
   onOpenSettings: () => void
 }) {
+  // 顶部两个面板各自持有操作忙碌状态，这里只负责日期切换与场地刷新。
   const { busy, run } = useAction(notify)
   const { config, venue: gym, date, jobs, results } = venue
   const refresh = jobs?.refresh || { running: false }
@@ -36,6 +39,9 @@ export function Reservation({ app, venue, notify, onOpenSettings }: {
           </Alert.Content>
         </Alert>
       )}
+
+      <AutoPanel venue={venue} notify={notify} />
+      {gym.supports_leak && <WatchPanel venue={venue} notify={notify} />}
 
       <Panel contentClassName="flex flex-col gap-3">
         <div className="flex flex-wrap items-center gap-3">

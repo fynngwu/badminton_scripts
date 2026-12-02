@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 
 from server.structures.common import ReservationTarget
+from server.structures.job import LeakRound
 from server.structures.order import Order, OrderAttempt
 from server.structures.state import Runtime
 from server.structures.venue import Court
@@ -239,16 +240,16 @@ class Operations:
             "msg": "" if refreshed == len(courts)
             else f"刷新 {refreshed}/{len(courts)} 块场地成功"})
 
-    async def _scan_courts(self, venue: str, date: str) -> dict:
+    async def _scan_courts(self, venue: str, date: str, round_: LeakRound) -> dict:
         """并发查询一个日期的全部场地，按完成顺序处理，首个可约场地即为答案。
 
-            其余查询在得到答案后取消并回收。
+            进度直接写进调用方的 LeakRound；其余查询在得到答案后取消并回收。
         """
         gym = self.runtime.venue(venue)
         courts = list(gym.courts.values())
-        progress = {"total": len(courts), "done": 0, "ok": 0, "failed": 0}
+        round_.total = len(courts)
         if not courts:
-            return {"target": None, "found": None, "progress": None}
+            return {"target": None, "found": None}
 
         async def query(court: Court) -> tuple[float, dict]:
             return time.monotonic(), await self._query_court(venue, court, date)
@@ -261,28 +262,26 @@ class Operations:
                 pending -= done
                 for _, result in sorted((task.result() for task in done),
                                         key=lambda item: item[0]):
-                    progress["done"] += 1
+                    round_.done += 1
                     if not result.get("ok"):
-                        progress["failed"] += 1
+                        round_.failed += 1
                         log.warning("%s 检漏 %s 查询失败：%s", gym.label, date,
                                     result.get("error"))
-                        await self.runtime.bus.publish("leak.scan", progress)
                         continue
-                    progress["ok"] += 1
+                    round_.ok += 1
                     court = gym.court(result["court_no"])
                     court.update(date, result["avail"], result["blocks"])
                     if result.get("rules"):
                         gym.rules = result["rules"]
                     await self._publish_refresh(venue, court, date)
-                    await self.runtime.bus.publish("leak.scan", progress)
                     target = self._leak_target(venue, court, date)
                     if target is not None:
-                        return {"target": target, "progress": progress,
+                        return {"target": target,
                                 "found": {"found_at": format_stamp(), "venue": venue,
                                           "court": court.no, "name": court.name,
                                           "date": date,
                                           "start": target.start, "end": target.end}}
-            return {"target": None, "found": None, "progress": progress}
+            return {"target": None, "found": None}
         finally:
             for task in pending:
                 task.cancel()

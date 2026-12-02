@@ -383,6 +383,7 @@ class Engine:
         if self.runtime.venue(venue).supports_leak:
             jobs["leak"] = {
                 "running": self.runtime.scheduler.registered(f"watch:{venue}"),
+                "scanning": state.leak.scanning,
                 "msg": state.leak.msg, "dates": leak_dates(),
                 **self._round_json(state.leak.round),
             }
@@ -760,7 +761,7 @@ class Engine:
             for entry in get_logs(last_log):
                 last_log = entry["seq"]
                 await self.runtime.bus.publish("log", entry)
-            # 等待期间有事件（如检漏进度）时，结束时补发一次最新状态。
+            # 等待期间有其他事件（如日志）时，结束时补发一次最新状态。
             published = self.runtime.bus.seq
             await asyncio.sleep(1)
             if self.runtime.bus.seq > published:

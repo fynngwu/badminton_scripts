@@ -1,4 +1,8 @@
-"""WatchTask：持续检漏，一轮是订单核对 + 逐目标日期并发查询全部场地。"""
+"""WatchTask：持续检漏，一轮是订单核对 + 逐目标日期并发查询全部场地。
+
+    scanning 表示本轮查询是否进行中，round 是本轮的实际进度；两者都在 state 上，
+    由 Engine 随 jobs 快照发布。
+"""
 from __future__ import annotations
 
 import logging
@@ -65,14 +69,14 @@ class WatchTask(Task):
                 self.plan_next_scan()
                 return
             for date in self.target_dates():
+                # 用同一个进度对象：查询过程中就写进状态，随 jobs 事件发布。
                 self.state.round = LeakRound(date=date)
-                result = await self.ops.scan_courts(time.time(), self.venue, date)
+                result = await self.ops.scan_courts(time.time(), self.venue, date,
+                                                    self.state.round)
                 if result is SKIPPED:
                     self.state.msg = "本轮查询已跳过"
                     self.plan_next_scan()
                     return
-                if result["progress"] is not None:
-                    self.state.round = LeakRound(date=date, **result["progress"])
                 if result["found"] is not None:
                     await self._reserve(result["target"], result["found"])
                     return

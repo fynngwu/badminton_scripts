@@ -7,6 +7,13 @@ const VIEW_KEY = 'court-view-venue'
 
 const JOB_LABEL: Record<string, string> = { auto: '全自动', refresh: '场地刷新', leak: '检漏模式' }
 
+/** VID 池属于设备而非场馆：启停作为一次性操作参与调度，由设备管理调用。 */
+export async function vid(running: boolean) {
+  const result = await api.job('vid', { running })
+  if (!result.ok) throw new Error(result.msg || '操作失败')
+  return result.started ? 'VID 已启动' : 'VID 已停止'
+}
+
 /** 页面当前显示的场馆；选择只保存在本浏览器会话，服务端不保存。 */
 export function useVenueView(app: App) {
   const [current, setCurrent] = useState(() => sessionStorage.getItem(VIEW_KEY) || '')
@@ -32,6 +39,11 @@ export function useVenueView(app: App) {
     .filter((result) => result.venue === current && result.date === date)
     .sort((a, b) => courtSort(a.court, b.court)),
   [app.courts, current, date])
+
+  /** 已提交停止请求、仍在安全退出的任务：按钮显示停止中。 */
+  const stopping = useMemo(() => app.jobs.scheduler.tasks
+    .filter((task) => task.state === 'stopping')
+    .map((task) => task.id), [app.jobs])
 
   /** 其他场馆仍在运行的任务，用于在切换场馆时提醒。 */
   const background = useMemo(() => {
@@ -72,11 +84,7 @@ export function useVenueView(app: App) {
   const savePlan = (draft: Record<string, unknown>) => patch({ venue: current, ...draft })
 
   const job = async (name: string, running: boolean) => {
-    if (name === 'vid') {
-      const result = await api.job(name, { running })
-      if (!result.ok) throw new Error(result.msg || '操作失败')
-      return result.started ? 'VID 已启动' : 'VID 已停止'
-    }
+    if (name === 'vid') return vid(running)
     const result = await api.job(name, { venue: current, running, ...(name === 'refresh' ? { date } : {}) })
     if (!result.ok) throw new Error(result.msg || '操作失败')
     return `${JOB_LABEL[name] || name} 已${running ? '启动' : '停止'}`
@@ -93,7 +101,7 @@ export function useVenueView(app: App) {
 
   return {
     current, venue, date, jobs: venue ? app.jobs.venues[current] : undefined,
-    results, background, config,
+    results, stopping, leakFound: app.leakFound[current], background, config,
     select, patch, changeOffset, shiftOffset, savePlan, job, reserve,
   }
 }

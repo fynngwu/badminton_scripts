@@ -6,24 +6,22 @@ import type { Config } from '../api'
 import { useThemePreference } from './theme'
 import {
   CalendarIcon, MenuIcon, MoonIcon, OrdersIcon, SettingsIcon, SidebarIcon, SunIcon,
-  TasksIcon,
 } from './icons'
 import { Dot } from './ui'
 
-export type Page = 'reservation' | 'tasks' | 'orders' | 'settings'
+export type Page = 'reservation' | 'orders' | 'settings'
 type Icon = (props: { className?: string }) => JSX.Element
 
 export const PAGES: Array<{ id: Page; label: string; icon: Icon }> = [
   { id: 'reservation', label: '场馆预约', icon: CalendarIcon },
-  { id: 'tasks', label: '任务中心', icon: TasksIcon },
   { id: 'orders', label: '订单管理', icon: OrdersIcon },
   { id: 'settings', label: '系统设置', icon: SettingsIcon },
 ]
 
 const COLLAPSE_KEY = 'court-sidebar'
 
-/** 外壳：可折叠左侧导航 + 顶栏（页面标题、场馆、连接状态、明暗切换）+ 页面内容。 */
-export function Layout({ page, onNavigate, config, connected, current, onVenueChange, children }: {
+/** 外壳：可折叠左侧导航 + 顶栏（页面标题、场馆、连接状态、明暗切换）+ 页面内容 + 右侧任务队列。 */
+export function Layout({ page, onNavigate, config, connected, current, onVenueChange, queue, children }: {
   page: Page
   onNavigate: (page: Page) => void
   config: Config | null
@@ -31,6 +29,8 @@ export function Layout({ page, onNavigate, config, connected, current, onVenueCh
   /** 当前显示的场馆；场馆选择器只出现在会用到的页面。 */
   current: string
   onVenueChange: (venue: string) => void
+  /** 全局任务队列：所有页面共用，宽度不足时隐藏。 */
+  queue?: ReactNode
   children: ReactNode
 }) {
   const isDesktop = useMediaQuery('(min-width: 1024px)')
@@ -77,7 +77,7 @@ export function Layout({ page, onNavigate, config, connected, current, onVenueCh
             <Tooltip.Content>{collapsed ? '展开侧边栏' : '收起侧边栏'}</Tooltip.Content>
           </Tooltip>
           <h1 className="truncate text-base font-semibold sm:text-lg">{title}</h1>
-          {(page === 'reservation' || page === 'tasks') && config?.ready && (
+          {page === 'reservation' && config?.ready && (
             <VenueSelect config={config} current={current} onChange={onVenueChange} />
           )}
           <div className="ml-auto flex items-center gap-2">
@@ -89,6 +89,8 @@ export function Layout({ page, onNavigate, config, connected, current, onVenueCh
           {children}
         </main>
       </div>
+
+      {queue}
     </div>
   )
 }
