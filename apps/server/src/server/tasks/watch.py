@@ -50,6 +50,8 @@ class WatchTask(Task):
 
     def plan_next_scan(self) -> None:
         self.next_scan_at = time.time() + SCAN_INTERVAL
+        # 计划时刻写进 state，前端据此显示本轮等待剩余时间。
+        self.state.next_scan_at = self.next_scan_at
         self.state.msg = f"等待下一轮（{SCAN_INTERVAL:.0f}s）"
 
     def target_dates(self) -> list[str]:

@@ -28,7 +28,7 @@ from server.structures.settings import DeviceConfig
 from server.structures.state import Runtime
 from server.tasks.action import ActionTask
 from server.tasks.auto import AutoTask
-from server.tasks.watch import WatchTask, leak_dates
+from server.tasks.watch import SCAN_INTERVAL, WatchTask, leak_dates
 from server.utils.http import close_cffi_session, get_vid_once
 from server.utils.timefmt import hm_minutes
 
@@ -385,14 +385,32 @@ class Engine:
                 "running": self.runtime.scheduler.registered(f"watch:{venue}"),
                 "scanning": state.leak.scanning,
                 "msg": state.leak.msg, "dates": leak_dates(),
+                # 等待间隔与剩余秒数由本任务的计划时刻算出，前端不重复计时。
+                "interval": SCAN_INTERVAL,
+                "next_in": max(0, round(state.leak.next_scan_at - time.time()))
+                if state.leak.next_scan_at else 0,
                 **self._round_json(state.leak.round),
             }
         return jobs
 
     def _auto_state(self, venue: str) -> dict:
         state = self.runtime.state(venue).auto
-        return {"running": self.runtime.scheduler.registered(f"auto:{venue}"),
-                "phase": state.phase, "msg": state.msg, "applied": state.applied}
+        plan = state.plan
+        return {
+            "running": self.runtime.scheduler.registered(f"auto:{venue}"),
+            "phase": state.phase, "msg": state.msg, "applied": state.applied,
+            # 计划是 AutoTask 启动时冻结的快照：任务结束、配置热更新后都保持不变。
+            "plan": {
+                "venue": plan.venue,
+                "venue_name": plan.venue_name,
+                "date": plan.date,
+                "court_no": plan.court_no,
+                "court_name": plan.court_name,
+                "start": plan.target.start,
+                "end": plan.target.end,
+                "trigger_at": plan.trigger_at,
+            } if plan else None,
+        }
 
     def _refresh_state(self, venue: str) -> dict:
         return {"running": any(task.id.startswith(f"refresh:{venue}:")

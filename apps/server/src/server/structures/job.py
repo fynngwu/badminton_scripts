@@ -46,6 +46,8 @@ class LeakRound:
 class LeakState:
     msg: str = "未启动"
     scanning: bool = False
+    # 下一轮查询的计划时刻（epoch 秒），0 表示立即到期或未计划。
+    next_scan_at: float = 0.0
     found: dict | None = None
     round: LeakRound = field(default_factory=LeakRound)
 
