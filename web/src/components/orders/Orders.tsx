@@ -1,6 +1,6 @@
-import { Table } from '@heroui/react'
+import { Switch, Table } from '@heroui/react'
 import { api, errorText } from '../../api'
-import type { Config, Order } from '../../api'
+import type { Config, Order, RegisteredTask } from '../../api'
 import type { App } from '../../state'
 import { BusyButton, Chip, Dot, Empty, Panel, SetupGuide, useAction, useConfirm } from '../ui'
 
@@ -38,6 +38,18 @@ export function Orders({ app, notify, onOpenSettings }: {
       }
     }),
   })
+
+  // 自动退订开关的状态直接由调度器快照派生，不另存前端状态。
+  const autoCancelTask = (order: Order): RegisteredTask | undefined =>
+    app.jobs.scheduler.tasks.find((task) => task.id === `auto_cancel:${order.id}`)
+
+  const toggleAutoCancel = (order: Order, running: boolean) =>
+    run(`auto:${order.id}`, async () => {
+      const result = await api.autoCancel(order.id, running)
+      return result.ok
+        ? { kind: 'ok' as const, msg: result.msg || (running ? '已开启自动退订' : '已关闭自动退订') }
+        : { kind: 'warn' as const, msg: result.msg || '操作失败' }
+    })
 
   const venueName = (id: string) =>
     Object.values(config?.venues || {}).find((venue) => venue.id === id)?.name || id
@@ -82,6 +94,7 @@ export function Orders({ app, notify, onOpenSettings }: {
                   <Table.Column>场馆</Table.Column>
                   <Table.Column>场地</Table.Column>
                   <Table.Column>时段</Table.Column>
+                  <Table.Column>开场前 15 分钟自动退订</Table.Column>
                   <Table.Column className="text-right">操作</Table.Column>
                 </Table.Header>
                 <Table.Body>
@@ -91,6 +104,11 @@ export function Orders({ app, notify, onOpenSettings }: {
                       <Table.Cell>{order.gym || venueName(order.gym_id)}</Table.Cell>
                       <Table.Cell>{order.court}</Table.Cell>
                       <Table.Cell className="whitespace-nowrap font-mono text-xs">{order.start}-{order.end}</Table.Cell>
+                      <Table.Cell>
+                        <AutoCancelCell task={autoCancelTask(order)} disabled={busy !== null}
+                          busy={busy === `auto:${order.id}`}
+                          onChange={(running) => void toggleAutoCancel(order, running)} />
+                      </Table.Cell>
                       <Table.Cell className="text-right">
                         <BusyButton size="sm" variant="danger-soft" busy={busy === `cancel:${order.id}`}
                           onPress={() => cancel(order)}>
@@ -107,5 +125,32 @@ export function Orders({ app, notify, onOpenSettings }: {
       </Panel>
       {confirmEl}
     </>
+  )
+}
+
+/** 自动退订开关：计划时间来自后端注册的定时任务，浏览器不参与计时。 */
+function AutoCancelCell({ task, busy, disabled, onChange }: {
+  task: RegisteredTask | undefined
+  busy: boolean
+  disabled: boolean
+  onChange: (running: boolean) => void
+}) {
+  const planned = task?.run_at
+    ? new Date(task.run_at * 1000).toLocaleString('zh-CN', {
+      month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+    })
+    : ''
+  return (
+    <div className="flex flex-col gap-1">
+      <Switch isSelected={!!task} isDisabled={disabled} onChange={onChange}
+        aria-label="开场前 15 分钟自动退订">
+        <Switch.Content>
+          <Switch.Control><Switch.Thumb /></Switch.Control>
+          <span className="text-xs">{task ? '已开启' : '未开启'}</span>
+        </Switch.Content>
+      </Switch>
+      {busy && <span className="text-xs text-muted">处理中…</span>}
+      {planned && !busy && <span className="text-xs text-muted">计划退订：{planned}</span>}
+    </div>
   )
 }
