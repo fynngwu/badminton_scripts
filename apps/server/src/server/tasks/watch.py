@@ -15,7 +15,6 @@ from server.structures.common import ReservationTarget
 from server.structures.config import WatchConfig
 from server.structures.job import LeakRound
 from server.structures.state import Runtime
-from server.structures.venue import Court
 from server.tasks.task import FINISH_SUCCESS, Task
 
 log = logging.getLogger("court")
@@ -32,8 +31,6 @@ class WatchTask(Task):
         self.runtime = runtime
         self.venue = venue
         self.config = config
-        gym = runtime.venue(venue)
-        self.courts: tuple[Court, ...] = tuple(gym.courts[no] for no in config.courts)
         self.state = runtime.state(venue).leak
         self.next_scan_at = time.time()
 
@@ -54,7 +51,7 @@ class WatchTask(Task):
         booked = self.ops.booked_dates_in(self.venue)
         return [
             date.isoformat()
-            for i in range(2 if now.hour >= 20 else 1)
+            for i in range(3 if now.hour >= 20 else 2)
             if (date := now.date() + timedelta(days=i)).weekday() in self.config.weekdays
             and date.isoformat() not in booked
         ]
@@ -63,7 +60,7 @@ class WatchTask(Task):
         """该日期尚未开始的候选时段；规则与场馆当前 BookingRules 一致。"""
         gym = self.runtime.venue(self.venue)
         now = datetime.now()
-        return [(start, end) for start, end in self.config.slots(gym, gym.booking_rules())
+        return [(start, end) for start, end in self.config.slots(gym)
                 if datetime.fromisoformat(f"{date}T{start}") > now]
 
     async def _run(self) -> None:
@@ -77,13 +74,15 @@ class WatchTask(Task):
                     "操作已跳过" if orders is SKIPPED else str(orders.get("msg")))
                 self.plan_next_scan()
                 return
+            gym = self.runtime.venue(self.venue)
+            courts = tuple(gym.courts[no] for no in self.config.courts if no in gym.courts)
             for date in self.target_dates():
                 slots = self.target_slots(date)
                 if not slots:
                     continue
                 self.state.round = LeakRound(date=date)
                 result = await self.ops.scan_courts(
-                    time.time(), self.venue, date, self.courts, slots, self.state.round)
+                    time.time(), self.venue, date, courts, slots, self.state.round)
                 if result is SKIPPED:
                     self.state.msg = "本轮查询已跳过"
                     self.plan_next_scan()

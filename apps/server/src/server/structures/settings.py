@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -83,7 +84,7 @@ def parse_watch(block: dict, key: str, courts: dict[str, Court]) -> WatchConfig:
     where = f"[venues.{key}.watch]"
     try:
         weekdays = tuple(sorted({int(day) for day in raw.get("weekdays", (1, 3))}))
-        selected = tuple(str(no) for no in raw.get("courts", courts))
+        selected = tuple(dict.fromkeys(str(no) for no in raw.get("courts", courts)))
         duration = int(raw.get("duration", 120))
         interval = float(raw.get("interval", WATCH_MIN_INTERVAL))
     except (TypeError, ValueError):
@@ -101,7 +102,7 @@ def parse_watch(block: dict, key: str, courts: dict[str, Court]) -> WatchConfig:
         problems.append(f"{where} start / end 需要是 HH:MM 且 start <= end")
     if duration <= 0:
         problems.append(f"{where} duration 需要是正整数分钟")
-    if interval < WATCH_MIN_INTERVAL:
+    if not math.isfinite(interval) or interval < WATCH_MIN_INTERVAL:
         problems.append(f"{where} interval 不能小于 {WATCH_MIN_INTERVAL:g} 秒")
     if problems:
         raise ValueError("；".join(problems))
@@ -188,7 +189,7 @@ def parse_config(data: dict) -> tuple[Config, dict[str, Venue]]:
         customer_id=str(user_raw.get("customer_id") or ""),
         name=str(user_raw.get("name") or ""),
         tel=str(user_raw.get("tel") or "")),
-        auto_cancel={str(order_id): float(at) for order_id, at in raw_cancel.items()})
+        auto_cancel={str(order_id): int(at) for order_id, at in raw_cancel.items()})
     venues: dict[str, Venue] = {}
     for key, block in venues_raw.items():
         if key not in VENUE_CATEGORIES:
@@ -308,6 +309,14 @@ def replace_config_file(path: Path, text: str, previous, *,
         tmp.unlink(missing_ok=True)
 
 
+def render_table(header: str, values: dict) -> list[str]:
+    if not values:
+        return []
+    return [f"[{header}]"] + [f"{json.dumps(str(key), ensure_ascii=False)} = "
+                             f"{json.dumps(value, ensure_ascii=False)}"
+                             for key, value in values.items()]
+
+
 @dataclass
 class ConfigWrite:
     """One read-modify-write change to a config.toml table."""
@@ -319,17 +328,12 @@ class ConfigWrite:
     def apply(self, lines: list[str]) -> list[str]:
         if isinstance(self.value, dict):
             return self._apply_table(lines)
-        if self.value is None:
-            return self._remove(lines)
         if isinstance(self.value, bool):
             rendered = f"{self.key} = {'true' if self.value else 'false'}"
         elif isinstance(self.value, int):
             rendered = f"{self.key} = {self.value}"
         else:
             rendered = f"{self.key} = {_quote(self.value)}"
-        if self.section == AUTO_CANCEL_SECTION:
-            # 订单 ID 一律加引号：纯数字键会被 TOML 解析成整数键。
-            rendered = f"{json.dumps(self.key)} = {float(self.value):g}"
         try:
             start, end = _section_bounds(lines, self.section)
         except RuntimeError:
@@ -345,33 +349,19 @@ class ConfigWrite:
         lines.insert(pos, rendered)
         return lines
 
-    def _remove(self, lines: list[str]) -> list[str]:
-        """删除表内一行：用于撤销已完成或用户关闭的计划。"""
-        try:
-            start, end = _section_bounds(lines, self.section)
-        except RuntimeError:
-            return lines
-        key = re.escape(self.key)
-        # auto_cancel 的键写成带引号的字符串键，匹配时要同时接受裸键与引号键。
-        pattern = re.compile(rf'^\s*(?:{key}|"{key}")\s*=')
-        body = [line for line in lines[start:end] if not pattern.match(line)]
-        if not any(line.strip() and not line.lstrip().startswith("#") for line in body):
-            # 最后一个键被删除时整张表一并移除（含表头与前后空行），不留下空节。
-            head = start - 1
-            while head > 0 and not lines[head - 1].strip():
-                head -= 1
-            return lines[:head] + lines[end:]
-        return lines[:start] + body + lines[end:]
-
     def _apply_table(self, lines: list[str]) -> list[str]:
-        """整段替换 [section.key] 子表：已存在则整体重写，否则追加到文件末尾。"""
-        header = f"{self.section}.{self.key}"
-        rendered = [f"[{header}]"] + [f"{name} = {json.dumps(value, ensure_ascii=False)}"
-                                      for name, value in self.value.items()]
+        header = f"{self.section}.{self.key}" if self.key else self.section
+        rendered = render_table(header, self.value)
         try:
             start, end = _section_bounds(lines, header)
         except RuntimeError:
-            return lines + ["", *rendered]
+            if self.key:
+                # Replace the legacy scalar watch value before creating its subtable.
+                start, end = _section_bounds(lines, self.section)
+                key = re.escape(self.key)
+                lines = lines[:start] + [line for line in lines[start:end]
+                    if not re.match(rf'^\s*(?:{key}|"{key}")\s*=', line)] + lines[end:]
+            return lines + ["", *rendered] if rendered else lines
         return lines[:start - 1] + rendered + lines[end:]
 
 

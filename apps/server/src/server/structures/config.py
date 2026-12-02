@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from server.structures.common import ReservationTarget
-from server.structures.venue import BookingRules, Venue
+from server.structures.venue import Venue
 from server.utils.timefmt import hhmm, hm_minutes
 
 # 查询接口共用 14 次 / 8.7 秒的预算：检漏每轮最少需要这么久，再快也会被限流排队。
@@ -40,11 +40,11 @@ class WatchConfig:
     duration: int = 120
     interval: float = WATCH_MIN_INTERVAL
 
-    def slots(self, gym: Venue, rules: BookingRules) -> list[tuple[str, str]]:
-        """在 [start, end] 内可开始的候选时段；每个时段都满足场馆预约规则。"""
+    def slots(self, gym: Venue) -> list[tuple[str, str]]:
+        """在 [start, end] 内生成符合场馆规则的候选时段。"""
         begin, finish = hm_minutes(self.start), hm_minutes(self.end)
         out = []
-        for minute in range(begin, finish + 1, rules.block):
+        for minute in range(begin, finish + 1, gym.booking_rules().block):
             slot = (hhmm(minute), hhmm(minute + self.duration))
             if gym.validate_slot(*slot) is None:
                 out.append(slot)
@@ -60,7 +60,7 @@ class Config:
     watch_configs: dict[str, WatchConfig] = field(default_factory=dict)
     offset_days: dict[str, int] = field(default_factory=dict)
     # 订单 ID → 计划退订的绝对 Unix 时间戳；只用于重启恢复，运行状态由 Scheduler 派生。
-    auto_cancel: dict[str, float] = field(default_factory=dict)
+    auto_cancel: dict[str, int] = field(default_factory=dict)
 
     def auto(self, key: str) -> AutoConfig:
         try:

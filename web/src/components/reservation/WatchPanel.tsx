@@ -1,9 +1,9 @@
-import { useMemo, useState } from 'react'
+import { useState } from 'react'
 import type { LeakRecord, LeakState, WatchConfig } from '../../api'
 import type { VenueView } from '../../state'
 import { courtSort, startOptions } from '../../lib'
 import { BusyButton, Chip, Dot, Panel, useAction } from '../ui'
-import { stoppingTask } from './AutoPanel'
+import { stoppingTask, TimeSelect } from './AutoPanel'
 
 const IN_PROGRESS = /正在(自动)?预约/
 
@@ -80,6 +80,7 @@ export function WatchPanel({ venue, notify }: {
         ? <RunningWatch venue={venue} leak={leak} />
         : <WatchEditor key={venue.current} venue={venue} busy={busy === 'leak'}
             stopping={stopping} onLaunch={launch} />}
+      <LeakFound found={venue.leakFound} />
     </Panel>
   )
 }
@@ -186,7 +187,6 @@ function RunningWatch({ venue, leak }: { venue: VenueView; leak: LeakState }) {
           <span className="text-muted">失败 <b className={`font-semibold tabular-nums ${leak.failed ? 'text-danger' : 'text-foreground'}`}>{leak.failed}</b></span>
         </div>
       )}
-      <LeakFound found={found} />
     </>
   )
 }
@@ -221,24 +221,6 @@ function Field({ label, extra, children }: {
       </div>
       <div className="flex flex-wrap gap-1.5">{children}</div>
     </div>
-  )
-}
-
-function TimeSelect({ label, value, options, onChange }: {
-  label: string
-  value: string
-  options: string[]
-  onChange: (value: string) => void
-}) {
-  const choices = useMemo(() => (options.includes(value) ? options : [value, ...options]), [options, value])
-  return (
-    <label className="flex flex-col gap-1 text-xs text-muted">
-      {label}
-      <select className="h-8 rounded-field border border-separator bg-field px-2 text-sm text-foreground"
-        value={value} onChange={(event) => onChange(event.target.value)}>
-        {choices.map((option) => <option key={option} value={option}>{option}</option>)}
-      </select>
-    </label>
   )
 }
 

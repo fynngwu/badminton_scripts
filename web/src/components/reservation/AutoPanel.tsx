@@ -205,7 +205,7 @@ function AutoResults({ auto }: { auto: AutoState }) {
   )
 }
 
-function TimeSelect({ label, value, options, onChange }: {
+export function TimeSelect({ label, value, options, onChange }: {
   label: string
   value: string
   options: string[]
