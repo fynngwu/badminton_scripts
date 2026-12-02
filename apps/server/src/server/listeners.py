@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import logging
 import socket
+import threading
+import webbrowser
 from contextlib import ExitStack
 
 import uvicorn
@@ -28,9 +30,25 @@ def _listener(host: str, port: int) -> socket.socket:
     return listener
 
 
-def run(app: ASGIApp, host: str = LOOPBACK, port: int = 8000) -> None:
+class _BrowserServer(uvicorn.Server):
+    async def startup(self, sockets=None):
+        await super().startup(sockets=sockets)
+        if self.started and not self.should_exit:
+            host = self.config.host
+            if host == "0.0.0.0":
+                host = LOOPBACK
+            url = f"http://{host}:{self.config.port}/"
+            threading.Thread(
+                target=webbrowser.open, args=(url,), daemon=True
+            ).start()
+
+
+def run(app: ASGIApp, host: str = LOOPBACK, port: int = 8000,
+        open_browser: bool = False) -> None:
     # 使用 socket 的实际地址，不信任任何转发头。
-    server = uvicorn.Server(uvicorn.Config(app, proxy_headers=False))
+    server_type = _BrowserServer if open_browser else uvicorn.Server
+    server = server_type(uvicorn.Config(
+        app, host=host, port=port, proxy_headers=False))
     with ExitStack() as stack:
         listener = stack.enter_context(_listener(host, port))
         log.info("Server UI: http://%s:%d/", host, port)

@@ -19,5 +19,5 @@ echo "[server] Building frontend..."
     npm run build
 )
 
-exec "$uv_exe" run --project apps/server --python 3.11 -- python -m server.app \
+exec "$uv_exe" run --project apps/server --python 3.11 -- python -m server.app --open-browser \
     --data-dir . --config-template apps/server/config.example.toml "$@"

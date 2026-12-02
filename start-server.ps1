@@ -75,7 +75,7 @@ function Start-Server {
     Write-Host ''
     Write-Host '启动主服务，请保持本窗口打开（Ctrl+C 结束）。' -ForegroundColor Green
     Write-Host ''
-    & uv run --no-sync --project apps/server -- python -m server.app --data-dir . --config-template apps/server/config.example.toml @Arguments
+    & uv run --no-sync --project apps/server -- python -m server.app --open-browser --data-dir . --config-template apps/server/config.example.toml @Arguments
     exit $LASTEXITCODE
 }
 

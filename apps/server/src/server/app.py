@@ -389,6 +389,8 @@ def main() -> None:
                         help="数据目录，存放 config.toml 与 logs/（默认当前目录）")
     parser.add_argument("--config-template", type=Path,
                         help="template copied on first startup when config.toml is missing")
+    parser.add_argument("--open-browser", action="store_true",
+                        help="Open the web UI after startup")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535.")
@@ -417,7 +419,7 @@ def main() -> None:
               "automatically once the Collector connects.")
     configure_collector(config_file)
     try:
-        listeners.run(app, args.host, args.port)
+        listeners.run(app, args.host, args.port, args.open_browser)
     except OSError as exc:
         parser.error(f"Could not start the server: {exc}")
 
