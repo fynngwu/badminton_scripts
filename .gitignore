@@ -1,5 +1,7 @@
 # Python
 .venv/
+.venv-server/
+.venv-collector/
 /.uv/
 /.uv-cache/
 venv/

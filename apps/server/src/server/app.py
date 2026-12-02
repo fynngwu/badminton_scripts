@@ -267,9 +267,6 @@ def _initial_config(template: str) -> str:
     ]).rstrip() + "\n"
 
 
-LOCAL_COLLECTOR = {"name": "Local Collector (this machine)", "ip": LOOPBACK}
-
-
 def discover_tailscale_peers() -> list[dict]:
     """当前在线的 Windows 设备：来自本机 Tailscale 的 Peer 列表，名称排序。
 
@@ -336,9 +333,8 @@ def _confirm_collector(candidate: dict) -> bool:
 def configure_collector(config_file: Path) -> None:
     """首次启动时发现 Collector 并写入 [device].host。
 
-        [device].host 已有值时直接沿用，不发现设备；否则在 Windows 上先以同机的
-        127.0.0.1 为候选（同机部署不经过 Tailscale），再追加 Tailscale 上的在线 Windows
-        设备。无论选中、跳过还是无法发现，都只打印原因，主服务照常启动。
+        已配置的 [device].host 直接沿用；Windows 未配置时默认使用本机回环地址，
+        其他平台继续发现 Tailscale 设备。
     """
     try:
         device = config.parse_device(config.read_existing_config(config_file).get("device"))
@@ -348,26 +344,25 @@ def configure_collector(config_file: Path) -> None:
         return
     if device.configured:
         return
-    if not sys.stdin.isatty():
-        print(f"[device].host is empty and no interactive terminal is attached; "
-              f"set it in {config_file} and restart. The Server starts with the "
-              "Collector offline.")
-        return
-
-    local = platform.system() == "Windows"
-    candidates = [dict(LOCAL_COLLECTOR)] if local else []
-    if not local:
-        print("Looking for Windows devices on Tailscale ...")
-    candidates.extend(discover_tailscale_peers())
-    if not candidates:
-        print("No online Windows device found on Tailscale; the Server starts with the "
-              "Collector offline. Configure the Collector, then clear [device].host "
-              "and restart to try again.")
-        return
-    if len(candidates) == 1:
-        address = candidates[0]["ip"] if _confirm_collector(candidates[0]) else None
+    if platform.system() == "Windows":
+        address = LOOPBACK
     else:
-        address = _choose_collector(candidates)
+        if not sys.stdin.isatty():
+            print(f"[device].host is empty and no interactive terminal is attached; "
+                  f"set it in {config_file} and restart. The Server starts with the "
+                  "Collector offline.")
+            return
+        print("Looking for Windows devices on Tailscale ...")
+        candidates = discover_tailscale_peers()
+        if not candidates:
+            print("No online Windows device found on Tailscale; the Server starts with the "
+                  "Collector offline. Configure the Collector, then clear [device].host "
+                  "and restart to try again.")
+            return
+        if len(candidates) == 1:
+            address = candidates[0]["ip"] if _confirm_collector(candidates[0]) else None
+        else:
+            address = _choose_collector(candidates)
     if address is None:
         print(f"Skipped; the Server starts with the Collector offline. Set [device].host "
               f"in {config_file} to connect.")

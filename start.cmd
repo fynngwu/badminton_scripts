@@ -1,5 +1,5 @@
 @echo off
-rem Badminton Server launcher for Windows 10/11.
+rem Badminton Server + Collector launcher for Windows 10/11.
 rem Double-click this file. Requires PowerShell on PATH; it installs uv when missing.
 rem A local Collector on this machine is connected over ws://127.0.0.1:8766/device.
 rem Press Ctrl+C to stop it. The window stays open on failure so you can read the error.

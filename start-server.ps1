@@ -1,7 +1,7 @@
 ﻿# Badminton Server 一键启动（Windows 10/11），由 start.cmd 调用。
 # 主流程：ensure_uv → sync_dependencies → start_server
 # 每一步都按实际状态判断，重复运行不会重复安装或改写 PATH。
-# 主服务与采集端各自独立启动；本脚本不启动采集端。
+# 主服务初始化 uv 后启动独立窗口中的采集端。
 #
 # 参数：全部原样传给 server.app（例如 -Port 8000）。
 
@@ -17,6 +17,7 @@ $Root        = Split-Path -Parent $MyInvocation.MyCommand.Path
 $UvDirectory = Join-Path $env:USERPROFILE '.local\bin'
 
 Set-Location -LiteralPath $Root
+$env:UV_PROJECT_ENVIRONMENT = Join-Path $Root '.venv-server'
 
 function Step($message) { Write-Host "[server] $message" -ForegroundColor Cyan }
 function Ok($message)   { Write-Host "[ OK ] $message" -ForegroundColor Green }
@@ -62,14 +63,13 @@ function Ensure-Uv {
 }
 
 # ── 2. Python 与项目依赖 ────────────────────────────────────────────────
-# 与采集端共用仓库根目录的 .venv，uv sync 同步的是 workspace 中全部成员：
-# 先后启动两个程序都只会补齐各自依赖，不会移除另一个程序所需的包。
+# 主服务使用独立的 .venv-server，与采集端共享 uv 下载缓存。
 function Sync-Dependencies {
     Step '确保 Python 3.11 可用'
     & uv python install 3.11
     if ($LASTEXITCODE -ne 0) { Fail 'uv python install 3.11 失败，请检查网络连接' }
     Step '同步 badminton-server 依赖'
-    & uv sync --package badminton-server
+    & uv sync --package badminton-server --python 3.11
     if ($LASTEXITCODE -ne 0) { Fail 'uv sync 失败，请检查上方 uv 输出' }
     Ok '依赖已同步'
 }
@@ -80,7 +80,7 @@ function Start-Server {
     Write-Host ''
     Write-Host '启动主服务，请保持本窗口打开（Ctrl+C 结束）。' -ForegroundColor Green
     Write-Host ''
-    & uv run --package badminton-server -- python -m server.app --data-dir . --config-template apps/server/config.example.toml @Arguments
+    & uv run --no-sync --package badminton-server -- python -m server.app --data-dir . --config-template apps/server/config.example.toml @Arguments
     exit $LASTEXITCODE
 }
 
@@ -90,4 +90,5 @@ Write-Host '========== Badminton Server ==========' -ForegroundColor DarkCyan
 
 Ensure-Uv
 Sync-Dependencies
+Start-Process -FilePath $env:ComSpec -WorkingDirectory $Root -ArgumentList '/d', '/c', 'call start-collector.cmd'
 Start-Server
