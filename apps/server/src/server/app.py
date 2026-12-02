@@ -80,6 +80,14 @@ def _venue_or_404(venue: str | None) -> str:
         raise HTTPException(404, str(exc.args[0] if exc.args else exc)) from None
 
 
+def _watch_or_400(venue: str, watch: dict):
+    """检漏配置与 config.toml 走同一套校验，非法配置在写文件前拒绝。"""
+    try:
+        return config.parse_watch({"watch": watch}, venue, engine.runtime.venue(venue).courts)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
 @app.get("/api/health")
 async def health():
     return {"app": "badminton-server", "status": "ok"}
@@ -111,6 +119,7 @@ class ConfigIn(BaseModel):
     save_order_at: str | None = None
     court_no: str | None = None
     daily_restart: bool | None = None
+    watch: dict | None = None
 
 
 @app.patch("/api/config")
@@ -135,6 +144,9 @@ async def set_config(d: ConfigIn):
                 d.save_order_at or auto.trigger_at,
                 d.court_no if d.court_no is not None else None,
                 d.daily_restart)
+        if d.watch is not None:
+            venue = _venue_or_404(d.venue)
+            engine.update_watch_config(venue, _watch_or_400(venue, d.watch))
         await engine.apply_config_change()
         return {"ok": True, "venues": {key: engine.runtime.target_date(key)
                                        for key in engine.runtime.venues}}

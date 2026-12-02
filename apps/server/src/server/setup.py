@@ -190,6 +190,31 @@ def _render_auto(existing: dict, key: str) -> list[str]:
     return [f"{name} = {quote(values[name])}" for name in AUTO_FIELDS]
 
 
+def _render_watch(existing: dict, key: str) -> list[str]:
+    """[venues.key.watch]：重新同步时原样保留已有检漏规则，首次初始化写默认值。"""
+    block = (existing.get("venues") or {}).get(key) or {}
+    watch = block.get("watch") if isinstance(block.get("watch"), dict) else None
+    if watch is None:
+        return []
+    lines = [f"[venues.{key}.watch]"]
+    for name in ("weekdays", "start", "end", "duration", "interval"):
+        if watch.get(name) is not None:
+            lines.append(f"{name} = {json.dumps(watch[name], ensure_ascii=False)}")
+    courts = watch.get("courts")
+    if courts is not None:
+        lines.append(f"courts = {json.dumps([str(c) for c in courts], ensure_ascii=False)}")
+    return lines
+
+
+def _render_auto_cancel(existing: dict) -> list[str]:
+    """[auto_cancel]：重启恢复用的退订计划，重新同步时原样保留。"""
+    plan = existing.get("auto_cancel")
+    if not isinstance(plan, dict) or not plan:
+        return []
+    return ["", "[auto_cancel]"] + [f"{json.dumps(str(order_id))} = {float(at):g}"
+                                    for order_id, at in plan.items()]
+
+
 def _render_device(device) -> list[str]:
     """[device] 原样保留：host / port 由用户维护。"""
     if not isinstance(device, dict):
@@ -246,6 +271,10 @@ def render_config(
         ]
         lines += [f"{quote(number)} = {quote(court_id)}"
                   for number, court_id in chosen["courts"].items()]
+        watch = _render_watch(existing, key)
+        if watch:
+            lines += ["", *watch]
+    lines += _render_auto_cancel(existing)
     return "\n".join(lines) + "\n"
 
 

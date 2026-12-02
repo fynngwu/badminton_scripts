@@ -28,7 +28,7 @@ from server.structures.settings import DeviceConfig
 from server.structures.state import Runtime
 from server.tasks.action import ActionTask
 from server.tasks.auto import AutoTask
-from server.tasks.watch import SCAN_INTERVAL, WatchTask, leak_dates
+from server.tasks.watch import WatchTask
 from server.utils.http import close_cffi_session, get_vid_once
 from server.utils.timefmt import hm_minutes
 
@@ -333,6 +333,7 @@ class Engine:
                 "supports_leak": gym.supports_leak,
                 "courts": {no: court.name for no, court in gym.courts.items()},
                 "auto": self._auto_json(gym, auto),
+                "watch": self._watch_json(runtime.config.watch(key)),
                 "rules": gym.booking_rules().to_dict(),
                 "rules_known": gym.rules is not None,
             }
@@ -381,17 +382,28 @@ class Engine:
         state = self.runtime.state(venue)
         jobs = {"auto": self._auto_state(venue), "refresh": self._refresh_state(venue)}
         if self.runtime.venue(venue).supports_leak:
+            # 运行期间取任务冻结的配置与目标日期；未运行时取下一次启动将使用的配置。
+            task = self.runtime.scheduler.get(f"watch:{venue}")
+            task = task if isinstance(task, WatchTask) else None
+            watch = task.config if task else self.runtime.config.watch(venue)
             jobs["leak"] = {
-                "running": self.runtime.scheduler.registered(f"watch:{venue}"),
+                "running": task is not None,
                 "scanning": state.leak.scanning,
-                "msg": state.leak.msg, "dates": leak_dates(),
+                "msg": state.leak.msg,
+                "dates": task.target_dates() if task else [],
+                "config": self._watch_json(watch),
                 # 等待间隔与剩余秒数由本任务的计划时刻算出，前端不重复计时。
-                "interval": SCAN_INTERVAL,
                 "next_in": max(0, round(state.leak.next_scan_at - time.time()))
-                if state.leak.next_scan_at else 0,
+                if task and state.leak.next_scan_at else 0,
                 **self._round_json(state.leak.round),
             }
         return jobs
+
+    @staticmethod
+    def _watch_json(watch) -> dict:
+        return {"weekdays": list(watch.weekdays), "courts": list(watch.courts),
+                "start": watch.start, "end": watch.end,
+                "duration": watch.duration, "interval": watch.interval}
 
     def _auto_state(self, venue: str) -> dict:
         state = self.runtime.state(venue).auto
@@ -457,6 +469,10 @@ class Engine:
         token = token.strip()
         if token:
             config.write_string("order", "token", token)
+
+    def update_watch_config(self, venue: str, watch) -> None:
+        """整段重写 [venues.key.watch]；watch 已由调用方按场馆规则校验。"""
+        config.write_config(config.ConfigWrite(f"venues.{venue}", "watch", watch))
 
     @staticmethod
     def _check_hms(text: str) -> bool:
@@ -548,13 +564,20 @@ class Engine:
             return {"ok": True}
         if not gym.courts:
             return {"ok": False, "msg": f"请先配置 {gym.name} 的场地"}
+        watch = self.runtime.config.watch(venue)
+        if not watch.slots(gym, gym.booking_rules()):
+            return {"ok": False, "msg": f"检漏配置在 {gym.label} 中没有任何合法时段，"
+                                        f"请检查开始/结束时间与预约时长"}
         state = self.runtime.state(venue).leak
         state.msg = "等待检查"
         state.found = None
         state.scanning = False
         state.round = LeakRound()
-        self.runtime.scheduler.register(WatchTask(self.runtime, self.ops, venue))
-        log.info("%s 检漏模式已启动", gym.label)
+        state.next_scan_at = 0.0
+        self.runtime.scheduler.register(WatchTask(self.runtime, self.ops, venue, watch))
+        log.info("%s 检漏模式已启动：星期 %s · 场地 %s · %s-%s 起 %d 分钟 · 间隔 %gs",
+                 gym.label, ",".join(map(str, watch.weekdays)), ",".join(watch.courts),
+                 watch.start, watch.end, watch.duration, watch.interval)
         return {"ok": True}
 
     async def _control_refresh(self, venue: str, running: bool, **options) -> dict:

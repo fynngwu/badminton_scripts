@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -16,9 +17,10 @@ from pathlib import Path
 
 from server import paths
 from server.structures.common import ReservationTarget
-from server.structures.config import AutoConfig, Config, User
+from server.structures.config import WATCH_MIN_INTERVAL, AutoConfig, Config, User, WatchConfig
 from server.structures.state import Runtime
 from server.structures.venue import Court, Venue
+from server.utils.timefmt import hhmm, hm_minutes
 
 
 log = logging.getLogger("court")
@@ -72,6 +74,38 @@ def _auto(key: str, raw: dict | None, courts: dict[str, Court],
                                  start=start, end=end),
         trigger_at=str(raw.get("save_order_at") or "20:00:04"),
         daily_restart=bool(daily) if daily is not None else key == "badminton")
+
+
+def parse_watch(block: dict, key: str, courts: dict[str, Court]) -> WatchConfig:
+    """[venues.key.watch]：缺省为周二、周四 + 全部场地 + 18:00–20:00 起 2 小时。"""
+    raw = block.get("watch") if isinstance(block.get("watch"), dict) else {}
+    where = f"[venues.{key}.watch]"
+    try:
+        weekdays = tuple(sorted({int(day) for day in raw.get("weekdays", (1, 3))}))
+        selected = tuple(str(no) for no in raw.get("courts", courts))
+        duration = int(raw.get("duration", 120))
+        interval = float(raw.get("interval", WATCH_MIN_INTERVAL))
+    except (TypeError, ValueError):
+        raise ValueError(f"{where} 字段格式错误：{raw!r}") from None
+    begin = hm_minutes(str(raw.get("start") or "18:00"))
+    finish = hm_minutes(str(raw.get("end") or "20:00"))
+    problems = []
+    if not weekdays or any(not 0 <= day <= 6 for day in weekdays):
+        problems.append(f"{where} 至少选择一个星期（0-6）")
+    unknown = [no for no in selected if no not in courts]
+    if not selected or unknown:
+        problems.append(f"{where} 至少选择一个有效场地"
+                        + (f"，未配置：{'、'.join(unknown)}" if unknown else ""))
+    if begin is None or finish is None or begin > finish:
+        problems.append(f"{where} start / end 需要是 HH:MM 且 start <= end")
+    if duration <= 0:
+        problems.append(f"{where} duration 需要是正整数分钟")
+    if interval < WATCH_MIN_INTERVAL:
+        problems.append(f"{where} interval 不能小于 {WATCH_MIN_INTERVAL:g} 秒")
+    if problems:
+        raise ValueError("；".join(problems))
+    return WatchConfig(weekdays, selected,
+                       hhmm(begin), hhmm(finish), duration, interval)
 
 
 @dataclass(frozen=True)
@@ -147,11 +181,13 @@ def parse_config(data: dict) -> tuple[Config, dict[str, Venue]]:
     if not isinstance(venues_raw, dict) or not venues_raw:
         raise ValueError("config.toml 缺少 [venues.*] 多场馆结构")
     user_raw = data.get("user") or {}
+    raw_cancel = data.get("auto_cancel") if isinstance(data.get("auto_cancel"), dict) else {}
     config = Config(user=User(
         id=str(user_raw.get("id") or ""),
         customer_id=str(user_raw.get("customer_id") or ""),
         name=str(user_raw.get("name") or ""),
-        tel=str(user_raw.get("tel") or "")))
+        tel=str(user_raw.get("tel") or "")),
+        auto_cancel={str(order_id): float(at) for order_id, at in raw_cancel.items()})
     venues: dict[str, Venue] = {}
     for key, block in venues_raw.items():
         if key not in VENUE_CATEGORIES:
@@ -167,6 +203,7 @@ def parse_config(data: dict) -> tuple[Config, dict[str, Venue]]:
         courts = _courts(block.get("courts"), category=key)
         config.offset_days[key] = offset
         config.auto_configs[key] = _auto(key, block.get("auto"), courts, venue_id)
+        config.watch_configs[key] = parse_watch(block, key, courts)
         venues[key] = Venue(
             category=key, id=venue_id,
             name=str(block.get("name") or ""),
@@ -279,6 +316,8 @@ class ConfigWrite:
     value: object
 
     def apply(self, lines: list[str]) -> list[str]:
+        if isinstance(self.value, dict):
+            return self._apply_table(lines)
         if isinstance(self.value, bool):
             rendered = f"{self.key} = {'true' if self.value else 'false'}"
         elif isinstance(self.value, int):
@@ -299,6 +338,17 @@ class ConfigWrite:
                 pos = i + 1
         lines.insert(pos, rendered)
         return lines
+
+    def _apply_table(self, lines: list[str]) -> list[str]:
+        """整段替换 [section.key] 子表：已存在则整体重写，否则追加到文件末尾。"""
+        header = f"{self.section}.{self.key}"
+        rendered = [f"[{header}]"] + [f"{name} = {json.dumps(value, ensure_ascii=False)}"
+                                      for name, value in self.value.items()]
+        try:
+            start, end = _section_bounds(lines, header)
+        except RuntimeError:
+            return lines + ["", *rendered]
+        return lines[:start - 1] + rendered + lines[end:]
 
 
 def write_string(section: str, key: str, value: str,

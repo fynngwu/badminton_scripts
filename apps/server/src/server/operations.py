@@ -10,7 +10,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta
+from datetime import datetime
 from uuid import uuid4
 
 from server.structures.common import ReservationTarget
@@ -240,15 +240,16 @@ class Operations:
             "msg": "" if refreshed == len(courts)
             else f"刷新 {refreshed}/{len(courts)} 块场地成功"})
 
-    async def _scan_courts(self, venue: str, date: str, round_: LeakRound) -> dict:
-        """并发查询一个日期的全部场地，按完成顺序处理，首个可约场地即为答案。
+    async def _scan_courts(self, venue: str, date: str, courts: tuple[Court, ...],
+                           slots: list[tuple[str, str]], round_: LeakRound) -> dict:
+        """并发查询调用方指定的场地与候选时段，按完成顺序处理，首个可约目标即为答案。
 
-            进度直接写进调用方的 LeakRound；其余查询在得到答案后取消并回收。
+            只负责查询、写回结果、更新进度与判断候选时段；目标星期、场地与时段
+            由调用方决定。progress 直接写进调用方的 LeakRound，其余查询取消并回收。
         """
         gym = self.runtime.venue(venue)
-        courts = list(gym.courts.values())
         round_.total = len(courts)
-        if not courts:
+        if not courts or not slots:
             return {"target": None, "found": None}
 
         async def query(court: Court) -> tuple[float, dict]:
@@ -274,7 +275,7 @@ class Operations:
                     if result.get("rules"):
                         gym.rules = result["rules"]
                     await self._publish_refresh(venue, court, date)
-                    target = self._leak_target(venue, court, date)
+                    target = self._leak_target(gym, court, date, slots)
                     if target is not None:
                         return {"target": target,
                                 "found": {"found_at": format_stamp(), "venue": venue,
@@ -287,11 +288,11 @@ class Operations:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
 
-    def _leak_target(self, venue: str, court: Court,
-                     date: str) -> ReservationTarget | None:
-        gym = self.runtime.venue(venue)
+    @staticmethod
+    def _leak_target(gym, court: Court, date: str,
+                     slots: list[tuple[str, str]]) -> ReservationTarget | None:
         block = gym.booking_rules().block
-        for start, end in leak_slots(date):
+        for start, end in slots:
             if court.available(date, start, end, block):
                 return ReservationTarget(gym.id, court.id, start, end)
         return None
@@ -594,19 +595,6 @@ class Operations:
             "msg": msg, "code": outcome.get("code"), "link_id": order.link_id,
             "ts": datetime.now().strftime("%H:%M:%S"),
         })
-
-
-def leak_slots(date: str) -> list[tuple[str, str]]:
-    """检漏目标日期内尚未开始的两小时时段（18:00 起每半小时一个起点）。"""
-    now = datetime.now()
-    slots: list[tuple[str, str]] = []
-    for minute in range(18 * 60, 20 * 60 + 1, 30):
-        start = f"{minute // 60:02d}:{minute % 60:02d}"
-        begin = datetime.fromisoformat(f"{date}T{start}")
-        if begin <= now:
-            continue
-        slots.append((start, (begin + timedelta(hours=2)).strftime("%H:%M")))
-    return slots
 
 
 async def wait_until(target: datetime) -> None:
