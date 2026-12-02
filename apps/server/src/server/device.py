@@ -37,10 +37,7 @@ RECONNECT_DELAY = 3.0
 OPEN_TIMEOUT = 5.0
 HANDSHAKE_TIMEOUT = 5.0
 SEND_TIMEOUT = 5.0
-# 采集端窗口操作的进程级预算：实测窗口操作约 3~5s，超过 7s 仍未回答按失败处理。
-WINDOW_REFRESH_BUDGET_SEC = 7.0
-# 主服务等待整次刷新的额外余量：握手、消息往返与收发时机。
-REFRESH_SLACK_SEC = 5.0
+REFRESH_TIMEOUT_SEC = 3.0
 OFFLINE = "采集端未连接，无法获取 Token"
 DISCONNECTED = "采集端连接已断开，本次获取 Token 已结束"
 
@@ -269,13 +266,12 @@ class CollectorLink:
                 "[设备] 采集端刷新结束（%s，%.0fms）：%s", pending.request_id, elapsed, outcome["msg"])
         await self.publish_state()
 
-    def _server_timeout(self, pending: PendingRefresh) -> float:
-        """整次刷新的等待上限：调用方的预算、采集端窗口预算与消息往返余量之和。"""
-        return pending.timeout + WINDOW_REFRESH_BUDGET_SEC + REFRESH_SLACK_SEC
-
     async def request_refresh(self, timeout: float | None = None) -> RefreshOutcome:
         """请求一次窗口刷新；已有刷新在等待时返回同一个结果。"""
-        timeout = self.default_timeout if timeout is None else timeout
+        timeout = min(
+            self.default_timeout if timeout is None else timeout,
+            REFRESH_TIMEOUT_SEC,
+        )
         pending = self._pending
         if pending is not None:
             # 已有在途刷新：沿用它的结果。已结束的请求只读取固定结果，不会误清理新事务。
@@ -290,7 +286,7 @@ class CollectorLink:
         log.info("[设备] 请求采集端刷新（%s，最多等待 %.1fs）", pending.request_id, timeout)
         try:
             # 只能由当前事务更新最终状态：已结束的旧事务直接返回。
-            async with asyncio.timeout(self._server_timeout(pending)):
+            async with asyncio.timeout(pending.timeout):
                 await self.publish_state()
                 await self._send(connection, refresh_request(pending.request_id))
                 # 超时覆盖整个等待过程：窗口操作、Token 签发与凭证上报都在这个预算内。

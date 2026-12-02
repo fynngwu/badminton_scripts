@@ -34,8 +34,8 @@ from protocol.messages import ReservationSite
 log = logging.getLogger("collector")
 
 # 一次窗口操作的预算与进程级超时：操作本身超出预算会自行中止，线程未返回则由这里兜底。
-OPERATION_BUDGET = 5.0
-WINDOW_REFRESH_BUDGET_SEC = 7.0
+OPERATION_BUDGET = 2.0
+WINDOW_REFRESH_BUDGET_SEC = 2.5
 
 # 串行化窗口操作：上一次的线程仍在运行（包括已超时但未退出）时，不得启动第二次。
 _worker_lock = threading.Lock()
@@ -259,23 +259,11 @@ def _refresh() -> bool:
             if time.monotonic() >= end:
                 raise RuntimeError(f"导航控件数量={len(targets)}，无法唯一定位")
             time.sleep(0.02)
-        rect = target.rectangle
-        if rect.right <= rect.left or rect.bottom <= rect.top:
-            raise RuntimeError(f"导航控件坐标无效: "
-                               f"({rect.left},{rect.top})-({rect.right},{rect.bottom})")
         log_stage()
 
-        stage = "点击导航"
-        activate()
-        click_x = (rect.left + rect.right) // 2
-        click_y = (rect.top + rect.bottom) // 2
-        input_attempted = True
-        if not send_click(click_x, click_y):
-            raise RuntimeError("SendInput 发送鼠标点击失败")
-        log.info(f"[refresh] 已点击「{ReservationSite.nav_title}」"
-                 f"({click_x},{click_y})")
-        if win32gui.GetForegroundWindow() != hwnd:
-            log.warning(f"[refresh] 点击后前台被抢占：{foreground_details()}")
+        stage = "调用导航"
+        get_elem_interface(target.element, "Invoke").Invoke()
+        log.info(f"[refresh] 已调用「{ReservationSite.nav_title}」")
         log_stage()
 
         stage = "确认页面"
@@ -284,6 +272,8 @@ def _refresh() -> bool:
 
         stage = "发送 Ctrl+R"
         activate()
+        if win32gui.GetForegroundWindow() != hwnd:
+            raise RuntimeError("预约窗口失焦，取消刷新")
         input_attempted = True
         if not send_ctrl_r():
             raise RuntimeError("SendInput 发送 Ctrl+R 失败")

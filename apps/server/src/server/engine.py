@@ -37,7 +37,7 @@ log = logging.getLogger("court")
 
 @dataclass
 class Tuning:
-    token_refresh_timeout_sec: float = 5.0
+    token_refresh_timeout_sec: float = 3.0
 
     vid_timeout: float = 2.0
     vid_max_age: float = 7.9
