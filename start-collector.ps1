@@ -138,14 +138,10 @@ function Ensure-Uv {
 }
 
 # ── 3. Python 与项目依赖 ────────────────────────────────────────────────
+. (Join-Path $Root 'scripts\ensure-python.ps1')
+
 function Sync-Dependencies {
-    Step '确保 Python 3.11 可用'
-    & uv python install 3.11
-    if ($LASTEXITCODE -ne 0) { Fail 'uv python install 3.11 失败，请检查网络连接' }
-    Step '同步 badminton-collector 依赖'
-    & uv sync --project apps/collector --python 3.11
-    if ($LASTEXITCODE -ne 0) { Fail 'uv sync 失败，请检查上方 uv 输出' }
-    Ok '依赖已同步'
+    Sync-ProjectPython 'apps/collector'
 }
 
 # ── 4. 端口 ─────────────────────────────────────────────────────────────

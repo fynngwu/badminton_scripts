@@ -63,14 +63,10 @@ function Ensure-Uv {
 
 # ── 2. Python 与项目依赖 ────────────────────────────────────────────────
 # 独立 Server project 使用 apps/server/.venv，共享 uv 下载缓存。
+. (Join-Path $Root 'scripts\ensure-python.ps1')
+
 function Sync-Dependencies {
-    Step '确保 Python 3.11 可用'
-    & uv python install 3.11
-    if ($LASTEXITCODE -ne 0) { Fail 'uv python install 3.11 失败，请检查网络连接' }
-    Step '同步 badminton-server 依赖'
-    & uv sync --project apps/server --python 3.11
-    if ($LASTEXITCODE -ne 0) { Fail 'uv sync 失败，请检查上方 uv 输出' }
-    Ok '依赖已同步'
+    Sync-ProjectPython 'apps/server'
 }
 
 # ── 3. 启动主服务 ───────────────────────────────────────────────────────
