@@ -4,7 +4,7 @@
 
 - Ubuntu with Bash and curl, or Windows with PowerShell. The launchers manage Python and dependencies with uv.
 - Internet access on first startup or when dependencies change.
-- Tailscale installed and signed in on the Server machine (Linux or Windows) and on the Collector machine (Windows), in the same tailnet. The Server machine needs the `tailscale` command on `PATH`, which it uses to find the Collector.
+- Tailscale when the Server and the Collector run on different machines: installed and signed in on both, in the same tailnet. The Server machine needs the `tailscale` command on `PATH`, which it uses to find the Collector. Not needed when both run on the same Windows machine, where the Server connects to `127.0.0.1`.
 - Clash Verge Rev installed and configured on the Collector machine.
 - Access control, required because port 8766 carries credentials and window control:
   - Windows firewall on the Collector machine: allow inbound TCP 8766 only from the Server, never from the LAN or other untrusted addresses.
@@ -20,11 +20,17 @@ If `config.toml` does not point at a Collector yet, the first start finds Window
 
 ## Server (Windows)
 
+Double-click `start.cmd` in the project root, or run it from a terminal:
+
 ```powershell
 .\start.cmd
 ```
 
-It selects the Collector exactly like the Linux launcher.
+It installs uv into `%USERPROFILE%\.local\bin` with the official installer when needed, adds that directory to the user PATH and the current process PATH, runs `uv python install 3.11`, and syncs the Server dependencies with `uv sync --package badminton-server`. It then runs the Server in the foreground; press `Ctrl+C` to stop it.
+
+The page is served from the `web_dist` committed in this repository, so Windows needs no Node.js. The Server and the Collector share one uv and one `.venv`; each launcher syncs the whole workspace, so starting either one keeps the dependencies of the other.
+
+The Server and the Collector start independently: the launcher does not start the Collector. On Windows it selects the Collector exactly like the Linux launcher, but offers the local `127.0.0.1` first, so a Collector on the same machine is reached over `ws://127.0.0.1:8766/device` without Tailscale. Start `start-collector.cmd` in a second window, in either order.
 
 ## Collector (Windows)
 
@@ -64,22 +70,23 @@ The Collector needs no configuration file and no addresses: it listens on fixed 
 
 The Server creates its own `config.toml` (`./config.toml` on Linux, `.\config.toml` on Windows) and fills in the Collector before the web server starts:
 
-1. If `[device] host` already has a value, it is used as is and Tailscale is not queried.
-2. Otherwise the Server runs `tailscale status --json` and lists the online Windows devices that have a Tailscale IPv4 address:
+1. If `[device] host` already has a value, it is used as is and no device is discovered.
+2. Otherwise the Server collects candidates: on Windows the local `127.0.0.1` (`Local Collector (this machine)`), then the online Windows devices that have a Tailscale IPv4 address from `tailscale status --json`:
 
    ```text
    Available Collector devices:
-     1. windows-desktop (100.x.x.x)
-     2. windows-laptop  (100.x.x.x)
+     1. Local Collector (this machine) (127.0.0.1)
+     2. windows-desktop                 (100.x.x.x)
+     3. windows-laptop                  (100.x.x.x)
 
-   Select Collector [1-2, 0 to skip]:
+   Select Collector [1-3, 0 to skip]:
    ```
 
-   When only one device is found, it asks `Use it as the Collector? [Y/n]` instead.
+   When only the local Collector is found, it is used without asking.
 3. It writes the chosen address to `[device] host` with `port = 8766` and keeps every other setting in the file.
 4. On every later start it goes straight to step 1 and connects in the background, re-dialing if the connection drops.
 
-If Tailscale is missing, not signed in, or lists no online Windows device, the Server prints the reason and starts with the Collector offline. Without an interactive terminal it skips discovery and starts with the saved address. An online Windows device is only a candidate: the page shows `采集端在线` only after the Server has connected and completed the protocol handshake.
+If Tailscale is missing, not signed in, or lists no online Windows device, the Server prints the reason and starts with the Collector offline; on Windows the local Collector stays a candidate. Without an interactive terminal it skips discovery and starts with the saved address. An online Windows device is only a candidate: the page shows `采集端在线` only after the Server has connected and completed the protocol handshake.
 
 To use a different Collector, clear `[device] host` in `config.toml` and start the Server again.
 

@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import platform
 import subprocess
 import sys
 from contextlib import asynccontextmanager
@@ -244,7 +245,10 @@ def _initial_config(template: str) -> str:
     ]).rstrip() + "\n"
 
 
-def discover_collectors() -> list[dict]:
+LOCAL_COLLECTOR = {"name": "Local Collector (this machine)", "ip": LOOPBACK}
+
+
+def discover_tailscale_peers() -> list[dict]:
     """当前在线的 Windows 设备：来自本机 Tailscale 的 Peer 列表，名称排序。
 
         Tailscale 未安装、未登录或输出无法解析时说明原因并返回空列表；调用方据此让
@@ -299,7 +303,7 @@ def _choose_collector(candidates: list[dict]) -> str | None:
 def _confirm_collector(candidate: dict) -> bool:
     """只有一个候选设备时请用户确认；无法识别的回答重新询问。"""
     while True:
-        answer = input(f"Found Windows device {candidate['name']} ({candidate['ip']}). "
+        answer = input(f"Found Collector {candidate['name']} ({candidate['ip']}). "
                        "Use it as the Collector? [Y/n]: ").strip().lower()
         if answer in ("", "y", "yes"):
             return True
@@ -308,10 +312,11 @@ def _confirm_collector(candidate: dict) -> bool:
 
 
 def configure_collector(config_file: Path) -> None:
-    """首次启动时经 Tailscale 选择 Collector 并写入 [device].host。
+    """首次启动时发现 Collector 并写入 [device].host。
 
-        [device].host 已有值时直接沿用，不查询 Tailscale；只有尚未配置时才发现设备。
-        无论选中、跳过还是无法发现，都只打印原因，主服务照常启动。
+        [device].host 已有值时直接沿用，不发现设备；否则在 Windows 上先以同机的
+        127.0.0.1 为候选（同机部署不经过 Tailscale），再追加 Tailscale 上的在线 Windows
+        设备。无论选中、跳过还是无法发现，都只打印原因，主服务照常启动。
     """
     try:
         device = config.parse_device(config.read_existing_config(config_file).get("device"))
@@ -327,8 +332,11 @@ def configure_collector(config_file: Path) -> None:
               "Collector offline.")
         return
 
-    print("Looking for Windows devices on Tailscale ...")
-    candidates = discover_collectors()
+    local = platform.system() == "Windows"
+    candidates = [dict(LOCAL_COLLECTOR)] if local else []
+    if not local:
+        print("Looking for Windows devices on Tailscale ...")
+    candidates.extend(discover_tailscale_peers())
     if not candidates:
         print("No online Windows device found on Tailscale; the Server starts with the "
               "Collector offline. Configure the Collector, then clear [device].host "
