@@ -288,6 +288,7 @@ def _refresh() -> bool:
         if not send_ctrl_r():
             raise RuntimeError("SendInput 发送 Ctrl+R 失败")
         sent = True
+        time.sleep(0.3)
         log.info(f"[refresh] 已发送 Ctrl+R（前台 HWND={win32gui.GetForegroundWindow()}）")
         if win32gui.GetForegroundWindow() != hwnd:
             log.warning(f"[refresh] 发送 Ctrl+R 后前台被抢占：{foreground_details()}")

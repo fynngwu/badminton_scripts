@@ -109,7 +109,18 @@ def deliver(update: dict) -> None:
     log.info("[TOKEN] 已投递 %s", update["kind"])
 
 
+def request(flow) -> None:
+    if flow.request.pretty_host == ReservationSite.host:
+        log.info("[TOKEN] 请求 %s %s",
+                 flow.request.method,
+                 flow.request.path.split("?")[0])
+
+
 def response(flow) -> None:
+    if flow.request.pretty_host == ReservationSite.host:
+        log.info("[TOKEN] 响应 %s HTTP %s",
+                 flow.request.path.split("?")[0],
+                 flow.response.status_code)
     if not is_target_response(flow):
         return
 
