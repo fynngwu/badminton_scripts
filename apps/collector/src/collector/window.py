@@ -1,7 +1,7 @@
 """企业微信预约窗口的刷新操作。
 
     对调用方只有 refresh()：串行执行一次窗口刷新，返回是否成功发出刷新快捷键。
-    线程管理、操作预算、输入独占与桌面恢复都在本模块内部完成，调用方不感知线程。
+    线程管理、操作预算与桌面恢复都在本模块内部完成，调用方不感知线程。
 
     - 线程必须是守护线程：超时后采集端仍能立即退出，而不是被卡住的窗口操作拖住。
     - 旧线程退出前不得启动第二次窗口操作，否则两次操作会互相争抢前台与输入。
@@ -15,7 +15,6 @@ import logging
 import threading
 import time
 import traceback
-from ctypes import wintypes
 
 import comtypes
 import win32con
@@ -41,9 +40,6 @@ _worker_lock = threading.Lock()
 _worker: threading.Thread | None = None
 
 _VK_R = ord("R")
-_user32 = ctypes.WinDLL("user32", use_last_error=True)
-_user32.BlockInput.argtypes = [wintypes.BOOL]
-_user32.BlockInput.restype = wintypes.BOOL
 
 
 def _send_inputs(*events) -> bool:
@@ -73,11 +69,6 @@ def release_inputs() -> None:
         pass
 
 
-def block_input(block: bool) -> tuple[bool, int]:
-    ok = bool(_user32.BlockInput(block))
-    return ok, (0 if ok else ctypes.get_last_error())
-
-
 def foreground_details() -> str:
     hwnd = win32gui.GetForegroundWindow()
     if not hwnd:
@@ -96,8 +87,6 @@ def _refresh() -> bool:
     stage = "初始化"
     stage_started = started
     hwnd = original_fg = 0
-    locked = False
-    lock_started = 0.0
     sent = False
     input_attempted = False
 
@@ -170,19 +159,6 @@ def _refresh() -> bool:
 
         stage = "激活窗口"
         activate()
-        log_stage()
-
-        stage = "独占输入"
-        lock_started = time.monotonic()
-        try:
-            locked, lock_error = block_input(True)
-        except Exception as exc:
-            locked, lock_error = False, -1
-            log.warning(f"[refresh] BlockInput(True) 异常: {exc!r}")
-        if locked:
-            log.info("[refresh] 输入独占成功")
-        else:
-            log.warning(f"[refresh] 输入独占失败（GetLastError={lock_error}），继续刷新")
         log_stage()
 
         stage = "定位控件"
@@ -262,18 +238,6 @@ def _refresh() -> bool:
     finally:
         if input_attempted:
             release_inputs()
-        if locked:
-            try:
-                released, release_error = block_input(False)
-            except Exception as exc:
-                released, release_error = False, -1
-                log.warning(f"[refresh] BlockInput(False) 异常: {exc!r}")
-            if released:
-                log.info(f"[refresh] 输入独占已释放"
-                         f"（持续 {(time.monotonic() - lock_started) * 1000:.0f}ms）")
-            else:
-                log.critical(f"[refresh] 输入独占释放失败（GetLastError={release_error}）；"
-                             "worker 退出时 Windows 会恢复，或按 Ctrl+Alt+Del")
         if (original_fg and original_fg != hwnd
                 and win32gui.IsWindow(original_fg)
                 and win32gui.GetForegroundWindow() == hwnd):
