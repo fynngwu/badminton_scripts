@@ -18,15 +18,14 @@ import traceback
 from ctypes import wintypes
 
 import comtypes
-import win32api
 import win32con
 import win32gui
 import win32process
 from pywinauto.controls.hwndwrapper import HwndWrapper
 from pywinauto.uia_defines import IUIA, NoPatternInterfaceError, get_elem_interface
 from pywinauto.uia_element_info import UIAElementInfo
-from pywinauto.win32functions import GetSystemMetrics, SendInput
-from pywinauto.win32structures import INPUT, KEYBDINPUT, MOUSEINPUT
+from pywinauto.win32functions import SendInput
+from pywinauto.win32structures import INPUT, KEYBDINPUT
 
 from protocol.messages import ReservationSite
 
@@ -42,8 +41,6 @@ _worker_lock = threading.Lock()
 _worker: threading.Thread | None = None
 
 _VK_R = ord("R")
-_MOUSE_MOVE = (win32con.MOUSEEVENTF_MOVE | win32con.MOUSEEVENTF_ABSOLUTE
-               | win32con.MOUSEEVENTF_VIRTUALDESK)
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _user32.BlockInput.argtypes = [wintypes.BOOL]
 _user32.BlockInput.restype = wintypes.BOOL
@@ -54,36 +51,11 @@ def _send_inputs(*events) -> bool:
     return SendInput(len(events), ctypes.byref(array), ctypes.sizeof(INPUT)) == len(events)
 
 
-def _mouse(flags: int, dx: int = 0, dy: int = 0):
-    event = INPUT()
-    event.type = 0
-    event.mi = MOUSEINPUT(dx=dx, dy=dy, dwFlags=flags)
-    return event
-
-
 def _key(vk: int, up: bool = False):
     event = INPUT()
     event.type = 1
     event.ki = KEYBDINPUT(wVk=vk, dwFlags=win32con.KEYEVENTF_KEYUP if up else 0)
     return event
-
-
-def _absolute(x: int, y: int) -> tuple[int, int]:
-    left = GetSystemMetrics(win32con.SM_XVIRTUALSCREEN)
-    top = GetSystemMetrics(win32con.SM_YVIRTUALSCREEN)
-    width = max(1, GetSystemMetrics(win32con.SM_CXVIRTUALSCREEN))
-    height = max(1, GetSystemMetrics(win32con.SM_CYVIRTUALSCREEN))
-    return (int((x - left) * 65535 / max(1, width - 1)),
-            int((y - top) * 65535 / max(1, height - 1)))
-
-
-def send_click(x: int, y: int) -> bool:
-    ax, ay = _absolute(x, y)
-    if not _send_inputs(_mouse(_MOUSE_MOVE, ax, ay)):
-        return False
-    time.sleep(0.01)
-    return _send_inputs(_mouse(win32con.MOUSEEVENTF_LEFTDOWN),
-                        _mouse(win32con.MOUSEEVENTF_LEFTUP))
 
 
 def send_ctrl_r() -> bool:
@@ -95,8 +67,8 @@ def send_ctrl_r() -> bool:
 
 def release_inputs() -> None:
     try:
-        _send_inputs(_mouse(win32con.MOUSEEVENTF_LEFTUP),
-                     _key(_VK_R, True), _key(win32con.VK_CONTROL, True))
+        _send_inputs(_key(_VK_R, True),
+                     _key(win32con.VK_CONTROL, True))
     except Exception:
         pass
 
@@ -124,7 +96,6 @@ def _refresh() -> bool:
     stage = "初始化"
     stage_started = started
     hwnd = original_fg = 0
-    cursor = None
     locked = False
     lock_started = 0.0
     sent = False
@@ -171,7 +142,6 @@ def _refresh() -> bool:
 
     try:
         comtypes.CoInitializeEx()
-        cursor = win32api.GetCursorPos()
         original_fg = win32gui.GetForegroundWindow()
 
         stage = "窗口查找"
@@ -313,11 +283,6 @@ def _refresh() -> bool:
                     log.warning(f"[refresh] 原前台窗口未能恢复: HWND={original_fg}")
             except Exception as exc:
                 log.warning(f"[refresh] 恢复原前台失败: {exc!r}")
-        if cursor is not None:
-            try:
-                win32api.SetCursorPos(cursor)
-            except Exception as exc:
-                log.warning(f"[refresh] 恢复鼠标位置失败: {exc!r}")
         log.info(f"[refresh] 窗口操作总耗时 {(time.monotonic() - started) * 1000:.0f}ms"
                  f"（结果={'已发送 Ctrl+R' if sent else '未发送 Ctrl+R'}）")
         try:
