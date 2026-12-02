@@ -258,6 +258,7 @@ class Engine:
         self._link_task: asyncio.Task | None = None
         self._config_task: asyncio.Task | None = None
         self._init_task: asyncio.Task | None = None
+        self.initialization_finished = asyncio.Event()
         # 正在查询业务数据并生成配置；只由同步任务改动。
         self.syncing = False
         self.setup_error = ""
@@ -872,10 +873,13 @@ class Engine:
             任务可能仍在等待其离线结果或重试，这里不重复启动：它结束前不会触发刷新。
         """
         if self.ready:
+            self.initialization_finished.set()
             return
         if self._init_task is not None and not self._init_task.done():
             return
         self._init_task = asyncio.create_task(self._initialize(), name="initialization")
+        self._init_task.add_done_callback(
+            lambda _: self.initialization_finished.set())
 
     async def _initialize(self) -> None:
         """首次初始化：已有完整凭证时直接生成配置，否则自动获取 Token 后再生成。"""

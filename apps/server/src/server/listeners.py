@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import socket
 import threading
@@ -38,6 +39,20 @@ class _BrowserServer(uvicorn.Server):
             if host == "0.0.0.0":
                 host = LOOPBACK
             url = f"http://{host}:{self.config.port}/"
+            self._browser_task = asyncio.create_task(
+                self._open_when_initialized(url))
+
+    async def _open_when_initialized(self, url):
+        from server.engine import engine
+
+        if engine.link.config.configured:
+            try:
+                await asyncio.wait_for(
+                    engine.initialization_finished.wait(), timeout=25)
+            except TimeoutError:
+                log.warning("初始化等待超时，打开页面供手动处理")
+
+        if not self.should_exit:
             threading.Thread(
                 target=webbrowser.open, args=(url,), daemon=True
             ).start()
