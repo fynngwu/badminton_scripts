@@ -1,5 +1,4 @@
 export { useAppStore } from './app'
 export type { App } from './app'
-export { mergePlan, useAutoPlan } from './plan'
-export { useVenueView, vid } from './venue'
+export { dateOfOffset, useVenueView, vid } from './venue'
 export type { VenueView } from './venue'
