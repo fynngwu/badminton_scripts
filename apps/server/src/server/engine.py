@@ -856,6 +856,13 @@ class Engine:
         self.runtime.token = self.credentials.token
         if self.sync_required():
             asyncio.ensure_future(self.request_sync(automatic=True))
+        else:
+            asyncio.ensure_future(
+                self.runtime.bus.publish("config.updated", self.public_config())
+            )
+            asyncio.ensure_future(
+                self.runtime.bus.publish("system.updated", self._system())
+            )
 
     # ── first initialization ────────────────────────────────
     def _start_initialization(self) -> None:
