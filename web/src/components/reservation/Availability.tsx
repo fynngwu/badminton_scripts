@@ -1,14 +1,54 @@
-import { useMemo, type ReactNode } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import { Chip } from '@heroui/react'
 import type { RefreshResult, VenueConfig } from '../../api'
 import {
-  computeRuns, courtSort, duration, groupByName, isActivity, isEvening, mergeBlocks,
+  computeRuns, courtSort, groupByName, isActivity, isEvening, mergeBlocks,
 } from '../../lib'
-import { BusyButton, Empty, Panel } from '../ui'
+import { Empty, Panel } from '../ui'
+import { CourtView, MatrixView, SlotView, TimelineView } from './availabilityViews'
 
-const fmtDuration = (minutes: number) => `${Math.floor(minutes / 60)} 小时${minutes % 60 ? ` ${minutes % 60} 分` : ''}`
+/** 一条可预约候选：四种视图共用，全部由 computeRuns 从同一份查询结果派生。 */
+export type BookingCandidate = {
+  court: string
+  name: string
+  start: string
+  end: string
+}
 
-/** 可抢场地：按空闲时长排序，点具体场地与时段即提交一笔手动预约。 */
+export type ViewKind = 'slot' | 'court' | 'matrix' | 'timeline'
+
+const VIEWS: Array<{ id: ViewKind; label: string }> = [
+  { id: 'slot', label: '时段' },
+  { id: 'court', label: '场地' },
+  { id: 'matrix', label: '矩阵' },
+  { id: 'timeline', label: '时间轴' },
+]
+
+const VIEW_KEY = 'court-availability-view'
+
+function readView(): ViewKind {
+  const stored = localStorage.getItem(VIEW_KEY) as ViewKind | null
+  return VIEWS.some((view) => view.id === stored) ? stored! : 'matrix'
+}
+
+/** 从查询结果派生唯一一份候选列表：预约规则只在 lib/booking 中实现一次。 */
+export function useCandidates(results: RefreshResult[], venue: VenueConfig) {
+  return useMemo(() => {
+    const candidates: BookingCandidate[] = []
+    for (const result of results) {
+      for (const run of computeRuns(result, venue.rules)) {
+        candidates.push({ court: result.court, name: result.name, ...run })
+      }
+    }
+    return candidates.sort((a, b) => a.start.localeCompare(b.start) || courtSort(a.court, b.court))
+  }, [results, venue.rules])
+}
+
+/** 预约按钮的忙碌 key：与 Reservation 的 run(`reserve:court-start-end`) 保持一致。 */
+export const reserveKey = (court: string, start: string, end: string) =>
+  `reserve:${court}-${start}-${end}`
+
+/** 可抢场地：四种视图共用候选列表与 onReserve 回调。 */
 export function Availability({ venue, date, results, busy, onReserve }: {
   venue: VenueConfig
   date: string
@@ -16,50 +56,48 @@ export function Availability({ venue, date, results, busy, onReserve }: {
   busy: string | null
   onReserve: (court: string, start: string, end: string) => void
 }) {
-  const groups = useMemo(() => {
-    const map = new Map<string, Array<{ court: string; name: string; start: string; end: string }>>()
-    for (const result of results) {
-      for (const run of computeRuns(result, venue.rules)) {
-        map.set(run.start, [...(map.get(run.start) || []),
-          { court: result.court, name: result.name, ...run }])
-      }
-    }
-    return [...map.entries()]
-      .map(([start, items]) => ({
-        start,
-        items: items.sort((a, b) => duration(b.start, b.end) - duration(a.start, a.end) || courtSort(a.court, b.court)),
-      }))
-      .sort((a, b) => duration(b.items[0].start, b.items[0].end) - duration(a.items[0].start, a.items[0].end)
-        || b.start.localeCompare(a.start))
-  }, [results, venue.rules])
+  const [view, setView] = useState<ViewKind>(readView)
+  const candidates = useCandidates(results, venue)
+  const change = (next: ViewKind) => {
+    setView(next)
+    localStorage.setItem(VIEW_KEY, next)
+  }
+  const props = { venue, results, candidates, busy, onReserve }
 
   return (
-    <Panel title="可抢场地" desc={`${date} · 时长优先 · 每笔最长 ${venue.rules.max_minutes} 分钟`}>
-      {groups.length === 0 && (
-        <Empty title="暂无可抢场地">{results.length ? '当前查询结果中没有满足规则的连续空场' : '先刷新场地获取占用情况'}</Empty>
+    <Panel
+      title="可抢场地"
+      desc={`${date} · 每笔最长 ${venue.rules.max_minutes} 分钟 · 最小 ${venue.rules.block} 分钟`}
+      actions={<ViewSwitch value={view} onChange={change} />}
+      contentClassName="flex flex-col gap-2"
+    >
+      {candidates.length === 0 && (
+        <Empty title="暂无可抢场地">
+          {results.length ? '当前查询结果中没有满足规则的连续空场' : '先刷新场地获取占用情况'}
+        </Empty>
       )}
-      {groups.map(({ start, items }) => (
-        <div key={start} className="flex flex-col gap-2 rounded-lg border border-separator p-2.5">
-          <div className="flex items-center gap-2">
-            <Chip size="sm" variant="soft" color="success">{start} 起</Chip>
-            <span className="text-xs text-muted">
-              {items.length} 块场地 · 最长 {fmtDuration(Math.max(...items.map((item) => duration(item.start, item.end))))}
-            </span>
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            {items.map((item) => {
-              const key = `${item.court}-${item.start}-${item.end}`
-              return (
-                <BusyButton key={key} size="sm" variant="secondary" busy={busy === key}
-                  onPress={() => onReserve(item.court, item.start, item.end)}>
-                  {item.name} · {item.start}-{item.end}
-                </BusyButton>
-              )
-            })}
-          </div>
-        </div>
-      ))}
+      {candidates.length > 0 && view === 'slot' && <SlotView {...props} />}
+      {candidates.length > 0 && view === 'court' && <CourtView {...props} />}
+      {candidates.length > 0 && view === 'matrix' && <MatrixView {...props} />}
+      {candidates.length > 0 && view === 'timeline' && <TimelineView {...props} />}
     </Panel>
+  )
+}
+
+/** 紧凑分段选择器；记住用户最后选择的视图。 */
+function ViewSwitch({ value, onChange }: { value: ViewKind; onChange: (view: ViewKind) => void }) {
+  return (
+    <div className="flex overflow-hidden rounded-field border border-separator" role="tablist">
+      {VIEWS.map((view) => (
+        <button key={view.id} type="button" role="tab" aria-selected={value === view.id}
+          onClick={() => onChange(view.id)}
+          className={`px-2.5 py-1 text-xs transition-colors ${value === view.id
+            ? 'bg-accent-soft font-medium text-accent-soft-foreground'
+            : 'text-muted hover:text-foreground'}`}>
+          {view.label}
+        </button>
+      ))}
+    </div>
   )
 }
 

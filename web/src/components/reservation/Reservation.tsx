@@ -2,7 +2,7 @@ import { Alert, Button } from '@heroui/react'
 import type { App } from '../../state'
 import type { VenueView } from '../../state'
 import { Chip, Dot, Panel, SetupGuide, ToggleButton, useAction } from '../ui'
-import { Availability, Occupancy } from './Availability'
+import { Availability, Occupancy, reserveKey } from './Availability'
 import { AutoPanel } from './AutoPanel'
 import { DatePicker } from './DatePicker'
 import { WatchPanel } from './WatchPanel'
@@ -21,7 +21,7 @@ export function Reservation({ app, venue, notify, onOpenSettings }: {
   const order = app.order
 
   const reserve = (court: string, start: string, end: string) =>
-    run(`reserve:${court}-${start}-${end}`, () => venue.reserve(court, start, end))
+    run(reserveKey(court, start, end), () => venue.reserve(court, start, end))
 
   // 尚未生成完整业务配置：只给出初始化引导，其余内容等配置生成后自动出现。
   if (!config?.ready || !gym) {
