@@ -20,4 +20,6 @@ export const api = {
   orders: () => request<OrdersOutcome>('/api/orders'),
   cancelOrder: (id: string) =>
     request<OrderResult>(`/api/orders/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  autoCancel: (id: string, running: boolean) =>
+    request<OrderResult>(`/api/orders/${encodeURIComponent(id)}/auto-cancel`, send('PUT')({ running })),
 }

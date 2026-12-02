@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
 import { courtSort } from '../lib'
+import type { WatchConfig } from '../api'
 import type { App } from './app'
 
 const VIEW_KEY = 'court-view-venue'
@@ -101,6 +102,11 @@ export function useVenueView(app: App) {
 
   const savePlan = (draft: Record<string, unknown>) => patch({ venue: current, ...draft })
 
+  /** 保存检漏规则；校验与 config.toml 一致，失败时抛出后端给出的原因。 */
+  const saveWatch = async (watch: WatchConfig) => {
+    await patch({ venue: current, watch })
+  }
+
   const job = async (name: string, running: boolean) => {
     if (name === 'vid') return vid(running)
     const result = await api.job(name, { venue: current, running, ...(name === 'refresh' ? { date } : {}) })
@@ -120,7 +126,7 @@ export function useVenueView(app: App) {
   return {
     current, venue, date, offset, jobs: venue ? app.jobs.venues[current] : undefined,
     results, stopping, leakFound: app.leakFound[current], background, config,
-    select, patch, changeDate, savePlan, job, reserve,
+    select, patch, changeDate, savePlan, saveWatch, job, reserve,
   }
 }
 

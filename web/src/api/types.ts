@@ -6,6 +6,16 @@ export type AutoConfig = {
   daily_restart: boolean
 }
 
+/** 检漏规则：星期（0=周一）、场地编号、候选时段与每轮间隔。 */
+export type WatchConfig = {
+  weekdays: number[]
+  courts: string[]
+  start: string
+  end: string
+  duration: number
+  interval: number
+}
+
 export type Rules = {
   block: number
   max_minutes: number
@@ -22,6 +32,8 @@ export type VenueConfig = {
   supports_leak: boolean
   courts: Record<string, string>
   auto: AutoConfig
+  /** 下一次启动检漏时使用的配置；运行中由 jobs.leak.config 给出冻结值。 */
+  watch: WatchConfig
   rules: Rules
   rules_known: boolean
 }
@@ -89,8 +101,8 @@ export type LeakState = {
   done: number
   ok: number
   failed: number
-  /** 两轮查询之间的等待间隔（秒）。 */
-  interval: number
+  /** 本次运行冻结的配置；未运行时为下一次启动将使用的配置。 */
+  config: WatchConfig
   /** 距离下一轮的剩余秒数；本轮进行中或无计划时为 0。 */
   next_in: number
 }
@@ -113,6 +125,8 @@ export type RegisteredTask = {
   /** 实时优先级（调度器实际用于排序的值）。 */
   priority: number
   state: TaskState
+  /** 定时任务（如自动退订）的计划执行时刻（Unix 秒）；普通任务为 null。 */
+  run_at: number | null
 }
 
 export type VidStat = {
@@ -263,6 +277,7 @@ export type Topic =
 
 export type ConfigPatch = {
   venue?: string
+  watch?: WatchConfig
   offset_days?: number
   token?: string
   slot_start?: string
