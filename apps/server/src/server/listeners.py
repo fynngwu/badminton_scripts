@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+import time
 import logging
 import socket
 import threading
@@ -54,8 +56,56 @@ class _BrowserServer(uvicorn.Server):
 
         if not self.should_exit:
             threading.Thread(
-                target=webbrowser.open, args=(url,), daemon=True
+                target=_open_browser, args=(url,), daemon=True
             ).start()
+
+
+def _open_browser(url):
+    webbrowser.open(url, new=2, autoraise=True)
+    if sys.platform != "win32":
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    callback = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.EnumWindows.argtypes = [callback, wintypes.LPARAM]
+    user32.GetWindowTextW.argtypes = [
+        wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    for fn in (user32.IsWindowVisible, user32.IsIconic,
+               user32.SetForegroundWindow):
+        fn.argtypes = [wintypes.HWND]
+    user32.ShowWindowAsync.argtypes = [
+        wintypes.HWND, ctypes.c_int]
+
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        windows = []
+
+        @callback
+        def collect(hwnd, _):
+            title = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(hwnd, title, len(title))
+            if (user32.IsWindowVisible(hwnd)
+                    and title.value.startswith("场馆预约助手")):
+                windows.append(hwnd)
+            return True
+
+        user32.EnumWindows(collect, 0)
+        if windows:
+            if user32.GetForegroundWindow() in windows:
+                return
+            hwnd = windows[0]
+            if user32.IsIconic(hwnd):
+                user32.ShowWindowAsync(hwnd, 9)
+            user32.SetForegroundWindow(hwnd)
+        time.sleep(0.1)
+
+    log.warning("浏览器已打开，但未能确认面板取得前台焦点")
 
 
 def run(app: ASGIApp, host: str = LOOPBACK, port: int = 8000,

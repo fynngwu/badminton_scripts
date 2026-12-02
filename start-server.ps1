@@ -85,5 +85,7 @@ Write-Host '========== Badminton Server ==========' -ForegroundColor DarkCyan
 
 Ensure-Uv
 Sync-Dependencies
-Start-Process -FilePath $env:ComSpec -WorkingDirectory $Root -ArgumentList '/d', '/c', 'call start-collector.cmd'
+Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') `
+    -NoNewWindow -WorkingDirectory $Root `
+    -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f (Join-Path $Root 'start-collector.ps1'))
 Start-Server

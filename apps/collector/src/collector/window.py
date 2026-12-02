@@ -20,7 +20,6 @@ import comtypes
 import win32con
 import win32gui
 import win32process
-from pywinauto.controls.hwndwrapper import HwndWrapper
 from pywinauto.uia_defines import IUIA, NoPatternInterfaceError, get_elem_interface
 from pywinauto.uia_element_info import UIAElementInfo
 from pywinauto.win32functions import SendInput
@@ -87,6 +86,7 @@ def _refresh() -> bool:
     stage = "初始化"
     stage_started = started
     hwnd = original_fg = 0
+    placements = []
     sent = False
     input_attempted = False
 
@@ -149,6 +149,14 @@ def _refresh() -> bool:
         if len(found) != 1:
             raise RuntimeError(f"预约窗口数量={len(found)}，需要唯一窗口")
         hwnd = found[0]
+        owner = hwnd
+        while owner:
+            placements.append((
+                owner,
+                win32gui.GetWindowPlacement(owner),
+                win32gui.IsWindowVisible(owner),
+            ))
+            owner = win32gui.GetWindow(owner, win32con.GW_OWNER)
         log_stage()
 
         stage = "恢复窗口"
@@ -238,13 +246,25 @@ def _refresh() -> bool:
     finally:
         if input_attempted:
             release_inputs()
-        if (original_fg and original_fg != hwnd
-                and win32gui.IsWindow(original_fg)
-                and win32gui.GetForegroundWindow() == hwnd):
+        restore_focus = win32gui.GetForegroundWindow() in {
+            item[0] for item in placements
+        }
+        for window, placement, visible in reversed(placements):
             try:
-                HwndWrapper(original_fg).set_focus()
-                if win32gui.GetForegroundWindow() != original_fg:
-                    log.warning(f"[refresh] 原前台窗口未能恢复: HWND={original_fg}")
+                if not win32gui.IsWindow(window):
+                    continue
+                if win32gui.GetWindowPlacement(window) != placement:
+                    win32gui.SetWindowPlacement(window, placement)
+                if not visible and win32gui.IsWindowVisible(window):
+                    win32gui.ShowWindow(window, win32con.SW_HIDE)
+            except Exception as exc:
+                log.warning(f"[refresh] 恢复窗口状态失败: {exc!r}")
+
+        if (restore_focus and original_fg
+                and win32gui.IsWindow(original_fg)
+                and win32gui.GetForegroundWindow() != original_fg):
+            try:
+                win32gui.SetForegroundWindow(original_fg)
             except Exception as exc:
                 log.warning(f"[refresh] 恢复原前台失败: {exc!r}")
         log.info(f"[refresh] 窗口操作总耗时 {(time.monotonic() - started) * 1000:.0f}ms"
