@@ -209,6 +209,16 @@ async def cancel_order_ep(order_id: str):
     return await engine.cancel_order(order_id)
 
 
+class AutoCancelIn(BaseModel):
+    running: bool
+
+
+@app.put("/api/orders/{order_id}/auto-cancel")
+async def auto_cancel_ep(order_id: str, d: AutoCancelIn):
+    """开场前 15 分钟自动退订：只保存计划与注册定时任务，不立即取消订单。"""
+    return await engine.control_auto_cancel(order_id, d.running)
+
+
 @app.get("/api/stream")
 async def stream_ep():
     def frame(topic, data, seq=None):

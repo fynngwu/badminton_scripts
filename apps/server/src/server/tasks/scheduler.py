@@ -85,8 +85,9 @@ class Scheduler:
                 state = "ready"
             else:
                 state = "waiting"
-            tasks.append({"id": task.id, "name": task.name,
-                          "priority": task.priority, "state": state})
+            # run_at：定时任务（如自动退订）的计划执行时刻，前端据此显示计划时间。
+            tasks.append({"id": task.id, "name": task.name, "priority": task.priority,
+                          "state": state, "run_at": getattr(task, "run_at", None)})
         tasks.sort(key=lambda item: -item["priority"])
         current = self.current
         return {

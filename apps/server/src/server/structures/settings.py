@@ -31,6 +31,7 @@ DEFAULT_SLOTS = {"badminton": ("19:30", "21:30"), "tennis": ("13:00", "14:30")}
 DEFAULT_ICONS = {"badminton": "🏸", "tennis": "🎾"}
 VENUE_CATEGORIES = tuple(DEFAULT_ICONS)
 DEFAULT_DEVICE_PORT = 8766
+AUTO_CANCEL_SECTION = "auto_cancel"
 
 
 def key_of(no: str) -> str:
@@ -318,12 +319,17 @@ class ConfigWrite:
     def apply(self, lines: list[str]) -> list[str]:
         if isinstance(self.value, dict):
             return self._apply_table(lines)
+        if self.value is None:
+            return self._remove(lines)
         if isinstance(self.value, bool):
             rendered = f"{self.key} = {'true' if self.value else 'false'}"
         elif isinstance(self.value, int):
             rendered = f"{self.key} = {self.value}"
         else:
             rendered = f"{self.key} = {_quote(self.value)}"
+        if self.section == AUTO_CANCEL_SECTION:
+            # 订单 ID 一律加引号：纯数字键会被 TOML 解析成整数键。
+            rendered = f"{json.dumps(self.key)} = {float(self.value):g}"
         try:
             start, end = _section_bounds(lines, self.section)
         except RuntimeError:
@@ -338,6 +344,24 @@ class ConfigWrite:
                 pos = i + 1
         lines.insert(pos, rendered)
         return lines
+
+    def _remove(self, lines: list[str]) -> list[str]:
+        """删除表内一行：用于撤销已完成或用户关闭的计划。"""
+        try:
+            start, end = _section_bounds(lines, self.section)
+        except RuntimeError:
+            return lines
+        key = re.escape(self.key)
+        # auto_cancel 的键写成带引号的字符串键，匹配时要同时接受裸键与引号键。
+        pattern = re.compile(rf'^\s*(?:{key}|"{key}")\s*=')
+        body = [line for line in lines[start:end] if not pattern.match(line)]
+        if not any(line.strip() and not line.lstrip().startswith("#") for line in body):
+            # 最后一个键被删除时整张表一并移除（含表头与前后空行），不留下空节。
+            head = start - 1
+            while head > 0 and not lines[head - 1].strip():
+                head -= 1
+            return lines[:head] + lines[end:]
+        return lines[:start] + body + lines[end:]
 
     def _apply_table(self, lines: list[str]) -> list[str]:
         """整段替换 [section.key] 子表：已存在则整体重写，否则追加到文件末尾。"""

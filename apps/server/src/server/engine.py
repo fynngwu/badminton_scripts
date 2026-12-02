@@ -12,7 +12,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from logging.handlers import TimedRotatingFileHandler
 
 from protocol.messages import Credential
@@ -23,6 +23,7 @@ from server.operations import SKIPPED, Operations
 from server.setup import SetupError
 from server.structures import settings as config
 from server.structures.common import ReservationTarget
+from server.structures.order import Order
 from server.structures.job import AutoPlan, LeakRound
 from server.structures.settings import DeviceConfig
 from server.structures.state import Runtime
@@ -665,15 +666,101 @@ class Engine:
             return {"ok": False, "msg": "尚未生成配置：请先自动获取 Token", "kind": "setup",
                     "orders": []}
         result = await self._action(self.ops.refresh_orders, "orders", "刷新订单").wait()
+        if result and result.get("ok"):
+            self._sync_auto_cancel()
         return result or {"ok": False, "kind": "skipped", "msg": "操作已跳过",
                           "orders": []}
+
+    def _sync_auto_cancel(self) -> None:
+        """按刚刷新的订单列表对齐计划：已失效的清理，尚未注册且未到期的补上注册。"""
+        active = {order.id: order for order in self.ops.orders}
+        now = time.time()
+        for order_id, cancel_at in dict(self.runtime.config.auto_cancel).items():
+            order = active.get(order_id)
+            if order is None or cancel_at <= now:
+                log.info("[退订] 订单 %s %s，清理自动退订计划", order_id,
+                         "已不在有效预约中" if order is None else "已过计划时间")
+                self._auto_cancel_remove(order_id)
+            elif not self.runtime.scheduler.registered(f"auto_cancel:{order_id}"):
+                self._auto_cancel_register(order, cancel_at)
 
     async def cancel_order(self, order_id: str) -> dict:
         if not self.runtime.venues:
             return {"ok": False, "msg": "尚未生成配置：请先自动获取 Token", "kind": "setup"}
         result = await self._action(self.ops.cancel_order, "cancel", "取消订单",
                                     order_id).wait()
+        if result and result.get("ok"):
+            # 订单已取消：同一订单的自动退订计划不再有意义。
+            self._auto_cancel_remove(order_id)
         return result or {"ok": False, "kind": "skipped", "msg": "操作已跳过"}
+
+    # ── auto cancel ────────────────────────────────────────
+    # 开场前多久自动退订；只由服务端计算，浏览器不参与计时。
+    CANCEL_LEAD = timedelta(minutes=15)
+
+    def _auto_cancel_at(self, order: Order) -> float:
+        """订单开场前 15 分钟的绝对时间戳；与服务端同一时区。"""
+        return (datetime.fromisoformat(f"{order.date}T{order.target.start}")
+                - self.CANCEL_LEAD).timestamp()
+
+    async def control_auto_cancel(self, order_id: str, running: bool) -> dict:
+        """开启或关闭一笔订单的定时自动退订；关闭只注销计划，不取消真实预约。"""
+        if not running:
+            self._auto_cancel_remove(order_id)
+            return {"ok": True, "msg": "已关闭自动退订"}
+        order = next((row for row in self.ops.orders if row.id == order_id), None)
+        if order is None:
+            return {"ok": False, "msg": "订单列表中找不到该订单，请先刷新订单"}
+        cancel_at = self._auto_cancel_at(order)
+        if cancel_at <= time.time():
+            return {"ok": False, "msg": "已过自动退订时间，请使用「立即取消」"}
+        if self.runtime.scheduler.registered(f"auto_cancel:{order_id}"):
+            return {"ok": True, "msg": "自动退订已在计划中"}
+        self._auto_cancel_register(order, cancel_at)
+        config.write_config(config.ConfigWrite(config.AUTO_CANCEL_SECTION, order_id,
+                                               cancel_at))
+        log.info("[退订] %s %s %s %s-%s 计划于 %s 自动退订", order.venue_name,
+                 order.court_name, order.date, order.target.start, order.target.end,
+                 datetime.fromtimestamp(cancel_at).strftime("%m-%d %H:%M"))
+        return {"ok": True, "msg": "已计划开场前 15 分钟自动退订"}
+
+    def _auto_cancel_register(self, order: Order, cancel_at: float) -> None:
+        self.runtime.scheduler.register(ActionTask(
+            f"auto_cancel:{order.id}", f"{order.court_name} 自动退订", self.ops,
+            self._execute_auto_cancel, order.id,
+            run_at=cancel_at, active_priority=30))
+
+    def _auto_cancel_remove(self, order_id: str) -> None:
+        """注销计划并删除持久化记录；真实订单保持不变。"""
+        self.runtime.scheduler.stop(f"auto_cancel:{order_id}")
+        config.write_config(config.ConfigWrite(
+            config.AUTO_CANCEL_SECTION, order_id, None))
+
+    async def _execute_auto_cancel(self, due_at: float, order_id: str) -> dict:
+        """定时任务入口：执行原有的取消 Operation，并清理本次一次性计划。"""
+        result = await self.ops.cancel_order(due_at, order_id)
+        if result is SKIPPED:
+            return result
+        config.write_config(config.ConfigWrite(config.AUTO_CANCEL_SECTION, order_id, None))
+        log.log(logging.INFO if result.get("ok") else logging.WARNING,
+                "[退订] 订单 %s 自动退订%s：%s", order_id,
+                "成功" if result.get("ok") else "失败", result.get("msg", ""))
+        return result
+
+    async def _restore_auto_cancel(self) -> None:
+        """启动恢复：用真实订单列表对齐计划；过期或已失效的清理，不补发取消请求。"""
+        if not self.runtime.config.auto_cancel or not self.runtime.venues:
+            return
+        try:
+            await self.ops._read_orders()
+        except Exception as exc:
+            # 订单未知不等于已取消：保留计划，用户刷新订单后由 _sync_auto_cancel 补齐。
+            log.warning("[退订] 启动时订单查询失败，保留自动退订计划：%s", exc)
+            return
+        self._sync_auto_cancel()
+        log.info("[退订] 已恢复 %d 条自动退订计划",
+                 sum(1 for order_id in self.runtime.config.auto_cancel
+                     if self.runtime.scheduler.registered(f"auto_cancel:{order_id}")))
 
     # ── lifecycle ──────────────────────────────────────────
     async def start(self):
@@ -690,6 +777,7 @@ class Engine:
         self._link_task = asyncio.create_task(self.link.run(), name="collector-link")
         self.link.on_connected = self._start_initialization
         await self.runtime.scheduler.start()
+        await self._restore_auto_cancel()
 
     async def stop(self):
         await self.runtime.scheduler.shutdown()
