@@ -137,9 +137,3 @@ class AutoTask(Task):
         self.state.phase = "done"
         self.state.msg = f"结束：{result.get('msg', '')}（目标 {plan.court_name}）"
         self.finish(result, reason=FINISH_SUCCESS if result.get("ok") else FINISH_FAILED)
-
-    def describe(self) -> str:
-        phase = AUTO_PHASE.get(self.state.phase, self.state.phase)
-        return (f"{self.plan.date} {self.plan.court_name} "
-                f"{self.plan.target.start}-{self.plan.target.end}"
-                f" · 触发 {self.plan.trigger_at} · 临界 {self.critical_text} · {phase}")

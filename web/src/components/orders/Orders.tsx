@@ -30,10 +30,8 @@ export function Orders({ app, notify, onOpenSettings }: {
     onConfirm: () => void run(`cancel:${order.id}`, async () => {
       try {
         const result = await api.cancelOrder(order.id)
-        if (result.ok) {
-          await api.orders()
-          return result.msg || '取消成功'
-        }
+        // 后端取消成功后已重新读取订单并经 orders.updated 推送，不再重复查询。
+        if (result.ok) return result.msg || '取消成功'
         return { kind: 'warn' as const, msg: result.msg || '取消结果未知，请刷新核对' }
       } catch (error) {
         return { kind: 'warn' as const, msg: `取消结果未知，请刷新订单核对：${errorText(error)}` }

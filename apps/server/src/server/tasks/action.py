@@ -8,15 +8,12 @@ from server.tasks.task import FINISH_FAILED, FINISH_SKIPPED, FINISH_SUCCESS, Tas
 
 
 class ActionTask(Task):
-    def __init__(self, task_id: str, name: str, ops: Operations,
-                 operation, *args,
-                 description: str = "", **kwargs):
+    def __init__(self, task_id: str, name: str, ops: Operations, operation, *args, **kwargs):
         super().__init__(task_id, name, ops)
         self.operation = operation
         self.due_at = time.time()
         self.args = args
         self.kwargs = kwargs
-        self._description = description
 
     def update_priority(self) -> None:
         self.priority = (
@@ -31,6 +28,3 @@ class ActionTask(Task):
             return
         ok = isinstance(result, dict) and result.get("ok") is True
         self.finish(result, reason=FINISH_SUCCESS if ok else FINISH_FAILED)
-
-    def describe(self) -> str:
-        return self._description

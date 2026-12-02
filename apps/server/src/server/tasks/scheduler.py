@@ -85,8 +85,8 @@ class Scheduler:
                 state = "ready"
             else:
                 state = "waiting"
-            tasks.append({"id": task.id, "name": task.name, "priority": task.priority,
-                          "state": state, "description": task.describe()})
+            tasks.append({"id": task.id, "name": task.name,
+                          "priority": task.priority, "state": state})
         tasks.sort(key=lambda item: -item["priority"])
         current = self.current
         return {

@@ -112,11 +112,3 @@ class WatchTask(Task):
             return
         self.state.msg = f"预约结果（继续检漏）：{order.get('msg', '')}"
         self.plan_next_scan()
-
-    def describe(self) -> str:
-        progress = self.state.round
-        if progress.total:
-            return (f"{progress.date} 并发查询 {progress.done}/{progress.total}"
-                    f"（失败 {progress.failed}）")
-        return (f"间隔 {SCAN_INTERVAL:.0f}s · 目标日期 {'、'.join(leak_dates()) or '无'}"
-                f" · {self.state.msg}")

@@ -515,8 +515,7 @@ class Engine:
         """VID 池启停作为普通 ActionTask，与自动模式共享 Operation 时间戳。"""
         operation = self.ops.start_vid_pool if running else self.ops.stop_vid_pool
         task = self._action(operation, f"vid:{'start' if running else 'stop'}",
-                            "启动 VID 池" if running else "停止 VID 池",
-                            description="与自动模式共享 Operation 时间戳")
+                            "启动 VID 池" if running else "停止 VID 池")
         result = await task.wait()
         return result or {"ok": False, "msg": "操作已跳过"}
 
@@ -575,13 +574,11 @@ class Engine:
         for task_id in ids[ACTION_BACKLOG - 1:]:
             self.runtime.scheduler.stop(task_id)
         self._action(self.ops.refresh_courts, f"refresh:{venue}:{date}",
-                     f"刷新 {gym.label}", venue, date,
-                     description=f"{date} · {len(gym.courts)} 块场地")
+                     f"刷新 {gym.label}", venue, date)
         return {"ok": True, "total": len(gym.courts)}
 
     def _action(self, operation, key: str, name: str, *args,
-                description: str = "", sequence: bool = True,
-                **kwargs) -> ActionTask:
+                sequence: bool = True, **kwargs) -> ActionTask:
         """创建并注册一次性操作任务；key 标识这类操作。
 
             手动预约按预约目标唯一注册（sequence=False），其余操作追加序号。
@@ -591,9 +588,7 @@ class Engine:
             task_id = f"{key}:{self._action_seq}"
         else:
             task_id = key
-        task = ActionTask(task_id, name, self.ops,
-                          operation, *args,
-                          description=description, **kwargs)
+        task = ActionTask(task_id, name, self.ops, operation, *args, **kwargs)
         self.runtime.scheduler.register(task)
         return task
 
@@ -626,8 +621,7 @@ class Engine:
                     "label": "⏳ 该时段已在提交", "msg": "同一时段已有请求在飞"}
         self._action(self.ops.reserve, task_id,
                      f"手动预约 {court.name} {start}-{end}",
-                     target, description=f"{date} {gym.name} {court.name} {start}-{end}",
-                     sequence=False, venue=venue, date=date, scope="manual")
+                     target, sequence=False, venue=venue, date=date, scope="manual")
         return {"accepted": True, "venue": venue, "gym": gym.name,
                 "court": court.no, "name": court.name,
                 "start": start, "end": end, "date": date}
@@ -647,8 +641,7 @@ class Engine:
         if not self.runtime.venues:
             return {"ok": False, "msg": "尚未生成配置：请先自动获取 Token", "kind": "setup",
                     "orders": []}
-        result = await self._action(self.ops.refresh_orders, "orders", "刷新订单",
-                                    description="查询服务端订单列表").wait()
+        result = await self._action(self.ops.refresh_orders, "orders", "刷新订单").wait()
         return result or {"ok": False, "kind": "skipped", "msg": "操作已跳过",
                           "orders": []}
 
@@ -656,8 +649,7 @@ class Engine:
         if not self.runtime.venues:
             return {"ok": False, "msg": "尚未生成配置：请先自动获取 Token", "kind": "setup"}
         result = await self._action(self.ops.cancel_order, "cancel", "取消订单",
-                                    order_id,
-                                    description=f"取消订单 {order_id}").wait()
+                                    order_id).wait()
         return result or {"ok": False, "kind": "skipped", "msg": "操作已跳过"}
 
     # ── lifecycle ──────────────────────────────────────────

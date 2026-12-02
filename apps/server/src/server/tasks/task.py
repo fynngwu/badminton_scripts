@@ -78,7 +78,3 @@ class Task(ABC):
         if self._finished is None:
             self._finished = asyncio.get_running_loop().create_future()
         return await asyncio.shield(self._finished)
-
-    def describe(self) -> str:
-        """调度面板显示的任务详情；默认没有补充说明。"""
-        return ""
