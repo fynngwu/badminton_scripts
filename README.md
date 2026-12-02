@@ -26,9 +26,9 @@ Double-click `start.cmd` in the project root, or run it from a terminal:
 .\start.cmd
 ```
 
-It installs uv into `%USERPROFILE%\.local\bin` with the official installer when needed, adds that directory to the user PATH and the current process PATH, runs `uv python install 3.11`, and syncs the Server dependencies with `uv sync --package badminton-server`. It then runs the Server in the foreground; press `Ctrl+C` to stop it.
+It installs uv into `%USERPROFILE%\.local\bin` with the official installer when needed, adds that directory to the user PATH and the current process PATH, runs `uv python install 3.11`, and syncs the Server dependencies with `uv sync --project apps/server --python 3.11`. It then runs the Server in the foreground; press `Ctrl+C` to stop it.
 
-Windows serves the committed `web_dist` and needs no Node.js. The Server and Collector use separate `.venv-server` and `.venv-collector` environments while sharing the uv installation and download cache.
+Windows serves the committed `web_dist` and needs no Node.js. The Server and Collector are independent Python 3.11 projects with their own `uv.lock` and `.venv` under `apps/server` and `apps/collector`. They share the uv installation and download cache.
 
 The Windows launcher starts the Collector in a separate window after preparing the Server environment. The Server connects to `ws://127.0.0.1:8766/device` by default, without Tailscale. Stop each window with Ctrl+C. Use `start-collector.cmd` alone for a remote Server. An existing `[device] host` is preserved; set it to `127.0.0.1` for local deployment.
 
@@ -47,7 +47,7 @@ The launcher checks the real state of each step, so repeated runs only do the wo
 1. Requires Clash Verge Rev and stops with a clear message when it is absent.
 2. Installs uv into `%USERPROFILE%\.local\bin` with the official installer when needed, then adds that directory to the user PATH and to the current process PATH.
 3. Frees the Collector ports (8080, 8765, 8766), which are reserved for the Collector. Every process listening on one of them is force-stopped, printed with its PID and ports; if a port is still in use afterwards, the launcher stops.
-4. Runs `uv python install 3.11` and `uv sync --package badminton-collector --python 3.11` in the independent Collector environment.
+4. Runs `uv python install 3.11` and `uv sync --project apps/collector --python 3.11` in the independent Collector environment.
 5. Generates the mitmproxy CA into `%USERPROFILE%\.mitmproxy` when missing. The first time it is trusted, the launcher explains its purpose and asks for confirmation; only then does it request administrator rights and add the certificate to `LocalMachine\Root` with `certutil`.
 6. Injects the reservation proxy and rule into the Clash Verge global script `profiles\Script.js`. Existing proxy settings and script logic are preserved, the original file is backed up on first use, and Clash Verge restarts only when the script actually changed.
 7. Runs the Collector in the foreground. The Collector starts and stops mitmdump itself, needs no configuration file, and uses the fixed ports above: mitmproxy on `127.0.0.1:8080`, credential inbox on `127.0.0.1:8765`, and the device channel on `0.0.0.0:8766` for the Server to dial over Tailscale. Press `Ctrl+C` to stop it.
@@ -86,6 +86,17 @@ Account details, venues and courts are never typed by hand. After the Server com
 3. Otherwise the Server logs `尚无业务配置，自动获取 Token` and asks the Collector to refresh the Token once; the credentials it reports are then used as in step 2.
 
 Only one initialization runs at a time. If the Collector is offline at startup, the Server keeps re-dialing in the background and initializes on the first successful connection. A failed fetch is logged with its reason (for example `采集端未连接` or `获取 Token 超时`) and there is no automatic retry after it; click `自动获取 Token` on the page to try again, and `同步配置` to regenerate the business configuration from the current credentials. Existing `[device]`, `offset_days` and `[venues.*.auto]` values are kept; a failed sync keeps the previous file and shows the reason in the log and the page.
+
+## Dependency Maintenance
+
+Regenerate the two independent lockfiles after editing their project dependencies:
+
+```bash
+uv lock --project apps/server --python 3.11
+uv lock --project apps/collector --python 3.11
+```
+
+Commit both lockfiles. The Collector targets Windows; the Server targets Linux and Windows.
 
 ## Connectivity Check
 

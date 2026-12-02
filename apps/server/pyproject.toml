@@ -2,7 +2,7 @@
 name = "badminton-server"
 version = "0.1.0"
 description = "场馆预约助手主服务：页面、任务调度、订单与设备通信"
-requires-python = ">=3.11"
+requires-python = "==3.11.*"
 dependencies = [
     "fastapi",
     "uvicorn",
@@ -14,8 +14,11 @@ dependencies = [
     "badminton-protocol",
 ]
 
+[tool.uv]
+environments = ["sys_platform == 'linux'", "sys_platform == 'win32'"]
+
 [tool.uv.sources]
-badminton-protocol = { workspace = true }
+badminton-protocol = { path = "../../packages/protocol", editable = true }
 
 [build-system]
 requires = ["setuptools>=68"]

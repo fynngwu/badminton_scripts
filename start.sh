@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-export UV_PROJECT_ENVIRONMENT="$PWD/.venv-server"
 
 if command -v uv >/dev/null 2>&1; then
     uv_exe=uv
@@ -20,5 +19,5 @@ echo "[server] Building frontend..."
     npm run build
 )
 
-exec "$uv_exe" run --package badminton-server -- python -m server.app \
+exec "$uv_exe" run --project apps/server --python 3.11 -- python -m server.app \
     --data-dir . --config-template apps/server/config.example.toml "$@"

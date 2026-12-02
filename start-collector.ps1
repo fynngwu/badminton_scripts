@@ -34,7 +34,6 @@ $DevicePort = 8766
 $CollectorPorts = @($MitmPort, $InboxPort, $DevicePort)
 
 Set-Location -LiteralPath $Root
-$env:UV_PROJECT_ENVIRONMENT = Join-Path $Root '.venv-collector'
 
 function Step($message) { Write-Host "[collector] $message" -ForegroundColor Cyan }
 function Ok($message)   { Write-Host "[ OK ] $message" -ForegroundColor Green }
@@ -144,7 +143,7 @@ function Sync-Dependencies {
     & uv python install 3.11
     if ($LASTEXITCODE -ne 0) { Fail 'uv python install 3.11 失败，请检查网络连接' }
     Step '同步 badminton-collector 依赖'
-    & uv sync --package badminton-collector --python 3.11
+    & uv sync --project apps/collector --python 3.11
     if ($LASTEXITCODE -ne 0) { Fail 'uv sync 失败，请检查上方 uv 输出' }
     Ok '依赖已同步'
 }
@@ -199,7 +198,7 @@ function Test-Trusted([string]$Thumbprint) {
 # 无头启动一个 mitmdump，让它按官方机制创建 ~/.mitmproxy 下的 CA，随后立即结束。
 # listen-port 0 由系统分配空闲端口，不占用采集端要用的 8080。
 function New-Certificate {
-    $mitmdump = Join-Path $env:UV_PROJECT_ENVIRONMENT 'Scripts\mitmdump.exe'
+    $mitmdump = Join-Path $Root 'apps\collector\.venv\Scripts\mitmdump.exe'
     if (-not (Test-Path -LiteralPath $mitmdump)) { Fail "未找到 $mitmdump；请先同步项目依赖" }
     Step '生成 mitmproxy CA（仅首次运行，约 10 秒）'
     $process = Start-Process -FilePath $mitmdump -PassThru -NoNewWindow -ArgumentList @(
@@ -389,7 +388,7 @@ function Start-Collector {
     Write-Host ''
     Write-Host '启动采集端，请保持本窗口打开（Ctrl+C 结束）。' -ForegroundColor Green
     Write-Host ''
-    & uv run --no-sync --package badminton-collector -- python -m collector.app
+    & uv run --no-sync --project apps/collector -- python -m collector.app
     exit $LASTEXITCODE
 }
 

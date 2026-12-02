@@ -17,7 +17,6 @@ $Root        = Split-Path -Parent $MyInvocation.MyCommand.Path
 $UvDirectory = Join-Path $env:USERPROFILE '.local\bin'
 
 Set-Location -LiteralPath $Root
-$env:UV_PROJECT_ENVIRONMENT = Join-Path $Root '.venv-server'
 
 function Step($message) { Write-Host "[server] $message" -ForegroundColor Cyan }
 function Ok($message)   { Write-Host "[ OK ] $message" -ForegroundColor Green }
@@ -63,13 +62,13 @@ function Ensure-Uv {
 }
 
 # ── 2. Python 与项目依赖 ────────────────────────────────────────────────
-# 主服务使用独立的 .venv-server，与采集端共享 uv 下载缓存。
+# 独立 Server project 使用 apps/server/.venv，共享 uv 下载缓存。
 function Sync-Dependencies {
     Step '确保 Python 3.11 可用'
     & uv python install 3.11
     if ($LASTEXITCODE -ne 0) { Fail 'uv python install 3.11 失败，请检查网络连接' }
     Step '同步 badminton-server 依赖'
-    & uv sync --package badminton-server --python 3.11
+    & uv sync --project apps/server --python 3.11
     if ($LASTEXITCODE -ne 0) { Fail 'uv sync 失败，请检查上方 uv 输出' }
     Ok '依赖已同步'
 }
@@ -80,7 +79,7 @@ function Start-Server {
     Write-Host ''
     Write-Host '启动主服务，请保持本窗口打开（Ctrl+C 结束）。' -ForegroundColor Green
     Write-Host ''
-    & uv run --no-sync --package badminton-server -- python -m server.app --data-dir . --config-template apps/server/config.example.toml @Arguments
+    & uv run --no-sync --project apps/server -- python -m server.app --data-dir . --config-template apps/server/config.example.toml @Arguments
     exit $LASTEXITCODE
 }
 
