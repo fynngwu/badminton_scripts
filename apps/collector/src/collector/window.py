@@ -300,11 +300,6 @@ def _refresh() -> bool:
         log.critical(f"[refresh] 中止于「{stage}」：{type(exc).__name__}: {exc!r}\n"
                      f"{traceback.format_exc()}")
     finally:
-        try:
-            if win32gui.IsWindow(hwnd) and not win32gui.IsIconic(hwnd):
-                win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
-        except Exception as exc:
-            log.warning(f"[refresh] 最小化预约窗口失败: {exc!r}")
         if input_attempted:
             release_inputs()
         if locked:
@@ -319,7 +314,9 @@ def _refresh() -> bool:
             else:
                 log.critical(f"[refresh] 输入独占释放失败（GetLastError={release_error}）；"
                              "worker 退出时 Windows 会恢复，或按 Ctrl+Alt+Del")
-        if original_fg and original_fg != hwnd and win32gui.IsWindow(original_fg):
+        if (original_fg and original_fg != hwnd
+                and win32gui.IsWindow(original_fg)
+                and win32gui.GetForegroundWindow() == hwnd):
             try:
                 HwndWrapper(original_fg).set_focus()
                 if win32gui.GetForegroundWindow() != original_fg:
