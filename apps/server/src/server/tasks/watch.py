@@ -43,15 +43,12 @@ class WatchTask(Task):
         self.state.next_scan_at = self.next_scan_at
 
     def target_dates(self) -> list[str]:
-        """检漏目标日期：最近三天内配置的星期；已有有效预约的日期跳过。
-
-            20 点前看今明两天，20 点后多看一天。
-        """
         now = datetime.now()
         booked = self.ops.booked_dates_in(self.venue)
+        offsets = (1, 2) if now.hour >= 20 else (0, 1)
         return [
             date.isoformat()
-            for i in range(3 if now.hour >= 20 else 2)
+            for i in offsets
             if (date := now.date() + timedelta(days=i)).weekday() in self.config.weekdays
             and date.isoformat() not in booked
         ]
@@ -69,10 +66,8 @@ class WatchTask(Task):
         try:
             orders = await self.ops.refresh_orders(time.time())
             if orders is SKIPPED or not orders.get("ok"):
-                # 查询被去重或失败：本轮没有可用结果，等待下一轮。
                 self.state.msg = "订单核对失败：" + (
                     "操作已跳过" if orders is SKIPPED else str(orders.get("msg")))
-                self.plan_next_scan()
                 return
             gym = self.runtime.venue(self.venue)
             courts = tuple(gym.courts[no] for no in self.config.courts if no in gym.courts)
@@ -85,16 +80,16 @@ class WatchTask(Task):
                     time.time(), self.venue, date, courts, slots, self.state.round)
                 if result is SKIPPED:
                     self.state.msg = "本轮查询已跳过"
-                    self.plan_next_scan()
                     return
                 if result["found"] is not None:
                     self.state.scanning = False
                     await self._reserve(result["target"], result["found"])
                     return
             self.state.msg = "本轮未发现可约场地"
-            self.plan_next_scan()
         finally:
             self.state.scanning = False
+            if not self.completed:
+                self.plan_next_scan()
 
     async def _reserve(self, target: ReservationTarget, found: dict) -> None:
         venue = self.runtime.venue(self.venue)
@@ -120,4 +115,3 @@ class WatchTask(Task):
             self.finish(order, reason=FINISH_SUCCESS)
             return
         self.state.msg = f"预约结果（继续检漏）：{order.get('msg', '')}"
-        self.plan_next_scan()

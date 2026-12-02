@@ -1,6 +1,6 @@
 import { useState, type JSX, type ReactNode } from 'react'
 import {
-  Button, Drawer, Label, ListBox, Select, Tooltip, useMediaQuery,
+  Button, Drawer, Tooltip, useMediaQuery,
 } from '@heroui/react'
 import type { Config } from '../api'
 import { useThemePreference } from './theme'
@@ -101,24 +101,19 @@ function VenueSelect({ config, current, onChange }: {
   onChange: (venue: string) => void
 }) {
   return (
-    <Select className="w-36 shrink-0" aria-label="切换场馆" value={current || null}
-      onChange={(value) => value != null && onChange(String(value))}>
-      <Label className="sr-only">场馆</Label>
-      <Select.Trigger>
-        <Select.Value />
-        <Select.Indicator />
-      </Select.Trigger>
-      <Select.Popover>
-        <ListBox>
-          {config.venue_order.map((key) => (
-            <ListBox.Item key={key} id={key} textValue={config.venues[key].name}>
-              {config.venues[key].icon} {config.venues[key].name}
-              <ListBox.ItemIndicator />
-            </ListBox.Item>
-          ))}
-        </ListBox>
-      </Select.Popover>
-    </Select>
+    <div className="flex shrink-0 gap-1 rounded-lg bg-field p-1"
+      aria-label="切换场馆" role="group">
+      {config.venue_order.map((key) => (
+        <button key={key} type="button" aria-pressed={current === key}
+          onClick={() => onChange(key)}
+          className={`whitespace-nowrap rounded-md px-3 py-1.5 text-sm ${
+            current === key ? 'bg-default font-medium text-foreground'
+              : 'text-muted hover:text-foreground'
+          }`}>
+          {config.venues[key].icon}{' '}{key === 'badminton' ? '羽毛球' : '网球'}
+        </button>
+      ))}
+    </div>
   )
 }
 

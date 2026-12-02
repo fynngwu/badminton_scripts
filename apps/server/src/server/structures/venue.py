@@ -131,7 +131,7 @@ class Venue:
 
     @property
     def supports_leak(self) -> bool:
-        return self.category == "badminton"
+        return True
 
     def booking_rules(self) -> BookingRules:
         """查询规则到达前用默认格；不读取用户配置的时段。"""

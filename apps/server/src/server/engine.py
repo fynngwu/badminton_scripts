@@ -35,10 +35,6 @@ from server.utils.timefmt import hm_minutes
 
 log = logging.getLogger("court")
 
-# 每类 ActionTask 最多保留的未结束任务数（同一操作只保留最近一次请求）。
-ACTION_BACKLOG = 3
-
-
 @dataclass
 class Tuning:
     token_refresh_timeout_sec: float = 5.0
@@ -581,11 +577,10 @@ class Engine:
         return {"ok": True}
 
     async def _control_refresh(self, venue: str, running: bool, **options) -> dict:
-        ids = [task.id for task in self.runtime.scheduler.tasks.values()
-               if task.id.startswith(f"refresh:{venue}:")]
         if not running:
-            for task_id in ids:
-                self.runtime.scheduler.stop(task_id)
+            for task_id in list(self.runtime.scheduler.tasks):
+                if task_id.startswith(f"refresh:{venue}:"):
+                    self.runtime.scheduler.stop(task_id)
             return {"ok": True, "msg": "场地刷新已停止"}
         gym = self.runtime.venue(venue)
         if not self.runtime.token:
@@ -593,9 +588,6 @@ class Engine:
         if not gym.courts:
             return {"ok": False, "msg": f"config.toml 未配置 {gym.name} 的场地"}
         date = options.get("date") or self.runtime.target_date(venue)
-        # 刷新队列只保留最近一次请求，避免连续点击堆积。
-        for task_id in ids[ACTION_BACKLOG - 1:]:
-            self.runtime.scheduler.stop(task_id)
         self._action(self.ops.refresh_courts, f"refresh:{venue}:{date}",
                      f"刷新 {gym.label}", venue, date)
         return {"ok": True, "total": len(gym.courts)}
@@ -679,10 +671,12 @@ class Engine:
 
     # ── auto cancel ────────────────────────────────────────
     async def control_auto_cancel(self, order_id: str, running: bool) -> dict:
+        task_id = f"auto_cancel:{order_id}"
+        task = self.runtime.scheduler.get(task_id)
         if not running:
             self._auto_cancel_remove(order_id)
             return {"ok": True, "msg": "已关闭自动退订"}
-        if self.runtime.scheduler.registered(f"auto_cancel:{order_id}"):
+        if task and not task.stop_requested:
             return {"ok": True, "msg": "自动退订已在计划中"}
         order = next((row for row in self.ops.orders if row.id == order_id), None)
         if order is None:
@@ -692,7 +686,13 @@ class Engine:
         if cancel_at <= time.time():
             return {"ok": False, "msg": "已过自动退订时间，请使用「立即取消」"}
         self._save_auto_cancel({**self.runtime.config.auto_cancel, order_id: cancel_at})
-        self._auto_cancel_register(order_id, cancel_at, order.court_name)
+        if task is None:
+            self._auto_cancel_register(order_id, cancel_at, order.court_name)
+        else:
+            task.run_at = cancel_at
+            task.stop_requested = False
+            task.update_priority()
+            self.publish_jobs()
         return {"ok": True, "msg": "已计划开场前 15 分钟自动退订"}
 
     def _save_auto_cancel(self, plans: dict[str, int]) -> None:
@@ -713,10 +713,7 @@ class Engine:
 
     async def _execute_auto_cancel(self, due_at: float, order_id: str):
         try:
-            result = await self.ops.cancel_order(due_at, order_id)
-            if result is not SKIPPED:
-                log.info("[退订] 订单 %s：%s", order_id, result.get("msg", ""))
-            return result
+            return await self.ops.cancel_order(due_at, order_id)
         finally:
             self._auto_cancel_remove(order_id)
 
