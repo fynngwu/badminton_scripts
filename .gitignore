@@ -47,3 +47,4 @@ backup-*/
 # 采集端本地数据目录与部署状态
 .collector/
 .setup-state/
+uv.lock
