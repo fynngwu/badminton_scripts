@@ -1,18 +1,26 @@
-# Badminton Scripts
+# 场馆预约助手
 
-## Quick Start (Windows)
+## 1. Windows 本地部署
 
-### Requirements
+### 环境准备
 
-- Windows 10 or 11
+- Windows 10 / 11
 - Git
-- Clash Verge Rev, installed and configured
-- Internet access
+- Clash Verge Rev（已安装并配置）
+- 企业微信（已登录）
 
-Python, uv, Node.js and npm do not need to be
-installed manually.
+无需手动安装 Python、uv、Node.js 和 npm。
 
-### Install and Run
+### 启动前准备
+
+1. 启动 Clash Verge Rev。
+2. 登录企业微信。
+3. 在企业微信中打开场馆预约页面，进入场地预约列表。
+4. 保持预约窗口打开，可以最小化，但不要关闭。
+
+采集端需要通过企业微信预约窗口获取和刷新 Token。
+
+### 安装与启动
 
 ```powershell
 git clone -b main https://github.com/fynngwu/badminton_scripts.git
@@ -20,28 +28,32 @@ cd badminton_scripts
 .\start.cmd
 ```
 
-On the first startup, approve the mitmproxy certificate
-only if you trust the local proxy.
+首次启动时，确认信任本地代理后允许安装 mitmproxy 证书。
 
-Open http://127.0.0.1:8000/ in your browser.
+启动脚本自动完成：
 
-The launcher automatically:
+- 安装 uv 和 Python 3.11。
+- 检测并修复 Python 环境。
+- 安装项目依赖。
+- 启动 Server 和 Collector。
+- 自动打开浏览器。
+- 自动获取凭证并生成场馆配置。
 
-- Installs uv and Python 3.11.
-- Detects and repairs broken Python installations.
-- Creates or repairs virtual environments.
-- Installs project dependencies.
-- Starts the Server and Collector.
-- Initializes configuration when credentials are available.
+网页地址：http://127.0.0.1:8000/
 
-Keep both terminal windows open.
-Press Ctrl+C in each window to stop the applications.
+运行期间保持两个终端及企业微信预约窗口开启。
 
-## Remote Deployment (Ubuntu + Windows)
+停止服务时，在两个终端分别按 Ctrl+C。
 
-### Windows Collector
+## 2. Ubuntu + Windows 分布式部署
 
-Install Git, Clash Verge Rev and Tailscale.
+Windows 运行 Collector，Ubuntu 运行 Server，两台设备通过 Tailscale 连接。
+
+### Windows 采集端
+
+安装 Git、Clash Verge Rev、企业微信和 Tailscale。
+
+登录企业微信并打开场馆预约页面，然后执行：
 
 ```powershell
 git clone -b main https://github.com/fynngwu/badminton_scripts.git
@@ -49,17 +61,18 @@ cd badminton_scripts
 .\start-collector.cmd
 ```
 
-### Ubuntu Server
+保持采集端和企业微信预约窗口运行。
 
-Install system dependencies:
+### Ubuntu 服务端
+
+安装系统依赖：
 
 ```bash
 sudo apt update
 sudo apt install -y git curl nodejs npm
 ```
 
-Install Tailscale and connect both machines
-to the same tailnet.
+安装 Tailscale，确保两台设备加入同一网络。
 
 ```bash
 git clone -b main https://github.com/fynngwu/badminton_scripts.git
@@ -67,19 +80,18 @@ cd badminton_scripts
 bash start.sh
 ```
 
-Select the Collector device when prompted.
+根据提示选择 Windows 采集端设备。
 
-Open http://127.0.0.1:8000/ in your browser.
+网页地址：http://127.0.0.1:8000/
 
-Restrict TCP port 8766 to the Server device using
-Windows Firewall and Tailscale access controls.
-Do not expose it to untrusted networks.
+通过 Windows 防火墙和 Tailscale 访问控制，
+仅允许 Server 访问采集端的 8766 端口。
 
-## Configuration
+## 3. 配置文件
 
-The Server automatically creates `config.toml`.
+Server 自动生成 config.toml，无需手动填写业务配置。
 
-For local Windows deployment:
+Windows 本地部署：
 
 ```toml
 [device]
@@ -87,46 +99,45 @@ host = "127.0.0.1"
 port = 8766
 ```
 
-For remote deployment, use the Collector's Tailscale IP.
+分布式部署时，host 为 Windows 采集端的 Tailscale IP。
 
-Clear the device host and restart the Server to
-select another Collector.
+如需重新选择采集端，清空 host 后重启 Server。
 
-## Update
+配置文件与运行日志不会提交到 Git。
 
-Stop the running applications before updating.
+## 4. 更新程序
+
+停止正在运行的服务，在仓库目录执行：
 
 ```bash
 git switch main
 git pull --ff-only origin main
 ```
 
-Restart using the same launcher.
+重新执行对应的启动脚本即可。
 
-Local configuration and logs are ignored by Git.
+## 5. 常见问题
 
-## Troubleshooting
+- 启动时连接采集端失败：采集端可能尚未完成启动，Server 会自动重连。
+- Token 获取失败：检查企业微信是否登录、预约窗口是否打开、Clash Verge Rev 是否正常运行。
+- 场馆配置未生成：在网页系统设置中重新获取 Token 或同步配置。
+- Python 环境异常：重新运行启动脚本，自动修复环境。
+- 端口占用：采集端启动脚本会自动清理 8080、8765、8766 端口。
 
-- Collector offline: check the Collector window,
-  device address and network connection.
-- Python errors: close both applications and
-  restart the launcher to repair the environment.
-- Credential initialization failed: retry using
-  the controls in the web interface.
-- Port conflicts: check the startup output.
-  The Collector automatically releases ports
-  8080, 8765 and 8766.
+Server 日志：logs/
 
-Server logs are stored in `logs/`.
+Collector 日志：collector.log
 
-Health check: http://127.0.0.1:8000/api/health
+健康检查：http://127.0.0.1:8000/api/health
 
-## Restore Clash Configuration
+## 6. 恢复 Clash 配置
+
+Windows 中执行：
 
 ```powershell
 .\start-collector.cmd -RestoreClash
 ```
 
-This restores the original Clash extension script.
-The installed proxy CA can be removed separately
-from the Windows trusted root certificate store.
+该命令恢复原有 Clash 扩展脚本。
+
+如需卸载 mitmproxy 证书，请在 Windows 证书管理器中单独删除。
