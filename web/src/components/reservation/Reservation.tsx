@@ -16,7 +16,7 @@ export function Reservation({ app, venue, notify, onOpenSettings }: {
 }) {
   // 顶部两个面板各自持有操作忙碌状态，这里只负责日期切换与场地刷新。
   const { busy, run } = useAction(notify)
-  const { config, venue: gym, date, jobs, results } = venue
+  const { config, venue: gym, date, offset, jobs, results } = venue
   const refresh = jobs?.refresh || { running: false }
   const order = app.order
 
@@ -45,11 +45,10 @@ export function Reservation({ app, venue, notify, onOpenSettings }: {
 
       <Panel contentClassName="flex flex-col gap-3">
         <div className="flex flex-wrap items-center gap-3">
-          <DatePicker offset={gym.offset_days} targetDate={date}
-            onChange={(offset) => void run('offset', () => venue.changeOffset(offset))} />
+          <DatePicker offset={offset} targetDate={date} onChange={venue.changeDate} />
           <div className="ml-auto flex flex-wrap items-center gap-2">
-            <Button size="sm" variant="secondary" isDisabled={busy === 'offset'}
-              onPress={() => void run('offset', () => venue.shiftOffset())}>
+            <Button size="sm" variant="secondary"
+              onPress={() => venue.changeDate((offset + 1) % 3)}>
               下一日期
             </Button>
             <ToggleButton running={refresh.running} label="刷新场地" busy={busy === 'refresh'}

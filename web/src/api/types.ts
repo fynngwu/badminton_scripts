@@ -50,11 +50,25 @@ export type Applied = {
   elapsed_ms?: number
 }
 
+/** 本次自动任务启动时冻结的计划快照；运行期间不随配置热更新变化。 */
+export type AutoPlan = {
+  venue: string
+  venue_name: string
+  date: string
+  court_no: string
+  court_name: string
+  start: string
+  end: string
+  trigger_at: string
+}
+
 export type AutoState = {
   running: boolean
   phase: string
   msg: string
   applied: Applied[]
+  /** 已启动过的计划；任务结束后保留到下次启动，从未启动过为 null。 */
+  plan: AutoPlan | null
 }
 
 export type RefreshState = {
@@ -75,6 +89,10 @@ export type LeakState = {
   done: number
   ok: number
   failed: number
+  /** 两轮查询之间的等待间隔（秒）。 */
+  interval: number
+  /** 距离下一轮的剩余秒数；本轮进行中或无计划时为 0。 */
+  next_in: number
 }
 
 export type VenueJobs = {

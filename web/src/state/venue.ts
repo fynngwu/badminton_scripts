@@ -4,6 +4,7 @@ import { courtSort } from '../lib'
 import type { App } from './app'
 
 const VIEW_KEY = 'court-view-venue'
+const DATE_KEY = 'court-view-dates'
 
 const JOB_LABEL: Record<string, string> = { auto: '全自动', refresh: '场地刷新', leak: '检漏模式' }
 
@@ -14,9 +15,26 @@ export async function vid(running: boolean) {
   return result.started ? 'VID 已启动' : 'VID 已停止'
 }
 
-/** 页面当前显示的场馆；选择只保存在本浏览器会话，服务端不保存。 */
+/** 相对今天的日期偏移（0 今天 / 1 明天 / 2 后天）对应的日期。 */
+export function dateOfOffset(offset: number): string {
+  const date = new Date()
+  date.setDate(date.getDate() + offset)
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+function readDates(): Record<string, number> {
+  try {
+    return JSON.parse(sessionStorage.getItem(DATE_KEY) || '{}')
+  } catch {
+    return {}
+  }
+}
+
+/** 页面当前显示的场馆与浏览日期；两者都只保存在本浏览器会话，服务端不保存。 */
 export function useVenueView(app: App) {
   const [current, setCurrent] = useState(() => sessionStorage.getItem(VIEW_KEY) || '')
+  const [dates, setDates] = useState<Record<string, number>>(readDates)
 
   useEffect(() => {
     const config = app.config
@@ -33,7 +51,9 @@ export function useVenueView(app: App) {
 
   const config = app.config
   const venue = config?.venues[current] || null
-  const date = venue?.target_date || ''
+  // 浏览日期仅供刷新场地与手动预约；未浏览过该场馆时取自动任务配置的偏移。
+  const offset = dates[current] ?? venue?.offset_days ?? 0
+  const date = venue ? dateOfOffset(offset) : ''
 
   const results = useMemo(() => Object.values(app.courts)
     .filter((result) => result.venue === current && result.date === date)
@@ -70,15 +90,13 @@ export function useVenueView(app: App) {
     return result
   }
 
-  const changeOffset = async (offset: number) => {
-    const result = await patch({ venue: current, offset_days: offset })
-    return `日期已切换：${result.venues?.[current] || ''}`
-  }
-
-  /** 目标日期在「今天 / 明天 / 后天」之间循环。 */
-  const shiftOffset = async () => {
-    const result = await patch({ venue: current, offset_days: ((venue?.offset_days ?? 0) + 1) % 3 })
-    return `日期已切换：${result.venues?.[current] || ''}`
+  /** 切换浏览日期只改本地状态，不写 offset_days，不影响自动任务的目标日期。 */
+  const changeDate = (next: number) => {
+    setDates((value) => {
+      const updated = { ...value, [current]: next }
+      sessionStorage.setItem(DATE_KEY, JSON.stringify(updated))
+      return updated
+    })
   }
 
   const savePlan = (draft: Record<string, unknown>) => patch({ venue: current, ...draft })
@@ -100,9 +118,9 @@ export function useVenueView(app: App) {
   }
 
   return {
-    current, venue, date, jobs: venue ? app.jobs.venues[current] : undefined,
+    current, venue, date, offset, jobs: venue ? app.jobs.venues[current] : undefined,
     results, stopping, leakFound: app.leakFound[current], background, config,
-    select, patch, changeOffset, shiftOffset, savePlan, job, reserve,
+    select, patch, changeDate, savePlan, job, reserve,
   }
 }
 

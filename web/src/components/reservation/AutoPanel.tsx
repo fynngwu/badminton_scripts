@@ -22,7 +22,7 @@ export function AutoPanel({ venue, notify }: {
   // 草稿按场馆保存；其余字段始终取最新的服务端配置。
   const { draft, dirty } = plan.get(current, gym.auto)
   const planValue = mergePlan(gym.auto, draft, dirty)
-  const auto = venue.jobs?.auto || { running: false, phase: 'idle', msg: '', applied: [] }
+  const auto = venue.jobs?.auto || { running: false, phase: 'idle', msg: '', applied: [], plan: null }
   // 旧任务已提交停止请求但仍在安全退出：面板显示停止中，并禁止重复启动。
   const stopping = stoppingTask(venue, `auto:${current}`)
 
