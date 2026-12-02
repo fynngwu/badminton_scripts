@@ -1,3 +1,4 @@
+
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
@@ -11,6 +12,13 @@ else
             UV_UNMANAGED_INSTALL="$PWD/.uv" sh
     fi
 fi
+
+echo "[server] Building frontend..."
+(
+    cd web
+    npm install
+    npm run build
+)
 
 exec "$uv_exe" run --package badminton-server -- python -m server.app \
     --data-dir . --config-template apps/server/config.example.toml "$@"

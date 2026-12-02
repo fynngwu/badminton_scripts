@@ -45,7 +45,7 @@ _REFRESH_OPERATION_BUDGET = 5.0
 _REFRESH_PROCESS_TIMEOUT = 7.0
 # 下单接口的全局最小发送间隔：任意两次实际发出 saveOrder 的时间差不少于该值。
 # 业务任务由 Scheduler 串行执行，单飞请求不与其他下单重叠，因此不需要锁。
-_SAVE_ORDER_MIN_INTERVAL = 4.0
+_SAVE_ORDER_MIN_INTERVAL = 5.0
 _save_sent_at = float("-inf")
 _NAV_TITLE = "场地预约"
 _SEARCH_TITLE = "请输入搜索的场馆"
