@@ -5,9 +5,10 @@ import { stoppingTask } from './AutoPanel'
 
 const IN_PROGRESS = /正在(自动)?预约/
 
+type Tone = 'success' | 'warning' | 'accent' | 'default'
+
 /** 当前阶段的一句话说明：本轮进度优先，其次看预约结果与任务是否注册。 */
-function leakStatus(leak: LeakState, found: LeakRecord | undefined):
-{ text: string; tone: 'success' | 'warning' | 'accent' | 'default' } {
+function leakStatus(leak: LeakState, found: LeakRecord | undefined): { text: string; tone: Tone } {
   if (leak.scanning) {
     return leak.total > 0
       ? { text: `正在查询 ${leak.done}/${leak.total}`, tone: 'accent' }
@@ -19,23 +20,53 @@ function leakStatus(leak: LeakState, found: LeakRecord | undefined):
   return { text: '等待下一轮', tone: 'default' }
 }
 
-/** 检漏模式：启停、运行状态、本轮查询进度与预约结果。 */
+/** 检漏模式：所有场馆都显示本面板，能否启动由 supports_leak 决定。 */
 export function WatchPanel({ venue, notify }: {
   venue: VenueView
   notify: (kind: 'ok' | 'warn' | 'err', text: string) => void
 }) {
   const { busy, run } = useAction(notify)
+  const supported = !!venue.venue?.supports_leak
   const leak = venue.jobs?.leak
-  if (!leak) return null
+
+  if (!supported) {
+    return (
+      <Panel title="检漏模式" contentClassName="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Chip tone="default">暂不支持</Chip>
+          <Dot tone="default">当前场馆暂不支持检漏</Dot>
+        </div>
+      </Panel>
+    )
+  }
+  if (!leak) {
+    // 已支持检漏但 jobs 快照尚未到达：给出等待状态，不隐藏整个面板。
+    return (
+      <Panel title="检漏模式" contentClassName="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Chip tone="accent">状态同步中</Chip>
+          <Dot tone="default">正在读取检漏状态，请稍候</Dot>
+        </div>
+      </Panel>
+    )
+  }
+
   const status = leakStatus(leak, venue.leakFound)
+  const stopping = stoppingTask(venue, `watch:${venue.current}`)
 
   return (
     <Panel
       title="检漏模式"
       desc="一轮并发查询全部配置场地，发现空位立即预约；有有效预约的日期自动跳过"
-      actions={<ToggleButton running={leak.running} label="检漏模式" busy={busy === 'leak'}
-        stopping={stoppingTask(venue, `watch:${venue.current}`)}
-        onPress={() => void run('leak', () => venue.job('leak', !leak.running))} />}
+      actions={
+        <ToggleButton
+          running={leak.running}
+          label="检漏"
+          busy={busy === 'leak'}
+          stopping={stopping}
+          onPress={() => void run('leak', () => venue.job('leak', !leak.running))}
+        />
+      }
       contentClassName="flex flex-col gap-3"
     >
       <div className="flex flex-wrap items-center gap-2">
@@ -58,6 +89,12 @@ function LeakProgress({ leak }: { leak: LeakState }) {
           <Chip key={date} tone={date === leak.date ? 'accent' : 'default'}>{date}</Chip>
         ))}
         {leak.dates.length === 0 && <span className="text-xs text-muted">当前没有目标日期</span>}
+        {leak.running && leak.next_in > 0 && (
+          <span className="text-xs text-muted">
+            每轮间隔 <b className="font-semibold text-foreground tabular-nums">{leak.interval}s</b>
+            {' · '}下一轮 <b className="font-semibold text-foreground tabular-nums">{leak.next_in}s</b>
+          </span>
+        )}
       </div>
       {leak.total > 0 && (
         <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs">

@@ -41,7 +41,7 @@ export function Reservation({ app, venue, notify, onOpenSettings }: {
       )}
 
       <AutoPanel venue={venue} notify={notify} />
-      {gym.supports_leak && <WatchPanel venue={venue} notify={notify} />}
+      <WatchPanel venue={venue} notify={notify} />
 
       <Panel contentClassName="flex flex-col gap-3">
         <div className="flex flex-wrap items-center gap-3">
