@@ -45,11 +45,12 @@ export function AutoPanel({ venue, notify }: {
       actions={<AutoStatus auto={auto} stopping={stopping} />}
       contentClassName="flex flex-col gap-4"
     >
+      {/* 编辑器以场馆为 key：切换场馆时按该场馆的配置重新初始化。 */}
       {auto.running && auto.plan
         ? <RunningPlan plan={auto.plan} busy={busy === 'auto'} stopping={stopping}
             onStop={() => void toggleAuto(gym.auto)} />
-        : <AutoConfigEditor venue={venue} auto={auto} busy={busy === 'auto'} stopping={stopping}
-            onLaunch={(plan) => void toggleAuto(plan)} />}
+        : <AutoConfigEditor key={current} venue={venue} auto={auto} busy={busy === 'auto'}
+            stopping={stopping} onLaunch={(plan) => void toggleAuto(plan)} />}
       <AutoResults auto={auto} />
     </Panel>
   )
