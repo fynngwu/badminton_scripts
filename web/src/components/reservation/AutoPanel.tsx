@@ -24,13 +24,13 @@ export function AutoPanel({ venue, notify }: {
   notify: (kind: 'ok' | 'warn' | 'err', text: string) => void
 }) {
   const { busy, run } = useAction(notify)
-  const { current, offset } = venue
+  const { current } = venue
   const gym = venue.venue!
   const auto = venue.jobs?.auto || { running: false, phase: 'idle', msg: '', applied: [], plan: null }
   // 旧任务已提交停止请求但仍在安全退出：面板显示停止中，并禁止重复启动。
   const stopping = stoppingTask(venue, `auto:${current}`)
 
-  const toggleAuto = (plan: AutoConfig) => run('auto', async () => {
+  const toggleAuto = (plan: AutoConfig, offset: number) => run('auto', async () => {
     if (auto.running) return venue.job('auto', false)
     if (!plan.court_no) return { kind: 'warn' as const, msg: '请先选择一个目标场地' }
     // 启动前保存本次配置（含目标日期偏移），后端从当前配置生成 AutoPlan。
@@ -48,9 +48,9 @@ export function AutoPanel({ venue, notify }: {
       {/* 编辑器以场馆为 key：切换场馆时按该场馆的配置重新初始化。 */}
       {auto.running && auto.plan
         ? <RunningPlan plan={auto.plan} busy={busy === 'auto'} stopping={stopping}
-            onStop={() => void toggleAuto(gym.auto)} />
+            onStop={() => void toggleAuto(gym.auto, gym.offset_days)} />
         : <AutoConfigEditor key={current} venue={venue} auto={auto} busy={busy === 'auto'}
-            stopping={stopping} onLaunch={(plan) => void toggleAuto(plan)} />}
+            stopping={stopping} onLaunch={(plan, offset) => void toggleAuto(plan, offset)} />}
       <AutoResults auto={auto} />
     </Panel>
   )
@@ -62,10 +62,11 @@ function AutoConfigEditor({ venue, auto, busy, stopping, onLaunch }: {
   auto: AutoState
   busy: boolean
   stopping: boolean
-  onLaunch: (plan: AutoConfig) => void
+  onLaunch: (plan: AutoConfig, offset: number) => void
 }) {
   const gym = venue.venue!
   const [plan, setPlan] = useState<AutoConfig>(gym.auto)
+  const [autoOffset, setAutoOffset] = useState(gym.offset_days)
   const edit = <K extends keyof AutoConfig>(field: K, value: AutoConfig[K]) =>
     setPlan((draft) => ({ ...draft, [field]: value }))
 
@@ -76,13 +77,13 @@ function AutoConfigEditor({ venue, auto, busy, stopping, onLaunch }: {
         <div className="flex gap-1.5">
           {OFFSETS.map((offset) => (
             <BusyButton key={offset} size="sm"
-              variant={venue.offset === offset ? 'primary' : 'secondary'}
-              onPress={() => venue.changeDate(offset)}>
+              variant={autoOffset === offset ? 'primary' : 'secondary'}
+              onPress={() => setAutoOffset(offset)}>
               {['今天', '明天', '后天'][offset]}
             </BusyButton>
           ))}
         </div>
-        <span className="font-mono text-xs text-muted">{dateOfOffset(venue.offset)}</span>
+        <span className="font-mono text-xs text-muted">{dateOfOffset(autoOffset)}</span>
       </div>
 
       <div className="flex flex-wrap items-end gap-2">
@@ -121,7 +122,7 @@ function AutoConfigEditor({ venue, auto, busy, stopping, onLaunch }: {
 
       <div className="flex flex-wrap items-center gap-2">
         <BusyButton size="sm" variant="primary" busy={busy} isDisabled={stopping}
-          onPress={() => onLaunch(plan)}>
+          onPress={() => onLaunch(plan, autoOffset)}>
           {stopping ? '停止中' : '启动全自动'}
         </BusyButton>
         {!plan.court_no && <Dot tone="warning">请先选择目标场地</Dot>}

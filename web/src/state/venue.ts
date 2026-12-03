@@ -52,8 +52,8 @@ export function useVenueView(app: App) {
 
   const config = app.config
   const venue = config?.venues[current] || null
-  // 浏览日期仅供刷新场地与手动预约；未浏览过该场馆时取自动任务配置的偏移。
-  const offset = dates[current] ?? venue?.offset_days ?? 0
+  // 浏览日期仅供刷新场地与手动预约，默认今天。
+  const offset = dates[current] ?? 0
   const date = venue ? dateOfOffset(offset) : ''
 
   const results = useMemo(() => Object.values(app.courts)
