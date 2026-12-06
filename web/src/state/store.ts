@@ -88,7 +88,7 @@ function applyEvent(state: AppStore, topic: Topic, data: unknown): AppStore {
       const entry = data as LogEntry
       const last = state.logs.at(-1)?.seq ?? 0
       if (entry.seq <= last) return state
-      return { ...state, logs: [...state.logs, entry].slice(-400) }
+      return { ...state, logs: [...state.logs, entry].slice(-2000) }
     }
     case 'refresh.result': {
       const result = data as RefreshResult

@@ -114,13 +114,13 @@ class Operations:
     async def recover_token(self, failed_token: str) -> dict:
         """鉴权失败后取得可用的新 Token；已有新 Token 时直接复用。"""
         if self.runtime.token and self.runtime.token != failed_token:
-            log.info("[鉴权] Token 已由其他请求恢复，直接复用")
+            log.debug("[鉴权] Token 已由其他请求恢复，直接复用")
             return {"ok": True, "msg": "Token 已由其他请求恢复"}
         outcome = await self.refresh_token(time.time())
         if outcome is SKIPPED:
             return {"ok": False, "msg": "Token 获取已跳过"}
         if self.runtime.token and self.runtime.token != failed_token:
-            log.info("[鉴权] Token 恢复成功")
+            log.debug("[鉴权] Token 恢复成功")
             return {"ok": True, "msg": outcome.get("msg") or "Token 已恢复"}
         reason = outcome.get("msg") or "没有取得新 Token"
         log.warning("[鉴权] Token 恢复失败：%s", reason)
@@ -132,7 +132,7 @@ class Operations:
         if not result.get("ok"):
             # 采集端的凭证上报可能晚于刷新结果：重读配置以拿到已落盘的 Token。
             await asyncio.to_thread(self._reload_config)
-        log.log(logging.INFO if result.get("ok") else logging.WARNING,
+        log.log(logging.DEBUG if result.get("ok") else logging.WARNING,
                 "[鉴权] Token 获取%s：%s", "成功" if result.get("ok") else "失败",
                 result.get("msg"))
         return result
@@ -300,7 +300,7 @@ class Operations:
     async def _publish_refresh(self, venue: str, court: Court, date: str) -> None:
         gym = self.runtime.venue(venue)
         free = court.available_slots(date)
-        log.info("%s 刷新 %s：%s", gym.label, court.name,
+        log.debug("%s 刷新 %s：%s", gym.label, court.name,
                  "有空场（%s）" % ", ".join(free) if free else "无空场")
         await self.runtime.bus.publish("refresh.result",
                                        court.to_event(venue, gym.name, date))

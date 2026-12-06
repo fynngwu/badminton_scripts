@@ -47,7 +47,7 @@ class Tuning:
     vid_pool_interval_max: float = 11.0
 
 
-_log_buf: deque = deque(maxlen=800)
+_log_buf: deque = deque(maxlen=2000)
 _log_seq = 0
 _log_lock = threading.Lock()
 
@@ -178,7 +178,7 @@ class VidPool:
                 })
                 self._put(vid)
                 if attempt > 1:
-                    log.info("VID-OK [T%d/%s] 第 %d 次成功",
+                    log.debug("VID-OK [T%d/%s] 第 %d 次成功",
                              tid, impersonate, attempt)
                 attempt = 0
             except asyncio.CancelledError:

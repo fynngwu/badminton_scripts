@@ -5,16 +5,17 @@ import {
 import type { Config } from '../api'
 import { useThemePreference } from './theme'
 import {
-  CalendarIcon, MenuIcon, MoonIcon, OrdersIcon, SettingsIcon, SidebarIcon, SunIcon,
+  CalendarIcon, MenuIcon, MoonIcon, OrdersIcon, SettingsIcon, SidebarIcon, SunIcon, TerminalIcon,
 } from './icons'
 import { Dot } from './ui'
 
-export type Page = 'reservation' | 'orders' | 'settings'
+export type Page = 'reservation' | 'orders' | 'logs' | 'settings'
 type Icon = (props: { className?: string }) => JSX.Element
 
 export const PAGES: Array<{ id: Page; label: string; icon: Icon }> = [
   { id: 'reservation', label: '场馆预约', icon: CalendarIcon },
   { id: 'orders', label: '订单管理', icon: OrdersIcon },
+  { id: 'logs', label: '实时日志', icon: TerminalIcon },
   { id: 'settings', label: '系统设置', icon: SettingsIcon },
 ]
 

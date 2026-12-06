@@ -71,7 +71,8 @@ class CredentialStore:
         self.credential = credential
         # 只记录签发时间与变化类型：凭证内容与账号身份不写入日志。
         changed = previous is not None and previous.user.id != credential.user.id
-        log.info("凭证已更新（来源 %s，签发 %s）%s", source, credential.issued_at,
+        log.log(logging.WARNING if changed else logging.DEBUG,
+                "凭证已更新（来源 %s，签发 %s）%s", source, credential.issued_at,
                  "：登录账号已变化" if changed else "")
         for listener in self._listeners:
             listener()
@@ -262,7 +263,7 @@ class CollectorLink:
         if not pending.outcome.done():
             pending.outcome.set_result(outcome)
         elapsed = (time.monotonic() - pending.started) * 1000
-        log.log(logging.INFO if outcome["ok"] else logging.WARNING,
+        log.log(logging.DEBUG if outcome["ok"] else logging.WARNING,
                 "[设备] 采集端刷新结束（%s，%.0fms）：%s", pending.request_id, elapsed, outcome["msg"])
         await self.publish_state()
 
@@ -275,7 +276,7 @@ class CollectorLink:
         pending = self._pending
         if pending is not None:
             # 已有在途刷新：沿用它的结果。已结束的请求只读取固定结果，不会误清理新事务。
-            log.info("[设备] 刷新请求与 %s 合并", pending.request_id)
+            log.debug("[设备] 刷新请求与 %s 合并", pending.request_id)
             return await asyncio.shield(pending.outcome)
         connection = self._connection
         if connection is None:
@@ -283,7 +284,7 @@ class CollectorLink:
         pending = PendingRefresh(uuid4().hex, asyncio.get_running_loop().create_future(),
                                  time.monotonic(), timeout, self.store.token)
         self._pending = pending
-        log.info("[设备] 请求采集端刷新（%s，最多等待 %.1fs）", pending.request_id, timeout)
+        log.debug("[设备] 请求采集端刷新（%s，最多等待 %.1fs）", pending.request_id, timeout)
         try:
             # 只能由当前事务更新最终状态：已结束的旧事务直接返回。
             async with asyncio.timeout(pending.timeout):

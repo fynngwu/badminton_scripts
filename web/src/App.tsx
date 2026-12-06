@@ -47,7 +47,9 @@ export function App() {
         )}
         {page === 'orders' && <Orders app={app} notify={notify} onOpenSettings={() => setPage('settings')} />}
         {page === 'settings' && <Settings app={app} notify={notify} onReload={load} />}
-        <LogPanel logs={app.logs} connected={app.connected} />
+        {page === 'logs' && (
+          <LogPanel logs={app.logs} connected={app.connected} />
+        )}
       </Layout>
     </ThemeContext.Provider>
   )
