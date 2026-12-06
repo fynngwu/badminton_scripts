@@ -16,7 +16,10 @@ export function TaskQueue({ jobs }: { jobs: Jobs }) {
           ? <p className="px-1 py-2 text-xs text-muted">暂无任务</p>
           : tasks.map((task) => (
             <TaskCard key={task.id} name={task.name} priority={task.priority}
-              active={holder?.id === task.id} />
+              active={
+                holder?.id === task.id ||
+                (!holder && task.id.startsWith('auto:') && task.priority === 50)
+              } />
           ))}
       </div>
     </aside>
