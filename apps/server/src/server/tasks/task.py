@@ -46,6 +46,9 @@ class Task(ABC):
         self.stop_requested = True
         self.priority = 0
 
+    async def cleanup(self) -> None:
+        """任务注销前释放占用的资源。"""
+
     async def run(self) -> None:
         try:
             await self._run()

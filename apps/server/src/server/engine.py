@@ -142,6 +142,8 @@ class VidPool:
         self._worker_task = None
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
+        while not self.queue.empty():
+            self.queue.get_nowait()
         log.info("VID 池已停止")
         return {"ok": True, "msg": "VID 池已停止"}
 

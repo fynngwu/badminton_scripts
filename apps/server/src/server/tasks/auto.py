@@ -55,6 +55,7 @@ class AutoTask(Task):
         self.state = runtime.job_states[venue].auto
         self.trigger_dt = parse_hms(plan.trigger_at)
         self.trigger_at = at_trigger(self.trigger_dt)
+        self._vid_started = False
 
     @property
     def critical_start(self) -> datetime:
@@ -95,7 +96,11 @@ class AutoTask(Task):
                 log.warning("%s Token 提前获取失败：%s", tag, outcome.get("msg"))
                 self.state.msg = "Token 未提前获取，到点时按需获取"
         self.state.phase = "waiting"
-        await self.ops.start_vid_pool(at_trigger(self.trigger_dt, VID_LEAD))
+        vid = await self.ops.start_vid_pool(
+            at_trigger(self.trigger_dt, VID_LEAD))
+        if vid is not SKIPPED and vid.get("started"):
+            self._vid_started = True
+            log.info("%s 自动模式: VID 池已启动", tag)
         if time.time() < self.trigger_at - ORDER_LEAD:
             # 尚未到达下单时刻：本次执行到此结束，临界阶段由优先级保证优先调度。
             self.state.phase = "critical"
@@ -103,6 +108,13 @@ class AutoTask(Task):
                               f"等待 {self.plan.trigger_at} 下单")
             return
         await self._order()
+
+    async def cleanup(self) -> None:
+        if self._vid_started:
+            await self.ops.stop_vid_pool(time.time())
+            self._vid_started = False
+            log.info("%s 自动模式结束: VID 池已关闭",
+                     self.runtime.venue_label(self.venue))
 
     def _stop(self, msg: str = "自动模式已停止", result=None) -> None:
         self.state.phase = "stopped"

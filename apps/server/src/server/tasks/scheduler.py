@@ -111,7 +111,7 @@ class Scheduler:
     # ── scheduling ──────────────────────────────────────────
     async def schedule(self) -> None:
         while True:
-            self._remove_finished_tasks()
+            await self._remove_finished_tasks()
             for task in self.tasks.values():
                 task.update_priority()
             self.current = self.highest_priority_task()
@@ -120,13 +120,14 @@ class Scheduler:
                 # 非抢占：一次执行自然结束，期间优先级变化只影响下一次选择。
                 await self.current.run()
                 self.current = None
-                self._remove_finished_tasks()
+                await self._remove_finished_tasks()
                 self._changed()
             await asyncio.sleep(TICK)
 
-    def _remove_finished_tasks(self) -> None:
+    async def _remove_finished_tasks(self) -> None:
         for task in list(self.tasks.values()):
             if task is not self.current and (task.completed or task.stop_requested):
+                await task.cleanup()
                 self._unregister(task)
 
     def _unregister(self, task: Task) -> None:
@@ -155,4 +156,5 @@ class Scheduler:
         self.current = None
         for task in list(self.tasks.values()):
             task.stop()
+            await task.cleanup()
             self._unregister(task)
