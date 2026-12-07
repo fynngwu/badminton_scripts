@@ -20,7 +20,7 @@ import comtypes
 import win32con
 import win32gui
 import win32process
-from pywinauto.uia_defines import IUIA, NoPatternInterfaceError, get_elem_interface
+from pywinauto.uia_defines import IUIA, get_elem_interface
 from pywinauto.uia_element_info import UIAElementInfo
 from pywinauto.win32functions import SendInput
 from pywinauto.win32structures import INPUT, KEYBDINPUT
@@ -188,21 +188,28 @@ def _refresh() -> bool:
                 return False
 
         def nav_targets() -> list:
+            api = iuia.iuia
+            dll = iuia.UIA_dll
+            condition = nav_condition
+
+            for prop, value in (
+                (dll.UIA_IsEnabledPropertyId, True),
+                (dll.UIA_IsOffscreenPropertyId, False),
+                (dll.UIA_IsInvokePatternAvailablePropertyId, True),
+            ):
+                condition = api.CreateAndCondition(
+                    condition,
+                    api.CreatePropertyCondition(prop, value),
+                )
+
             try:
-                elements = window.descendants(
-                    title=ReservationSite.nav_title, control_type="Text")
+                result = window.element.FindAll(scope, condition)
+                return [
+                    UIAElementInfo(result.GetElement(i))
+                    for i in range(result.Length)
+                ]
             except (comtypes.COMError, ValueError):
                 return []
-            targets = []
-            for element in elements:
-                try:
-                    if not element.enabled or not element.visible:
-                        continue
-                    get_elem_interface(element.element, "Invoke")
-                    targets.append(element)
-                except (NoPatternInterfaceError, comtypes.COMError, ValueError):
-                    continue
-            return targets
 
         end = time.monotonic() + min(2.0, remaining())
         while True:
