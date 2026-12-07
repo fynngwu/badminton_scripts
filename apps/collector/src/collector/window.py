@@ -171,17 +171,8 @@ def _refresh() -> bool:
         iuia = IUIA()
         log.info("[profile] iuia = IUIA(): %.1fms", (time.monotonic()-t0)*1000)
         scope = iuia.tree_scope["descendants"]
-        search_condition = iuia.build_condition(
-            title=ReservationSite.search_title, control_type="Edit")
         nav_condition = iuia.build_condition(
             title=ReservationSite.nav_title, control_type="Text")
-
-        def page_ready() -> bool:
-            try:
-                return (window.element.FindFirst(scope, search_condition) is not None
-                        and window.element.FindFirst(scope, nav_condition) is not None)
-            except (comtypes.COMError, ValueError):
-                return False
 
         def nav_targets() -> list:
             api = iuia.iuia
@@ -221,10 +212,6 @@ def _refresh() -> bool:
         stage = "调用导航"
         get_elem_interface(target.element, "Invoke").Invoke()
         log.info(f"[refresh] 已调用「{ReservationSite.nav_title}」")
-        log_stage()
-
-        stage = "确认页面"
-        wait_until(page_ready, 3.0, "点击后未返回场馆列表")
         log_stage()
 
         stage = "发送 Ctrl+R"
