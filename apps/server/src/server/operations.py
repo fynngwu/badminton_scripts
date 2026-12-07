@@ -65,9 +65,7 @@ class Operations:
         self.orders_error = "尚未查询"
         self.current_order: OrderAttempt | None = None
 
-        # 唯一的实际 Token 获取：主动刷新、自动任务、鉴权恢复与首次初始化都经它。
-        self._token_operation = Operation(self._fetch_new_token)
-        # 在途的共享 Token 获取任务：并发调用等待同一个结果。
+        # 全局唯一的 Token 刷新任务（包括过期前等待）。
         self._token_fetch: asyncio.Task | None = None
 
         # VID 池由 Engine 持有；启动/停止作为普通 Operation 共享全局时间戳。
@@ -97,83 +95,104 @@ class Operations:
         self._account = account
 
     # ── token ───────────────────────────────────────────────
-    async def refresh_token(self, due_at: float):
-        """按计划时刻获取一次 Token；并发调用共享同一次实际获取。
+    TOKEN_MAX_AGE = 600.0
+    TOKEN_REFRESH_MARGIN = 2.0
 
-            到期判断与全局去重都在 _token_operation 内完成，它是时间戳的唯一写入者。
-        """
+    def token_valid(self) -> bool:
+        return bool(self.runtime.token) and (
+            self.token_age() <
+            self.TOKEN_MAX_AGE - self.TOKEN_REFRESH_MARGIN
+        )
+
+    async def refresh_token(self, due_at: float, *, delay: float = 0):
+        """全局单飞刷新：所有并发调用共享同一个任务。"""
         if time.time() < due_at:
             return SKIPPED
-        fetch = self._token_fetch
-        if fetch is not None and not fetch.done():
-            return await asyncio.shield(fetch)
-        self._token_fetch = asyncio.create_task(
-            self._token_operation(due_at), name="token-fetch")
+        if self._token_fetch is None or self._token_fetch.done():
+            self._token_fetch = asyncio.create_task(
+                self._fetch_new_token(delay), name="token-fetch")
         return await asyncio.shield(self._token_fetch)
 
     async def wait_for_token_fetch(self) -> None:
         while self._token_fetch is not None and not self._token_fetch.done():
             await asyncio.shield(self._token_fetch)
 
-    async def recover_token(self, failed_token: str, observed_fetch) -> dict:
-        """鉴权失败后取得可用的新 Token；已有新 Token 时直接复用。"""
-        fetch = self._token_fetch
-        if fetch is not None and fetch is not observed_fetch:
-            outcome = await asyncio.shield(fetch)
-        elif self.runtime.token and self.runtime.token != failed_token:
-            return {"ok": True, "msg": "Token 已由其他请求恢复"}
-        else:
-            outcome = await self.refresh_token(time.time())
-        if outcome is SKIPPED:
-            return {"ok": False, "msg": "Token 获取已跳过"}
-        if self.runtime.token and self.runtime.token != failed_token:
-            log.debug("[鉴权] Token 恢复成功")
-            return {"ok": True, "msg": outcome.get("msg") or "Token 已恢复"}
-        reason = outcome.get("msg") or "没有取得新 Token"
-        log.warning("[鉴权] Token 恢复失败：%s", reason)
-        return {"ok": False, "msg": reason}
-
-    async def _fetch_new_token(self) -> dict:
-        """唯一的实际 Token 获取：请求采集端刷新一次，失败时重读配置。"""
+    async def _fetch_new_token(self, delay: float = 0) -> dict:
+        if delay > 0:
+            log.info("[鉴权] Token 即将过期，等待 %.2fs 后刷新", delay)
+            await asyncio.sleep(delay)
+            if self.token_valid():
+                return {"ok": True, "msg": "Token 已更新"}
         result = await self._fetch_token()
         log.log(logging.DEBUG if result.get("ok") else logging.WARNING,
-                "[鉴权] Token 获取%s：%s", "成功" if result.get("ok") else "失败",
+                "[鉴权] Token 获取%s：%s",
+                "成功" if result.get("ok") else "失败",
                 result.get("msg"))
         return result
 
+    async def ensure_token(self) -> bool:
+        """业务请求前统一保证 Token 可用。"""
+        fetch = self._token_fetch
+
+        if fetch is not None and not fetch.done():
+            result = await asyncio.shield(fetch)
+        elif self.token_valid():
+            return True
+        else:
+            age = self.token_age()
+            delay = 0.0
+            if 598.0 <= age < 600.0:
+                delay = 602.0 - age
+            result = await self.refresh_token(time.time(), delay=delay)
+
+        return (
+            result is not SKIPPED
+            and bool(result.get("ok"))
+            and self.token_valid()
+        )
+
+    async def recover_token(self, failed_token: str, observed_fetch) -> bool:
+        """鉴权失败：复用其他请求的恢复结果，或刷新一次。"""
+        fetch = self._token_fetch
+        if fetch is not None and not fetch.done():
+            await asyncio.shield(fetch)
+        elif self.runtime.token != failed_token and self.token_valid():
+            return True
+        elif fetch is not observed_fetch:
+            await asyncio.shield(fetch)
+        else:
+            await self.refresh_token(time.time())
+
+        return (
+            self.runtime.token != failed_token
+            and self.token_valid()
+        )
+
     async def shutdown(self) -> None:
-        """服务关闭：回收共享的 Token 获取任务。"""
         fetch = self._token_fetch
         self._token_fetch = None
-        if fetch is None or fetch.done():
-            return
-        fetch.cancel()
-        await asyncio.gather(fetch, return_exceptions=True)
+        if fetch is not None and not fetch.done():
+            fetch.cancel()
+            await asyncio.gather(fetch, return_exceptions=True)
 
     async def authenticated_request(self, send, *, account: str) -> dict:
-        """唯一带 Token 的业务请求入口。
+        """统一鉴权入口：检查有效期，失败时恢复并重试一次。"""
+        if not await self.ensure_token():
+            return auth_error("未取得有效 Token")
 
-            用当前 Token 发送；明确鉴权失败时获取新 Token 并重发一次，返回最终结果。
-            send 只负责一次实际发送，不判断鉴权失败。
-        """
-        await self.wait_for_token_fetch()
-        if not self.runtime.token:
-            await self.refresh_token(time.time())
-        await self.wait_for_token_fetch()
-        token = self.runtime.token
-        if not token:
-            return auth_error("未取得 Token")
         if account != self._account():
             return auth_error("账号不一致，请重启服务")
+
+        token = self.runtime.token
         observed_fetch = self._token_fetch
         result = await send(token)
+
         if is_auth_fail(result):
-            recovered = await self.recover_token(token, observed_fetch)
-            if recovered.get("ok"):
+            if await self.recover_token(token, observed_fetch):
                 if account != self._account():
                     return auth_error("账号不一致，请重启服务")
-                await self.wait_for_token_fetch()
                 return await send(self.runtime.token)
+
         return result
 
     async def _start_vid_pool(self) -> dict:
@@ -573,7 +592,7 @@ class Operations:
     async def _save_order(self, order: OrderAttempt) -> dict:
         """发出下单请求：鉴权失败时由统一入口恢复凭证并重发一次。
 
-            每次实际发送都遵循同一个 4 秒最小间隔，手动、检漏与自动模式没有区别。
+            每次实际发送都遵循同一个 5 秒最小间隔，手动、检漏与自动模式没有区别。
         """
         user = self.runtime.config.user
         return await self.authenticated_request(
