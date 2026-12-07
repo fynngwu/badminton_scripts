@@ -168,8 +168,12 @@ def _refresh() -> bool:
         stage = "定位控件"
         if not win32gui.IsWindow(hwnd):
             raise RuntimeError("预约窗口在操作期间被重建或销毁")
+        t0 = time.monotonic()
         window = UIAElementInfo(hwnd)
+        log.info("[profile] window = UIAElementInfo(hwnd): %.1fms", (time.monotonic()-t0)*1000)
+        t0 = time.monotonic()
         iuia = IUIA()
+        log.info("[profile] iuia = IUIA(): %.1fms", (time.monotonic()-t0)*1000)
         scope = iuia.tree_scope["descendants"]
         search_condition = iuia.build_condition(
             title=ReservationSite.search_title, control_type="Edit")
@@ -199,7 +203,9 @@ def _refresh() -> bool:
                 )
 
             try:
+                t0 = time.monotonic()
                 result = window.element.FindAll(scope, condition)
+                log.info("[profile] result = window.element.FindAll(scope, condition): %.1fms", (time.monotonic()-t0)*1000)
                 return [
                     UIAElementInfo(result.GetElement(i))
                     for i in range(result.Length)
