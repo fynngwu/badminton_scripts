@@ -18,6 +18,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TypedDict
 from uuid import uuid4
 
@@ -59,6 +60,20 @@ class CredentialStore:
     @property
     def issued_at(self) -> str:
         return self.credential.issued_at if self.credential else ""
+
+    @property
+    def issued_epoch(self) -> float | None:
+        if not self.issued_at:
+            return None
+        try:
+            return datetime.fromisoformat(self.issued_at).timestamp()
+        except ValueError:
+            return None
+
+    @property
+    def age(self) -> float:
+        stamp = self.issued_epoch
+        return max(0.0, time.time() - stamp) if stamp is not None else float("inf")
 
     @property
     def user(self) -> UserInfo | None:
@@ -123,6 +138,7 @@ class CollectorLink:
             status = "online"
         return {"status": status, "device": self.config.url if self.config.configured else "",
                 "token_set": bool(self.store.token), "issued_at": self.store.issued_at,
+                "issued_epoch": self.store.issued_epoch,
                 "last_refresh": self._last_refresh, "error": self._errors}
 
     async def publish_state(self) -> None:

@@ -247,6 +247,7 @@ export type DeviceState = {
   device: string
   token_set: boolean
   issued_at: string
+  issued_epoch?: number | null
   last_refresh: TokenRefreshOutcome | null
   error?: string
 }

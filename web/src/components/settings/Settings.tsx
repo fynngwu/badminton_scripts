@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Alert, Button, Input, Label, TextField } from '@heroui/react'
 import { api, errorText } from '../../api'
 import type { Config, DeviceState, Jobs, SystemState } from '../../api'
@@ -93,7 +93,7 @@ export function Settings({ app, notify, onReload }: {
             最近刷新：{device.last_refresh.msg}
           </p>
         )}
-        {device?.issued_at && <p className="text-xs text-muted">凭证签发：{device.issued_at}</p>}
+        {device?.issued_at && <TokenLifetime device={device} />}
         <VidStatus vid={app.jobs.vid} busy={busy === 'vid'}
           onToggle={() => void run('vid', () => vid(!app.jobs.vid.running))} />
       </Panel>
@@ -122,6 +122,41 @@ export function Settings({ app, notify, onReload }: {
         </p>
       </Panel>
     </>
+  )
+}
+
+function TokenLifetime({ device }: { device: DeviceState }) {
+  const [now, setNow] = useState(Date.now())
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  const stamp = device.issued_epoch
+  const age = stamp == null ? null : Math.max(0, Math.floor(now / 1000 - stamp))
+  const expired = age !== null && age >= 600
+
+  return (
+    <div className="flex flex-col gap-2 text-xs text-muted">
+      <div>凭证获取时间：{device.issued_at}</div>
+      {age !== null && (
+        <>
+          <div className="flex justify-between tabular-nums">
+            <span>已使用 {Math.floor(age / 60)}m {age % 60}s</span>
+            <span className={expired ? 'text-warning' : 'text-success'}>
+              {expired ? '达到刷新阈值' : '未达到刷新阈值'}
+            </span>
+          </div>
+          <div className="h-1.5 overflow-hidden rounded-full bg-default/30">
+            <div
+              className={`h-full rounded-full ${expired ? 'bg-warning' : 'bg-success'}`}
+              style={{ width: `${Math.min(age / 600 * 100, 100)}%` }}
+            />
+          </div>
+        </>
+      )}
+    </div>
   )
 }
 

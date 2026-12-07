@@ -23,6 +23,7 @@ VID_LEAD = 30
 ORDER_LEAD = 0.2
 # Token 获取在触发时刻前的提前量。
 TOKEN_LEAD = 120
+TOKEN_MAX_AGE = 600
 
 AUTO_PHASE = {
     "init": "初始化", "critical": "临界阶段", "waiting": "等待下单",
@@ -56,6 +57,7 @@ class AutoTask(Task):
         self.trigger_dt = parse_hms(plan.trigger_at)
         self.trigger_at = at_trigger(self.trigger_dt)
         self._vid_started = False
+        self._token_checked = False
 
     @property
     def critical_start(self) -> datetime:
@@ -86,7 +88,15 @@ class AutoTask(Task):
                         (datetime.now() - self.trigger_dt).total_seconds() * 1000)
             self.finish(reason=FINISH_MISSED)
             return
-        outcome = await self.ops.refresh_token(at_trigger(self.trigger_dt, TOKEN_LEAD))
+        outcome = SKIPPED
+        if not self._token_checked and time.time() >= at_trigger(self.trigger_dt, TOKEN_LEAD):
+            self._token_checked = True
+            await self.ops.wait_for_token_fetch()
+            age = self.ops.token_age()
+            if age >= TOKEN_MAX_AGE:
+                outcome = await self.ops.refresh_token(time.time())
+            else:
+                log.info("%s Token 年龄 %.0fs，跳过主动刷新", tag, age)
         if outcome is not SKIPPED:
             if outcome.get("ok"):
                 log.info("%s Token 已就绪", tag)

@@ -83,17 +83,17 @@ class Operations:
 
         self._fetch_token: Callable[[], Awaitable[dict]] | None = None
         self._account: Callable[[], str] = lambda: ""
-        self._reload_config: Callable[[], None] | None = None
+        self.token_age: Callable[[], float] = lambda: float("inf")
         self._vid_start: Callable[[], Awaitable[dict]] | None = None
         self._vid_stop: Callable[[], Awaitable[dict]] | None = None
 
     def bind(self, *, fetch_token, start_vid_pool, stop_vid_pool,
-             reload_token, account) -> None:
+             token_age, account) -> None:
         """注入采集端、配置与账号能力；Operations 只依赖这些回调，不依赖 Engine。"""
         self._fetch_token = fetch_token
         self._vid_start = start_vid_pool
         self._vid_stop = stop_vid_pool
-        self._reload_config = reload_token
+        self.token_age = token_age
         self._account = account
 
     # ── token ───────────────────────────────────────────────
@@ -111,12 +111,19 @@ class Operations:
             self._token_operation(due_at), name="token-fetch")
         return await asyncio.shield(self._token_fetch)
 
-    async def recover_token(self, failed_token: str) -> dict:
+    async def wait_for_token_fetch(self) -> None:
+        while self._token_fetch is not None and not self._token_fetch.done():
+            await asyncio.shield(self._token_fetch)
+
+    async def recover_token(self, failed_token: str, observed_fetch) -> dict:
         """鉴权失败后取得可用的新 Token；已有新 Token 时直接复用。"""
-        if self.runtime.token and self.runtime.token != failed_token:
-            log.debug("[鉴权] Token 已由其他请求恢复，直接复用")
+        fetch = self._token_fetch
+        if fetch is not None and fetch is not observed_fetch:
+            outcome = await asyncio.shield(fetch)
+        elif self.runtime.token and self.runtime.token != failed_token:
             return {"ok": True, "msg": "Token 已由其他请求恢复"}
-        outcome = await self.refresh_token(time.time())
+        else:
+            outcome = await self.refresh_token(time.time())
         if outcome is SKIPPED:
             return {"ok": False, "msg": "Token 获取已跳过"}
         if self.runtime.token and self.runtime.token != failed_token:
@@ -129,9 +136,6 @@ class Operations:
     async def _fetch_new_token(self) -> dict:
         """唯一的实际 Token 获取：请求采集端刷新一次，失败时重读配置。"""
         result = await self._fetch_token()
-        if not result.get("ok"):
-            # 采集端的凭证上报可能晚于刷新结果：重读配置以拿到已落盘的 Token。
-            await asyncio.to_thread(self._reload_config)
         log.log(logging.DEBUG if result.get("ok") else logging.WARNING,
                 "[鉴权] Token 获取%s：%s", "成功" if result.get("ok") else "失败",
                 result.get("msg"))
@@ -152,19 +156,23 @@ class Operations:
             用当前 Token 发送；明确鉴权失败时获取新 Token 并重发一次，返回最终结果。
             send 只负责一次实际发送，不判断鉴权失败。
         """
+        await self.wait_for_token_fetch()
         if not self.runtime.token:
             await self.refresh_token(time.time())
+        await self.wait_for_token_fetch()
         token = self.runtime.token
         if not token:
             return auth_error("未取得 Token")
         if account != self._account():
             return auth_error("账号不一致，请重启服务")
+        observed_fetch = self._token_fetch
         result = await send(token)
         if is_auth_fail(result):
-            recovered = await self.recover_token(token)
+            recovered = await self.recover_token(token, observed_fetch)
             if recovered.get("ok"):
                 if account != self._account():
                     return auth_error("账号不一致，请重启服务")
+                await self.wait_for_token_fetch()
                 return await send(self.runtime.token)
         return result
 
@@ -287,6 +295,7 @@ class Operations:
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+            await self.wait_for_token_fetch()
 
     @staticmethod
     def _leak_target(gym, court: Court, date: str,
