@@ -161,10 +161,6 @@ def _refresh() -> bool:
             wait_until(lambda: not win32gui.IsIconic(hwnd), 1.0, "窗口恢复超时")
         log_stage()
 
-        stage = "激活窗口"
-        activate()
-        log_stage()
-
         stage = "定位控件"
         if not win32gui.IsWindow(hwnd):
             raise RuntimeError("预约窗口在操作期间被重建或销毁")
