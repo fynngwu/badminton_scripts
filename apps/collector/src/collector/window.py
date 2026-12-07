@@ -204,12 +204,10 @@ def _refresh() -> bool:
 
             try:
                 t0 = time.monotonic()
-                result = window.element.FindAll(scope, condition)
-                log.info("[profile] result = window.element.FindAll(scope, condition): %.1fms", (time.monotonic()-t0)*1000)
-                return [
-                    UIAElementInfo(result.GetElement(i))
-                    for i in range(result.Length)
-                ]
+                result = window.element.FindFirst(scope, condition)
+                log.info("[profile] FindFirst: %.1fms",
+                         (time.monotonic() - t0) * 1000)
+                return [UIAElementInfo(result)] if result else []
             except (comtypes.COMError, ValueError):
                 return []
 
