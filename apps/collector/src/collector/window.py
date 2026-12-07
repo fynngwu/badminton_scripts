@@ -117,10 +117,6 @@ def _refresh() -> bool:
         log.info(f"[refresh] 窗口失焦，尝试置前：{foreground_details()}")
         for _ in range(3):
             try:
-                _send_inputs(
-                    _key(win32con.VK_MENU),
-                    _key(win32con.VK_MENU, True),
-                )
                 win32gui.SetForegroundWindow(hwnd)
             except Exception as exc:
                 log.warning(f"[refresh] 置前尝试失败: {exc!r}")
