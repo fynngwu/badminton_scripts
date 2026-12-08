@@ -249,9 +249,6 @@ class Engine:
         self.ops.bind(fetch_token=self._refresh_token_once,
                       start_vid_pool=self.vids.start,
                       stop_vid_pool=self.vids.stop,
-                      token_age=lambda: (self.credentials.age
-                          if self.runtime.token == self.credentials.token
-                          else float("inf")),
                       account=self._account_id)
         # 任务注册、执行权切换与注销时立即发布一次调度快照。
         self.runtime.scheduler.on_change = self.publish_jobs

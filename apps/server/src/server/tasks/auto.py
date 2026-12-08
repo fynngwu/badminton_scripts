@@ -21,9 +21,8 @@ CRITICAL_PRIORITY = 50
 VID_LEAD = 30
 # 下单准备与发送之间的余量；限流不足时等待后发送。
 ORDER_LEAD = 0.2
-# Token 获取在触发时刻前的提前量。
-TOKEN_LEAD = 120
-TOKEN_MAX_AGE = 600
+# 只读鉴权探测提前量：预留时间给 VID 池准备。
+TOKEN_LEAD = 45
 
 AUTO_PHASE = {
     "init": "初始化", "critical": "临界阶段", "waiting": "等待下单",
@@ -88,23 +87,9 @@ class AutoTask(Task):
                         (datetime.now() - self.trigger_dt).total_seconds() * 1000)
             self.finish(reason=FINISH_MISSED)
             return
-        outcome = SKIPPED
         if not self._token_checked and time.time() >= at_trigger(self.trigger_dt, TOKEN_LEAD):
             self._token_checked = True
-            await self.ops.wait_for_token_fetch()
-            age = self.ops.token_age()
-            if age >= TOKEN_MAX_AGE:
-                outcome = await self.ops.refresh_token(time.time())
-            else:
-                log.info("%s Token 年龄 %.0fs，跳过主动刷新", tag, age)
-        if outcome is not SKIPPED:
-            if outcome.get("ok"):
-                log.info("%s Token 已就绪", tag)
-                self.state.msg = "Token 已就绪"
-            else:
-                # 仍有旧 Token 时不结束计划：到点由统一鉴权入口按需再获取。
-                log.warning("%s Token 提前获取失败：%s", tag, outcome.get("msg"))
-                self.state.msg = "Token 未提前获取，到点时按需获取"
+            await self.ops.refresh_orders(time.time(), quiet=True)
         self.state.phase = "waiting"
         vid = await self.ops.start_vid_pool(
             at_trigger(self.trigger_dt, VID_LEAD))
@@ -151,7 +136,8 @@ class AutoTask(Task):
             "link_id": result.get("link_id", ""), "order_id": result.get("order_id", ""),
             "confirmed_at": result.get("settled_at", ""),
         })
-        log.info("%s 自动模式: 计划触发 %s | 实际下单 %s | 返回 %s | %s",
+        log.log(logging.INFO if result.get("ok") else logging.WARNING,
+                "%s 自动模式: 计划触发 %s | 实际下单 %s | 返回 %s | %s",
                  tag, format_stamp(self.trigger_dt), result.get("sent_at") or "未下单",
                  result.get("returned_at") or "",
                  f"{plan.court_name} 下单"

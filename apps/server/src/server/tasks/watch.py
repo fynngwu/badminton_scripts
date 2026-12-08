@@ -33,6 +33,7 @@ class WatchTask(Task):
         self.config = config
         self.state = runtime.state(venue).leak
         self.next_scan_at = time.time()
+        self._failed_rounds = 0
 
     def update_priority(self) -> None:
         self.priority = (QUERY_PRIORITY if not self.completed and not self.stop_requested
@@ -60,15 +61,28 @@ class WatchTask(Task):
         return [(start, end) for start, end in self.config.slots(gym)
                 if datetime.fromisoformat(f"{date}T{start}") > now]
 
+    def _record_round(self, error: str = "") -> None:
+        if error:
+            self._failed_rounds += 1
+            if self._failed_rounds == 3:
+                log.warning("%s 检漏连续3轮异常：%s", self.runtime.venue_label(self.venue), error)
+        else:
+            if self._failed_rounds >= 3:
+                log.info("%s 检漏已恢复正常", self.runtime.venue_label(self.venue))
+            self._failed_rounds = 0
+
     async def _run(self) -> None:
         self.state.round = LeakRound()
         self.state.scanning = True
         try:
-            orders = await self.ops.refresh_orders(time.time())
+            orders = await self.ops.refresh_orders(time.time(), quiet=True)
             if orders is SKIPPED or not orders.get("ok"):
                 self.state.msg = "订单核对失败：" + (
                     "操作已跳过" if orders is SKIPPED else str(orders.get("msg")))
+                if orders is not SKIPPED:
+                    self._record_round(self.state.msg)
                 return
+            failed = 0
             gym = self.runtime.venue(self.venue)
             courts = tuple(gym.courts[no] for no in self.config.courts if no in gym.courts)
             for date in self.target_dates():
@@ -81,11 +95,15 @@ class WatchTask(Task):
                 if result is SKIPPED:
                     self.state.msg = "本轮查询已跳过"
                     return
+                failed += self.state.round.failed
                 if result["found"] is not None:
+                    self._record_round()
                     self.state.scanning = False
                     await self._reserve(result["target"], result["found"])
                     return
-            self.state.msg = "本轮未发现可约场地"
+            self.state.msg = (f"本轮有 {failed} 个场地查询失败" if failed
+                              else "本轮未发现可约场地")
+            self._record_round(self.state.msg if failed else "")
         finally:
             self.state.scanning = False
             if not self.completed:

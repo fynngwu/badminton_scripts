@@ -231,9 +231,10 @@ class CollectorLink:
         except ValueError as invalid:
             log.warning("[设备] 采集端上报的凭证无效，已忽略：%s", invalid)
             return
-        if self.store.update(credential, "采集端"):
-            await self.publish_state()
+        changed_credential = self.store.update(credential, "采集端")
         await self.try_finish_refresh()
+        if changed_credential:
+            await self.publish_state()
 
     async def on_refresh_result(self, message: Envelope) -> None:
         """采集端的窗口操作结果；只接受当前刷新事务的回答。
@@ -248,23 +249,16 @@ class CollectorLink:
         await self.try_finish_refresh()
 
     async def try_finish_refresh(self) -> None:
-        """凭证上报与窗口结果都到达后决定刷新是否成功；未拿到新 Token 时继续等待。"""
+        """收到新完整凭证即成功；窗口失败且无新凭证则提前结束。"""
         pending = self._pending
 
         if pending is None:
             return
 
-        if pending.window_result is False:
-            await self._finish_refresh(
-                pending,
-                {"ok": False, "msg": "窗口刷新失败"},
-            )
-        elif pending.window_result is True:
-            if self.store.token != pending.token_before:
-                await self._finish_refresh(
-                    pending,
-                    {"ok": True, "msg": "Token 已更新"},
-                )
+        if self.store.token and self.store.token != pending.token_before:
+            await self._finish_refresh(pending, {"ok": True, "msg": "Token 已更新"})
+        elif pending.window_result is False:
+            await self._finish_refresh(pending, {"ok": False, "msg": "窗口刷新失败"})
 
     async def _finish_refresh(self, pending: PendingRefresh, outcome: RefreshOutcome) -> None:
         """结束一次刷新的唯一入口：清除在途请求、结束 Future、记录结果并广播状态。
@@ -279,7 +273,7 @@ class CollectorLink:
         if not pending.outcome.done():
             pending.outcome.set_result(outcome)
         elapsed = (time.monotonic() - pending.started) * 1000
-        log.log(logging.DEBUG if outcome["ok"] else logging.WARNING,
+        log.debug(
                 "[设备] 采集端刷新结束（%s，%.0fms）：%s", pending.request_id, elapsed, outcome["msg"])
         await self.publish_state()
 

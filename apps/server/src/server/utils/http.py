@@ -91,7 +91,7 @@ async def limited_get(url, *, court_name="", quiet: bool = False, method: str = 
                 _get_starts.append(now)
                 break
             delay = max(0.001, _get_starts[0] + 8.7 - now)
-            log.warning("[GET限流] 14次/8.7s 已满，等待 %.0fms", delay * 1000)
+            log.debug("[GET限流] 14次/8.7s 已满，等待 %.0fms", delay * 1000)
             await asyncio.sleep(delay)
     name = url.rsplit("/", 1)[-1]
     tag = f"{name} {court_name}" if court_name else name
@@ -123,7 +123,7 @@ async def limited_get(url, *, court_name="", quiet: bool = False, method: str = 
                       (time.monotonic() - start) * 1000, response.status_code, info)
         return response
     except Exception as exc:
-        log.warning("[GET %s] ✗ 异常 @ %s (+%.0fms): %s",
+        log.debug("[GET %s] ✗ 异常 @ %s (+%.0fms): %s",
                     name, datetime.now().strftime("%H:%M:%S.%f")[:-3],
                     (time.monotonic() - start) * 1000, exc)
         raise
@@ -139,6 +139,8 @@ def is_auth_fail(payload: dict | None, status: int | None = None) -> bool:
         status 为 None 表示调用方无法提供状态码（如只拿到业务响应体）；
         已由本函数标记过 auth_fail 的响应（各 *_once 的返回值）直接判为鉴权失败。
     """
+    if status is not None and status >= 500:
+        return False
     if status in AUTH_STATUS:
         return True
     payload = payload if isinstance(payload, dict) else {}
@@ -405,6 +407,10 @@ async def save_order_once(
     if http_status is not None:
         result.setdefault("http_status", http_status)
     auth_fail = is_auth_fail(result, http_status)
+    if http_status is not None and http_status >= 500:
+        result["success"] = False
+        result["auth_fail"] = False
+        result["uncertain"] = True
     if auth_fail:
         # 明确的鉴权拒绝：请求未被受理，不属于"结果未确认"，必须走鉴权恢复。
         result["uncertain"] = False

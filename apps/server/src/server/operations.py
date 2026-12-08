@@ -65,8 +65,9 @@ class Operations:
         self.orders_error = "尚未查询"
         self.current_order: OrderAttempt | None = None
 
-        # 全局唯一的 Token 刷新任务（包括过期前等待）。
+        # 全局唯一的 Token 刷新任务。
         self._token_fetch: asyncio.Task | None = None
+        self._rejected_token = ""
 
         # VID 池由 Engine 持有；启动/停止作为普通 Operation 共享全局时间戳。
         self.start_vid_pool = Operation(self._start_vid_pool)
@@ -81,92 +82,58 @@ class Operations:
 
         self._fetch_token: Callable[[], Awaitable[dict]] | None = None
         self._account: Callable[[], str] = lambda: ""
-        self.token_age: Callable[[], float] = lambda: float("inf")
         self._vid_start: Callable[[], Awaitable[dict]] | None = None
         self._vid_stop: Callable[[], Awaitable[dict]] | None = None
 
     def bind(self, *, fetch_token, start_vid_pool, stop_vid_pool,
-             token_age, account) -> None:
+             account) -> None:
         """注入采集端、配置与账号能力；Operations 只依赖这些回调，不依赖 Engine。"""
         self._fetch_token = fetch_token
         self._vid_start = start_vid_pool
         self._vid_stop = stop_vid_pool
-        self.token_age = token_age
         self._account = account
 
     # ── token ───────────────────────────────────────────────
-    TOKEN_MAX_AGE = 600.0
-    TOKEN_REFRESH_MARGIN = 2.0
-
     def token_valid(self) -> bool:
-        return bool(self.runtime.token) and (
-            self.token_age() <
-            self.TOKEN_MAX_AGE - self.TOKEN_REFRESH_MARGIN
-        )
+        return bool(self.runtime.token and self.runtime.token != self._rejected_token)
 
-    async def refresh_token(self, due_at: float, *, delay: float = 0):
-        """全局单飞刷新：所有并发调用共享同一个任务。"""
+    async def refresh_token(self, due_at: float):
+        """并发调用共享唯一刷新任务。"""
         if time.time() < due_at:
             return SKIPPED
         if self._token_fetch is None or self._token_fetch.done():
             self._token_fetch = asyncio.create_task(
-                self._fetch_new_token(delay), name="token-fetch")
+                self._fetch_token(), name="token-fetch")
         return await asyncio.shield(self._token_fetch)
 
     async def wait_for_token_fetch(self) -> None:
         while self._token_fetch is not None and not self._token_fetch.done():
             await asyncio.shield(self._token_fetch)
 
-    async def _fetch_new_token(self, delay: float = 0) -> dict:
-        if delay > 0:
-            log.info("[鉴权] Token 即将过期，等待 %.2fs 后刷新", delay)
-            await asyncio.sleep(delay)
-            if self.token_valid():
-                return {"ok": True, "msg": "Token 已更新"}
-        result = await self._fetch_token()
-        log.log(logging.DEBUG if result.get("ok") else logging.WARNING,
-                "[鉴权] Token 获取%s：%s",
-                "成功" if result.get("ok") else "失败",
-                result.get("msg"))
-        return result
-
     async def ensure_token(self) -> bool:
-        """业务请求前统一保证 Token 可用。"""
+        """等待正在进行的刷新；无凭证或凭证已被拒绝时才刷新。"""
         fetch = self._token_fetch
-
         if fetch is not None and not fetch.done():
-            result = await asyncio.shield(fetch)
-        elif self.token_valid():
-            return True
-        else:
-            age = self.token_age()
-            delay = 0.0
-            if 598.0 <= age < 600.0:
-                delay = 602.0 - age
-            result = await self.refresh_token(time.time(), delay=delay)
+            await asyncio.shield(fetch)
+        elif not self.token_valid():
+            await self.refresh_token(time.time())
+        return self.token_valid()
 
-        return (
-            result is not SKIPPED
-            and bool(result.get("ok"))
-            and self.token_valid()
-        )
+    def _reject_token(self, token: str) -> None:
+        if self.runtime.token == token:
+            self._rejected_token = token
 
     async def recover_token(self, failed_token: str, observed_fetch) -> bool:
-        """鉴权失败：复用其他请求的恢复结果，或刷新一次。"""
+        """复用并发请求已发起的恢复，不因迟到的旧响应再次刷新。"""
+        self._reject_token(failed_token)
         fetch = self._token_fetch
         if fetch is not None and not fetch.done():
             await asyncio.shield(fetch)
-        elif self.runtime.token != failed_token and self.token_valid():
+        elif self.token_valid():
             return True
-        elif fetch is not observed_fetch:
-            await asyncio.shield(fetch)
-        else:
+        elif fetch is observed_fetch:
             await self.refresh_token(time.time())
-
-        return (
-            self.runtime.token != failed_token
-            and self.token_valid()
-        )
+        return self.token_valid() and self.runtime.token != failed_token
 
     async def shutdown(self) -> None:
         fetch = self._token_fetch
@@ -176,7 +143,7 @@ class Operations:
             await asyncio.gather(fetch, return_exceptions=True)
 
     async def authenticated_request(self, send, *, account: str) -> dict:
-        """统一鉴权入口：检查有效期，失败时恢复并重试一次。"""
+        """统一鉴权入口：明确被拒绝时恢复并重试一次。"""
         if not await self.ensure_token():
             return auth_error("未取得有效 Token")
 
@@ -187,11 +154,14 @@ class Operations:
         observed_fetch = self._token_fetch
         result = await send(token)
 
-        if is_auth_fail(result):
+        if not result.get("uncertain") and is_auth_fail(result):
             if await self.recover_token(token, observed_fetch):
                 if account != self._account():
                     return auth_error("账号不一致，请重启服务")
-                return await send(self.runtime.token)
+                token = self.runtime.token
+                result = await send(token)
+                if not result.get("uncertain") and is_auth_fail(result):
+                    self._reject_token(token)
 
         return result
 
@@ -293,7 +263,7 @@ class Operations:
                     round_.done += 1
                     if not result.get("ok"):
                         round_.failed += 1
-                        log.warning("%s 检漏 %s 查询失败：%s", gym.label, date,
+                        log.debug("%s 检漏 %s 查询失败：%s", gym.label, date,
                                     result.get("error"))
                         continue
                     round_.ok += 1
@@ -378,12 +348,13 @@ class Operations:
             return set()
         return {order.date for order in self.orders if order.target.venue_id == gym.id}
 
-    async def _refresh_orders(self) -> dict:
+    async def _refresh_orders(self, *, quiet: bool = False) -> dict:
         try:
             await self._read_orders()
         except Exception as exc:
             self.orders_error = str(exc)
-            log.warning("订单查询失败: %s", self.orders_error)
+            log.log(logging.DEBUG if quiet else logging.WARNING,
+                    "订单查询失败: %s", self.orders_error)
         else:
             await self._settle_from_orders()
         result = self.orders_state()
