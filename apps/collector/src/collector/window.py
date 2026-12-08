@@ -215,6 +215,7 @@ def _refresh() -> bool:
         log_stage()
 
         stage = "发送 Ctrl+R"
+        time.sleep(0.2)
         activate()
         if win32gui.GetForegroundWindow() != hwnd:
             raise RuntimeError("预约窗口失焦，取消刷新")
