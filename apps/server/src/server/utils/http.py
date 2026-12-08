@@ -43,10 +43,10 @@ URL_ORDER_API = BASE_URL + "/api/blade-app/qywx/"
 
 _REFRESH_OPERATION_BUDGET = 5.0
 _REFRESH_PROCESS_TIMEOUT = 7.0
-# 下单接口的全局最小发送间隔：任意两次实际发出 saveOrder 的时间差不少于该值。
+# 成功预约后的全局冷却时间。
 # 业务任务由 Scheduler 串行执行，单飞请求不与其他下单重叠，因此不需要锁。
 _SAVE_ORDER_MIN_INTERVAL = 5.0
-_save_sent_at = float("-inf")
+_save_success_at = float("-inf")
 _NAV_TITLE = "场地预约"
 _SEARCH_TITLE = "请输入搜索的场馆"
 
@@ -351,11 +351,10 @@ async def save_order_once(
 ) -> dict:
     """One POST saveOrder. Return the raw response dict; no events, no recovery.
 
-        所有实际发送（手动、自动、检漏、鉴权重发）共用同一个最小间隔，间隔不足时
-        等待剩余时间。真正发出的请求一律标记 sent=True，包括网络异常与鉴权失败。
+        所有预约操作共用成功后的冷却时间，间隔不足时等待剩余时间。真正发出的请求一律标记 sent=True，包括网络异常与鉴权失败。
         鉴权拒绝标记 auth_fail 且不算未确认；超时与连接中断仍标记 uncertain。
     """
-    global _save_sent_at
+    global _save_success_at
     start_at = f"{date} {start}:00"
     end_at = f"{date} {end}:00"
     now = datetime.now()
@@ -373,12 +372,11 @@ async def save_order_once(
         "userNum": "1",
     }
     tag = f"[{venue_name}] {court_name}"
-    delay = _SAVE_ORDER_MIN_INTERVAL - (time.monotonic() - _save_sent_at)
+    delay = _SAVE_ORDER_MIN_INTERVAL - (time.monotonic() - _save_success_at)
     if delay > 0:
-        log.info("下单限流 %s 等待 %.2fs（距上次下单不足 %.0fs）",
+        log.info("下单限流 %s 等待 %.2fs（距上次成功预约不足 %.0fs）",
                  tag, delay, _SAVE_ORDER_MIN_INTERVAL)
         await asyncio.sleep(delay)
-    _save_sent_at = time.monotonic()
     sent_at = format_stamp()
     started = time.monotonic()
     log.info("→ 下单 %s 发送 @ %s (vid=%s…)", tag, sent_at[11:], vid[:8])
@@ -417,9 +415,15 @@ async def save_order_once(
         result["auth_fail"] = True
     else:
         result.setdefault("auth_fail", False)
+    if http_status == 502:
+        result.update(success=False, uncertain=False,
+                      auth_fail=False, msg="HTTP 502：网关响应异常")
     if result.get("uncertain") and http_status is not None:
         detail = result.get("msg") or "服务端响应异常"
         result["msg"] = f"HTTP {http_status}：{detail}"
+    if (http_status == 200 and result.get("success") is True
+            and not result.get("uncertain") and not result.get("auth_fail")):
+        _save_success_at = time.monotonic()
     result.setdefault("sent", True)
     result.setdefault("sent_at", sent_at)
     result.setdefault("returned_at", returned_at)

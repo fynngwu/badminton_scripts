@@ -541,7 +541,7 @@ class Operations:
     async def _save_order(self, order: OrderAttempt) -> dict:
         """发出下单请求：鉴权失败时由统一入口恢复凭证并重发一次。
 
-            每次实际发送都遵循同一个 5 秒最小间隔，手动、检漏与自动模式没有区别。
+            成功预约后遵循同一个 5 秒冷却时间，手动、检漏与自动模式没有区别。
         """
         user = self.runtime.config.user
         return await self.authenticated_request(
