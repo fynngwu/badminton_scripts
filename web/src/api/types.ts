@@ -194,6 +194,7 @@ export type OrdersState = {
 
 export type OrderState = {
   busy: boolean
+  pending_count?: number
   venue?: string
   scope?: string
   court?: string

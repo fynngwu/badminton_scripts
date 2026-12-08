@@ -335,7 +335,7 @@ async def order_request_once(
     auth_fail = is_auth_fail(result, response.status_code)
     if not isinstance(result, dict):
         return _failed(
-            f"订单接口 {endpoint} 响应异常（HTTP {response.status_code}）", auth_fail)
+            f"订单接口 {endpoint} 返回非 JSON 响应（HTTP {response.status_code}）", auth_fail)
     if response.status_code != 200 or result.get("success") is not True:
         message = result.get("msg", "未知错误")
         return _failed(
@@ -395,7 +395,7 @@ async def save_order_once(
         try:
             result = response.json()
         except Exception:
-            result = {"success": False, "msg": "non-json", "uncertain": True}
+            result = {"success": False, "msg": "响应不是 JSON", "uncertain": True}
     except Exception as exc:
         elapsed_ms = int((time.monotonic() - started) * 1000)
         returned_at = format_stamp()
@@ -417,6 +417,9 @@ async def save_order_once(
         result["auth_fail"] = True
     else:
         result.setdefault("auth_fail", False)
+    if result.get("uncertain") and http_status is not None:
+        detail = result.get("msg") or "服务端响应异常"
+        result["msg"] = f"HTTP {http_status}：{detail}"
     result.setdefault("sent", True)
     result.setdefault("sent_at", sent_at)
     result.setdefault("returned_at", returned_at)

@@ -61,7 +61,7 @@ export function Orders({ app, notify, onOpenSettings }: {
   return (
     <>
       {current.busy && (
-        <Panel title="未确认订单核对" contentClassName="flex flex-col gap-2" desc="下单结果未确认期间，所有场馆都不会产生新订单">
+        <Panel title={`订单核对（待确认 ${current.pending_count || 0} 笔）`} contentClassName="flex flex-col gap-2" desc="核对待确认订单，不阻塞其他预约目标">
           <div className="flex flex-wrap items-center gap-3 text-sm">
             <Chip tone="warning">{current.scope}</Chip>
             <span>

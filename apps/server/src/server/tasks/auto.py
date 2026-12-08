@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from server.operations import SKIPPED, Operations
 from server.structures.job import AutoPlan
 from server.structures.state import Runtime
-from server.tasks.task import FINISH_FAILED, FINISH_MISSED, FINISH_STOPPED, FINISH_SUCCESS, Task
+from server.tasks.task import FINISH_FAILED, FINISH_MISSED, FINISH_STOPPED, FINISH_SUCCESS, FINISH_UNCONFIRMED, Task
 from server.utils.timefmt import format_stamp
 
 log = logging.getLogger("court")
@@ -136,12 +136,16 @@ class AutoTask(Task):
             "link_id": result.get("link_id", ""), "order_id": result.get("order_id", ""),
             "confirmed_at": result.get("settled_at", ""),
         })
+        status = ("成功" if result.get("ok") else
+                  "待确认" if result.get("kind") == "uncertain" else "失败")
         log.log(logging.INFO if result.get("ok") else logging.WARNING,
                 "%s 自动模式: 计划触发 %s | 实际下单 %s | 返回 %s | %s",
                  tag, format_stamp(self.trigger_dt), result.get("sent_at") or "未下单",
                  result.get("returned_at") or "",
                  f"{plan.court_name} 下单"
-                 f"{'成功' if result.get('ok') else '失败'}: {result.get('msg', '')}")
+                 f"{status}: {result.get('msg', '')}")
         self.state.phase = "done"
         self.state.msg = f"结束：{result.get('msg', '')}（目标 {plan.court_name}）"
-        self.finish(result, reason=FINISH_SUCCESS if result.get("ok") else FINISH_FAILED)
+        self.finish(result, reason=FINISH_SUCCESS if result.get("ok") else
+                    FINISH_UNCONFIRMED if result.get("kind") == "uncertain"
+                    else FINISH_FAILED)

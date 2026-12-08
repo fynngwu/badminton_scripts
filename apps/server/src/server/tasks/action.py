@@ -4,7 +4,7 @@ from __future__ import annotations
 import time
 
 from server.operations import Operations, SKIPPED
-from server.tasks.task import FINISH_FAILED, FINISH_SKIPPED, FINISH_SUCCESS, Task
+from server.tasks.task import FINISH_FAILED, FINISH_SKIPPED, FINISH_SUCCESS, FINISH_UNCONFIRMED, Task
 
 
 class ActionTask(Task):
@@ -37,4 +37,6 @@ class ActionTask(Task):
             self.finish(reason=FINISH_SKIPPED)
             return
         ok = isinstance(result, dict) and result.get("ok") is True
-        self.finish(result, reason=FINISH_SUCCESS if ok else FINISH_FAILED)
+        uncertain = isinstance(result, dict) and result.get("kind") == "uncertain"
+        self.finish(result, reason=FINISH_SUCCESS if ok else
+                    FINISH_UNCONFIRMED if uncertain else FINISH_FAILED)

@@ -64,6 +64,7 @@ class Operations:
         self.orders: list[Order] = []
         self.orders_error = "尚未查询"
         self.current_order: OrderAttempt | None = None
+        self.pending_orders: dict[str, OrderAttempt] = {}
 
         # 全局唯一的 Token 刷新任务。
         self._token_fetch: asyncio.Task | None = None
@@ -323,10 +324,11 @@ class Operations:
 
     # ── orders ──────────────────────────────────────────────
     def order_state(self) -> dict:
-        order = self.current_order
+        order = self.current_order or next(iter(self.pending_orders.values()), None)
         if order is None:
-            return {"busy": False}
-        return {"busy": True, "venue": order.venue, "scope": order.scope,
+            return {"busy": False, "pending_count": 0}
+        return {"busy": True, "pending_count": len(self.pending_orders),
+                "venue": order.venue, "scope": order.scope,
                 "court": order.court_no, "name": order.court_name,
                 "date": order.date, "start": order.target.start,
                 "end": order.target.end, "phase": order.phase}
@@ -438,25 +440,23 @@ class Operations:
         self.orders = sorted(orders, key=lambda o: (o.date, o.target.start))
         self.orders_error = ""
 
-    async def _settle_from_orders(self) -> OrderAttempt | None:
-        """用订单列表核对未确认订单；核对结论以 order.settled 事件交付任务。"""
-        order = self.current_order
-        if order is None or order.phase != "unconfirmed":
-            return None
-        if any(row.matches(order.target, order.date, order.court_name)
-               for row in self.orders):
-            status = "created"
-        else:
-            now = datetime.now()
-            if order.first_empty_at is None:
-                order.first_empty_at = now
-            if (now - order.first_empty_at).total_seconds() < self.ORDER_CONFIRM_GRACE:
-                return None
-            status = "none"
-        order.result = status
-        self.current_order = None
-        await self._publish_settled(order, status)
-        return order
+    async def _settle_from_orders(self) -> None:
+        """统一核对所有待确认订单，不影响其他预约任务。"""
+        for order in tuple(self.pending_orders.values()):
+            if any(row.matches(order.target, order.date, order.court_name)
+                   for row in self.orders):
+                status = "created"
+            else:
+                now = datetime.now()
+                if order.first_empty_at is None:
+                    order.first_empty_at = now
+                if (now - order.first_empty_at).total_seconds() < self.ORDER_CONFIRM_GRACE:
+                    continue
+                status = "none"
+            order.result = status
+            order.phase = "result"
+            self.pending_orders.pop(order.link_id, None)
+            await self._publish_settled(order, status)
 
     async def _publish_settled(self, order: OrderAttempt, status: str) -> None:
         created = status == "created"
@@ -476,19 +476,16 @@ class Operations:
     async def _publish_order_state(self) -> None:
         await self.runtime.bus.publish("order.state", self.order_state())
 
-    async def _refresh_and_status(self, order: OrderAttempt) -> str:
-        await self._refresh_orders()
-        return "unknown" if self.current_order is order else order.result or "unknown"
-
     # ── reserve ─────────────────────────────────────────────
     # 预约目标自带完整场地 ID；自动、手动与检漏都用它定位下单场地。
     async def _reserve(self, target: ReservationTarget, *, venue: str, date: str,
                        trigger_at: datetime | None = None,
                        scope: str = "auto") -> dict:
-        busy = await self._busy_reason()
-        if busy is not None:
-            return {"ok": False, "kind": "error", "msg": busy, "sent_at": "",
-                    "link_id": ""}
+        for pending in self.pending_orders.values():
+            if pending.date == date and pending.target == target:
+                return {"ok": False, "kind": "uncertain",
+                        "msg": "相同预约目标已有待确认订单，请刷新订单核对",
+                        "sent_at": "", "link_id": pending.link_id}
         gym = self.runtime.venue(venue)
         court = gym.court_by_id(target.court_id)
         link_id = f"{scope}:{venue}:{uuid4().hex}"
@@ -501,30 +498,20 @@ class Operations:
             vid=vid, link_id=link_id)
         self.current_order = order
         kind, msg, outcome = await self._try_order(order)
-        # 核对可能把 uncertain 改写为 ok / error，本次下单已经执行完毕。
         if kind == "uncertain":
-            kind, msg = await self._resolve_uncertain(order, msg)
+            self.pending_orders[order.link_id] = order
+            self._release_order(order)
+            msg = f"{msg}；订单待确认，等待后续订单刷新核对"
         order.result = kind
         order.sent_at = str(outcome.get("sent_at") or "")
         order.returned_at = str(outcome.get("returned_at") or "")
         await self._publish_order_result(venue, order, kind, msg, outcome)
+        await self._publish_order_state()
         return {"ok": kind == "ok", "kind": kind, "msg": msg,
                 "sent_at": order.sent_at, "returned_at": order.returned_at,
                 "elapsed_ms": int(outcome.get("elapsed_ms") or 0),
                 "order_id": order.vid if order.sent_at else "", "link_id": link_id,
                 "settled_at": order.settled_at}
-
-    async def _busy_reason(self) -> str | None:
-        """上一笔订单尚未核对完成时不允许提交新订单。
-
-            订单刷新负责核对并清理已经确认的 current_order。
-        """
-        if self.current_order is None:
-            return None
-        await self._refresh_orders()
-        if self.current_order is not None:
-            return "上一笔订单结果未确认"
-        return None
 
     async def _try_order(self, order: OrderAttempt) -> tuple[str, str, dict]:
         started = datetime.now()
@@ -551,15 +538,6 @@ class Operations:
             "code": reply.get("code"),
         }
 
-    async def _resolve_uncertain(self, order: OrderAttempt,
-                                 msg: str) -> tuple[str, str]:
-        status = await self._refresh_and_status(order)
-        if status == "created":
-            return "ok", "订单已确认"
-        if status == "none":
-            return "error", "确认未产生订单"
-        return "uncertain", f"结果不明确且订单核对失败：{msg}"
-
     async def _save_order(self, order: OrderAttempt) -> dict:
         """发出下单请求：鉴权失败时由统一入口恢复凭证并重发一次。
 
@@ -585,7 +563,7 @@ class Operations:
     async def _publish_order_result(self, venue: str, order: OrderAttempt,
                                     kind: str, msg: str, outcome: dict) -> None:
         labels = {"ok": "✅ 预约成功", "busy": "⚠ 系统繁忙",
-                  "uncertain": "⚠ 结果不明确，正在核对订单",
+                  "uncertain": "⚠ 订单待确认",
                   "error": "❌ 下单失败"}
         await self.runtime.bus.publish("order.result", {
             "venue": venue, "gym": self.runtime.venue_label(venue),
