@@ -75,6 +75,15 @@ class WatchTask(Task):
         self.state.round = LeakRound()
         self.state.scanning = True
         try:
+            if self.ops.orders_error:
+                # 订单列表未知时先查一次：当天已有预约就不必检漏当天。
+                orders = await self.ops.refresh_orders(time.time(), quiet=True)
+                if orders is SKIPPED or not orders.get("ok"):
+                    self.state.msg = "订单查询失败，本轮跳过" + (
+                        "" if orders is SKIPPED else f"：{orders.get('msg')}")
+                    if orders is not SKIPPED:
+                        self._record_round(self.state.msg)
+                    return
             failed = 0
             gym = self.runtime.venue(self.venue)
             courts = tuple(gym.courts[no] for no in self.config.courts if no in gym.courts)

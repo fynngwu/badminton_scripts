@@ -356,6 +356,8 @@ def update_priority(self):
 
 async def _run(self):
     try:
+        if ops.orders_error:                    # 订单列表未知：先查一次
+            await ops.refresh_orders(now(), quiet=True)
         for date in self.target_dates():
             result = await ops.scan_courts(now(), venue, date)
             if result["found"]:
@@ -368,6 +370,7 @@ async def _run(self):
 ```
 
 - 目标日期：最近三天内（20 点后多看一天）的周二与周四，已有有效预约的日期跳过；每块场地取 18:00–20:00 起算、尚未开始的第一个两小时时段。
+- **当天是否已预约**：由本地订单列表（`booked_dates_in`）判断，手动刷新或本次下单成功登记后即为已知。列表未知（首次启动或上次刷新失败）时，本轮先查一次订单；仍然失败则跳过本轮，不猜。
 - 一轮 = 逐目标日期并发查询；`LeakRound` 记录当前日期、场地总数、已完成、成功与失败，任务与 `scan_courts()` 共享同一个对象，进度随 `jobs` 快照发布。
 - **状态语义**：`running` 为任务是否已注册；`scanning` 为本轮查询是否进行中；`round` 为当前日期的实际查询进度。
 - **单轮异常不退出**：一轮中的任何异常只记录本轮失败并安排下一轮，任务继续检漏。
