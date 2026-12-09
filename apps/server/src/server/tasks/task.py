@@ -10,7 +10,6 @@ log = logging.getLogger("court")
 # finish(reason=...) 的取值：结束原因由任务自己给出，前端直接展示。
 FINISH_SUCCESS = "success"
 FINISH_FAILED = "failed"
-FINISH_UNCONFIRMED = "unconfirmed"
 FINISH_SKIPPED = "skipped"
 FINISH_STOPPED = "stopped"
 FINISH_MISSED = "missed"

@@ -22,7 +22,7 @@ STAGE_LINES = 80
 DEPENDENCIES = ("curl_cffi", "opencv-python-headless", "pillow", "numpy", "fastapi",
                 "uvicorn", "websockets")
 SUSPICIOUS = (
-    "Token 获取失败", "鉴权失败", "采集端", "Traceback", "异常", "超时", "未确认",
+    "Token 获取失败", "鉴权失败", "采集端", "Traceback", "异常", "超时",
     "拒绝访问", "失败",
 )
 DROP_PHRASES = ("params=", "json=", "← 下单", "cookie", "set-cookie", "token=")
@@ -64,8 +64,7 @@ def _runtime() -> dict:
                for key, venue in [_task_venue(task)]]
     if (jobs.get("vid") or {}).get("running"):
         running.append("VID")
-    order = engine.ops.current_order or next(
-        iter(engine.ops.pending_orders.values()), None)
+    order = engine.ops.current_order
     return {
         "running": running,
         "tasks": "；".join(
@@ -78,7 +77,6 @@ def _runtime() -> dict:
                   f"（{(snapshot.get('orders') or {}).get('msg') or '正常'}）",
         "order": (f"{names.get(order.venue, order.venue)} {order.court_name}"
                   if order is not None else "-"),
-        "unconfirmed": bool(engine.ops.pending_orders),
         "token_set": bool((config.get("order") or {}).get("token_set")),
         "courts": len(snapshot.get("courts") or []),
     }
@@ -181,7 +179,6 @@ def render(report: dict) -> str:
         ("注册任务", runtime["tasks"]),
         ("自动模式", runtime["auto"]), ("检漏模式", runtime["leak"]),
         ("VID 队列", runtime["vid"]), ("订单查询", runtime["orders"]),
-        ("未确认订单", "有" if runtime["unconfirmed"] else "无"),
         ("在途订单", runtime["order"]), ("Token 已配置", "是" if runtime["token_set"] else "否"),
         ("已缓存场地", runtime["courts"]),
     ]), "", "## 采集端", "",

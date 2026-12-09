@@ -2,9 +2,9 @@ import { Switch, Table } from '@heroui/react'
 import { api, errorText } from '../../api'
 import type { Config, Order, RegisteredTask } from '../../api'
 import type { App } from '../../state'
-import { BusyButton, Chip, Dot, Empty, Panel, SetupGuide, useAction, useConfirm } from '../ui'
+import { BusyButton, Empty, Panel, SetupGuide, useAction, useConfirm } from '../ui'
 
-/** 订单管理：服务端只返回有效订单，这里提供刷新、取消与未确认订单核对。 */
+/** 订单管理：服务端返回有效订单，这里提供刷新与取消。 */
 export function Orders({ app, notify, onOpenSettings }: {
   app: App
   notify: (kind: 'ok' | 'warn' | 'err', text: string) => void
@@ -14,7 +14,6 @@ export function Orders({ app, notify, onOpenSettings }: {
   const [confirmEl, ask] = useConfirm()
   const config: Config | null = app.config
   const orders = app.orders
-  const current = app.order
 
   const refresh = () => run('refresh', async () => {
     const result = await api.orders()
@@ -32,9 +31,9 @@ export function Orders({ app, notify, onOpenSettings }: {
         const result = await api.cancelOrder(order.id)
         // 后端取消成功后已重新读取订单并经 orders.updated 推送，不再重复查询。
         if (result.ok) return result.msg || '取消成功'
-        return { kind: 'warn' as const, msg: result.msg || '取消结果未知，请刷新核对' }
+        return { kind: 'warn' as const, msg: result.msg || '取消结果未知，请刷新订单' }
       } catch (error) {
-        return { kind: 'warn' as const, msg: `取消结果未知，请刷新订单核对：${errorText(error)}` }
+        return { kind: 'warn' as const, msg: `取消结果未知，请刷新订单：${errorText(error)}` }
       }
     }),
   })
@@ -60,21 +59,6 @@ export function Orders({ app, notify, onOpenSettings }: {
 
   return (
     <>
-      {current.busy && (
-        <Panel title={`订单核对（待确认 ${current.pending_count || 0} 笔）`} contentClassName="flex flex-col gap-2" desc="核对待确认订单，不阻塞其他预约目标">
-          <div className="flex flex-wrap items-center gap-3 text-sm">
-            <Chip tone="warning">{current.scope}</Chip>
-            <span>
-              {config?.venues[current.venue || '']?.name || current.venue}
-              {' '}{current.date} {current.name} {current.start}-{current.end}
-            </span>
-            <Dot tone="warning">阶段 {current.phase}</Dot>
-            <BusyButton size="sm" variant="secondary" busy={busy === 'refresh'}
-              onPress={() => void refresh()}>核对订单</BusyButton>
-          </div>
-        </Panel>
-      )}
-
       <Panel
         title="我的预约"
         desc={orders.ok ? `有效订单 ${orders.orders.length} 笔` : orders.msg}

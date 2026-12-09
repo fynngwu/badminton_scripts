@@ -74,7 +74,7 @@ export function noticeFor(kind: NoticeKind, text: string): Notice {
 
 function orderNotice(result: OrderNotice): Notice {
   const kind: NoticeKind = result.kind === 'ok' ? 'ok'
-    : result.kind === 'busy' || result.kind === 'uncertain' ? 'warn' : 'err'
+    : result.kind === 'busy' ? 'warn' : 'err'
   const text = [result.label || '下单结果', result.gym, result.date, result.name, result.msg]
     .filter(Boolean).join(' · ')
   return noticeFor(kind, text)

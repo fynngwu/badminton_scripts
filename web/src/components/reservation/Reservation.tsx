@@ -62,11 +62,7 @@ export function Reservation({ app, venue, notify, onOpenSettings }: {
         <Alert status="warning">
           <Alert.Indicator />
           <Alert.Content>
-            <Alert.Title>
-              {order.phase === 'unconfirmed'
-                ? `${order.pending_count || 1} 笔订单待确认`
-                : '下单进行中'}
-            </Alert.Title>
+            <Alert.Title>下单进行中</Alert.Title>
             <Alert.Description>
               {config.venues[order.venue || '']?.name || order.venue}
               {' '}{order.date} {order.name} {order.start}-{order.end}（{order.scope}/{order.phase}）

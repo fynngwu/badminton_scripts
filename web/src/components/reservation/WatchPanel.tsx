@@ -16,7 +16,7 @@ function leakStatus(leak: LeakState, found: LeakRecord | undefined): { text: str
   if (leak.scanning) {
     return leak.total > 0
       ? { text: `正在查询 ${leak.done}/${leak.total}`, tone: 'accent' }
-      : { text: '正在核对订单', tone: 'accent' }
+      : { text: '正在查询场地', tone: 'accent' }
   }
   if (IN_PROGRESS.test(leak.msg)) return { text: '正在预约', tone: 'warning' }
   if (!leak.running) return { text: '未启动', tone: 'default' }
@@ -199,8 +199,7 @@ function LeakFound({ found }: { found?: LeakRecord }) {
       <span className="font-mono">{found.date} {found.start}-{found.end}</span>
       <span className="text-muted">发现 {found.found_at || '-'}</span>
       {found.sent_at && <span className="text-muted">下单 {found.sent_at}</span>}
-      {found.confirmed_at && <span className="text-muted">确认 {found.confirmed_at}</span>}
-      <Chip tone={found.result === 'ok' ? 'success' : found.result === 'pending' ? 'warning' : 'danger'}>
+      <Chip tone={found.result === 'ok' ? 'success' : 'danger'}>
         {found.result}
       </Chip>
       {found.msg && <span className="w-full text-muted">{found.msg}</span>}

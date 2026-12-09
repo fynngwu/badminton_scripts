@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
 
 from server.structures.common import ReservationTarget
 
@@ -16,22 +15,6 @@ class Order:
     date: str
     venue_name: str = ""
     court_name: str = ""
-
-    def matches(self, target: ReservationTarget, date: str,
-                court_name: str = "") -> bool:
-        """同场馆、同日期、同时段才算同一订单。
-
-        双方都有场地 ID 时严格比较 ID；只要有一方缺少 ID，就回退到名称。
-        服务端可能不返回 groundId，此时必须允许按名称核对，否则未确认订单
-        永远无法确认。
-        """
-        if self.date != date or self.target.venue_id != target.venue_id:
-            return False
-        if (self.target.start, self.target.end) != (target.start, target.end):
-            return False
-        if self.target.court_id and target.court_id:
-            return self.target.court_id == target.court_id
-        return bool(court_name) and self.court_name == court_name
 
 
 @dataclass
@@ -53,6 +36,4 @@ class OrderAttempt:
     link_id: str = ""
     sent_at: str = ""
     returned_at: str = ""
-    settled_at: str = ""
-    first_empty_at: datetime | None = None
     result: str = ""

@@ -1,4 +1,4 @@
-"""WatchTask：按检漏配置周期性查询，一轮是订单核对 + 逐目标日期并发查询选中场地。
+"""WatchTask：按检漏配置周期性查询，一轮是逐目标日期并发查询选中场地。
 
     配置在任务启动时冻结：用户修改规则需先停止检漏、保存配置再重新启动。
     scanning 表示本轮查询是否进行中，round 是本轮的实际进度；两者都在 state 上，
@@ -75,13 +75,6 @@ class WatchTask(Task):
         self.state.round = LeakRound()
         self.state.scanning = True
         try:
-            orders = await self.ops.refresh_orders(time.time(), quiet=True)
-            if orders is SKIPPED or not orders.get("ok"):
-                self.state.msg = "订单核对失败：" + (
-                    "操作已跳过" if orders is SKIPPED else str(orders.get("msg")))
-                if orders is not SKIPPED:
-                    self._record_round(self.state.msg)
-                return
             failed = 0
             gym = self.runtime.venue(self.venue)
             courts = tuple(gym.courts[no] for no in self.config.courts if no in gym.courts)
@@ -104,6 +97,12 @@ class WatchTask(Task):
             self.state.msg = (f"本轮有 {failed} 个场地查询失败" if failed
                               else "本轮未发现可约场地")
             self._record_round(self.state.msg if failed else "")
+        except Exception as exc:
+            # 单轮异常只结束本轮：下一轮继续检漏，不因一次网络故障退出任务。
+            self.state.msg = f"本轮异常：{exc}"
+            self._record_round(self.state.msg)
+            log.warning("%s 检漏本轮异常：%s",
+                        self.runtime.venue_label(self.venue), exc)
         finally:
             self.state.scanning = False
             if not self.completed:
@@ -118,7 +117,6 @@ class WatchTask(Task):
             time.time(), target, venue=self.venue, date=found["date"], scope="leak")
         record = {**found, "sent_at": order.get("sent_at", ""),
                   "returned_at": order.get("returned_at", ""),
-                  "confirmed_at": order.get("settled_at", ""),
                   "result": order.get("kind", "error"), "msg": order.get("msg", ""),
                   "elapsed_ms": int(order.get("elapsed_ms") or 0),
                   "link_id": order.get("link_id", ""),

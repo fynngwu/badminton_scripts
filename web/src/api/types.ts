@@ -58,7 +58,6 @@ export type Applied = {
   scheduled_at?: string
   sent_at?: string
   returned_at?: string
-  confirmed_at?: string
   elapsed_ms?: number
 }
 
@@ -194,7 +193,6 @@ export type OrdersState = {
 
 export type OrderState = {
   busy: boolean
-  pending_count?: number
   venue?: string
   scope?: string
   court?: string
@@ -215,7 +213,6 @@ export type LeakRecord = {
   end: string
   sent_at?: string
   returned_at?: string
-  confirmed_at?: string
   result: string
   msg?: string
   elapsed_ms?: number

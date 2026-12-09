@@ -36,7 +36,7 @@ apps/server/src/server/
 │                          CollectorLink、任务入口 control_job、生命周期与跨天重启、日志缓冲
 ├── operations.py          Operation（按 due_at 去重的时间壳）与 Operations：全局唯一的
 │                          业务操作集合（Token / VID 池 / 场地查询 / 刷新 / 检漏扫描 /
-│                          下单 / 订单刷新与取消），时间判断、统一鉴权入口、订单核对都在内部
+│                          下单 / 订单刷新与取消），时间判断、统一鉴权入口、下单重试都在内部
 ├── device.py              CredentialStore（唯一凭证写入点）与 CollectorLink（唯一采集端连接）
 ├── diagnostics/snapshot.py 命令行诊断快照（运行态 + 采集端 + 可疑日志），不上传
 ├── structures/
@@ -81,7 +81,7 @@ Runtime（state.py）
 ├── Venues            客观事实：每场馆的 Venue（id、名称、BookingRules）与 Courts（编号、服务端 ID、可用时段）
 ├── Scheduler         任务运行态：tasks（注册顺序）、current（正在执行的任务）、history
 ├── VenueState        每场馆的自动预约与检漏进度
-├── Orders            Operations 持有：服务端订单列表与唯一的 current_order（在途 OrderAttempt）
+├── Orders            Operations 持有：本地订单列表（手动刷新或下单成功登记）与唯一的 current_order（在途 OrderAttempt）
 ├── token             会话凭证（内存）
 └── EventBus          SSE 事件序号与订阅者
 ```
@@ -91,7 +91,7 @@ Runtime（state.py）
 - **父持有子，子不反向引用父**；业务关联用 ID（`venue_id`、`court_id`、`link_id`），不互相持有对象。
 - **用户意图与客观数据分离**：`offset_days`、`AutoConfig` 属于 Config；`Venue` / `Court` 只描述场地与预约规则。营业时间来自服务端查询（`BookingRules.from_query`），查询前用默认网格 08:00–23:00，绝不用用户配置推断。
 - **任务配置与运行态分离**：任务启动即冻结成快照（`AutoPlan`、`ActionTask` 的操作参数）。运行中的任务不持有 Venue/Court 对象，也不读取热重载后的配置。
-- **订单与任务独立**：订单由订单列表刷新产生，不反向引用任务；迟到的订单核对结果以 `order.settled` 事件（按 `link_id`）发布，任务结果保存在任务自身，注销后进入 `Scheduler.history`。
+- **订单与任务独立**：订单由订单列表刷新或下单成功响应产生，不反向引用任务；任务结果保存在任务自身，注销后进入 `Scheduler.history`。
 - **单一事实来源**：派生信息（目标日期、展示名称、可约时段）一律计算得到，不另存副本。
 
 ## 4. 数据结构
@@ -106,8 +106,8 @@ Runtime（state.py）
 | `BookingRules` | `block`（默认 30 分钟）、`max_minutes`（默认 120）、`grid`、`closed`；`from_query` 从服务端 `getOrderTimeConfigList` 解析，`open_minutes()` 派生运营时段 |
 | `AutoState` / `LeakState` | 每场馆的自动预约阶段与检漏进度；`VenueState` 是二者之和，由 `Runtime.state(venue)` 持有 |
 | `LeakRound` | 检漏整轮查询进度：`date`（当前查询日期）、`total`（本次查询场地总数，来自实际配置）、`done`（已返回）、`ok`、`failed`；查询中数量 = `total - done`。由 WatchTask 写入 `LeakState.round` 并交给 `scan_courts()` 直接累加，只有这一份进度 |
-| `Order` | 服务端订单：`id`、`target`、`date`、`venue_name`、`court_name`；`matches()` 按场馆 + 日期 + 时段匹配，双方都有 `court_id` 时严格比较 ID，否则回退名称 |
-| `OrderAttempt` | 一次下单的独立快照：`scope`（manual/auto/leak）、`venue`、`target`、`date`、`court_no/name`、`phase`（preparing/sending/unconfirmed/result）、`sent_at`、`returned_at`、`link_id`、`result` |
+| `Order` | 有效订单：`id`、`target`、`date`、`venue_name`、`court_name`；手动刷新时整表来自服务端，下单成功后由响应中的订单对象直接登记 |
+| `OrderAttempt` | 一次下单的独立快照：`scope`（manual/auto/leak）、`venue`、`target`、`date`、`court_no/name`、`phase`（preparing/sending/result）、`sent_at`、`returned_at`、`link_id`、`result` |
 | `Operation` | `execute`、`last_called_at`；`__call__(due_at, *args, **kwargs)` 返回实际结果或 `SKIPPED`；开始执行即记录时间戳 |
 | `Task` | `id`、`name`、`ops`、`priority`（实时优先级）、`completed`、`stop_requested`、`result`、`error`、`reason`（success / failed / skipped / stopped / missed）、`update_priority()`、`stop()`、`run()`、`_run()`、`finish(result, error, reason=...)`、`wait()`、`describe()` |
 
@@ -119,7 +119,7 @@ Runtime（state.py）
 |---|---|---|
 | GET | `/api/health` | 固定应用标识 `badminton-server` 与运行状态 `ok` |
 | GET | `/api/state` | `engine.snapshot()`：`config`（含 `ready` / `syncing`）、`jobs`、`courts`、`logs`、`leak_found`、`orders`、`order`、`device`、`system` |
-| GET | `/api/stream` | SSE：`snapshot`、`device.updated`、`jobs`、`log`、`config.updated`、`refresh.result/reset/done`、`order.state/settled/result`、`orders.updated`、`leak.found`；20s 无事件发 `: ping` |
+| GET | `/api/stream` | SSE：`snapshot`、`device.updated`、`jobs`、`log`、`config.updated`、`refresh.result/reset/done`、`order.state/result`、`orders.updated`、`leak.found`；20s 无事件发 `: ping` |
 | PATCH | `/api/config` | `venue`、`offset_days`、`token`、`slot_start`、`slot_end`、`save_order_at`、`court_no`、`daily_restart` |
 | PUT | `/api/jobs/{name}` | `name ∈ {auto, refresh, leak, vid}`，`venue`、`running`、可选 `date`；旧任务仍在安全退出时 `auto` / `leak` 返回「正在停止，请稍候」而不是启动成功 |
 | POST | `/api/reserve` | `venue`、`court_no`、`start`、`end`、可选 `date` |
@@ -172,11 +172,11 @@ Runtime（state.py）
 ### 5.4 主服务 → 预约网站（`utils/http.py`）
 
 - `BASE_URL = https://reservation.sustech.edu.cn`；查询 `getOrderTimeConfigList`，下单 `saveOrder`，订单 `getOrderPageListByParam` / `getOrderDetailByParam` / `operatOrder`（统一由 `order_request_once()` 发送），验证码 `captcha/generate/d` + `captcha/check/d`，自动配置 `getAppGymPageByCustomerId`（场馆）与 `getAppGroundPageByGymId`（场地），两者共用 14 次 / 8.7 秒的 GET 限流。
-- 每个业务接口只有一个单次发送函数：`get_order_once()`（场地查询）、`save_order_once()`（下单）、`order_request_once()`（订单接口）、`list_gyms_once()` / `list_grounds_once()`（场馆与场地分页）。它们只发送请求、解析业务响应，返回 `{ok, auth_fail, error}`（下单另带 `sent` / `uncertain` / 时间信息），不判断是否恢复凭证、也不重试。
-- **下单最小间隔**：`save_order_once()` 自己保证任意两次实际发出 `saveOrder` 的间隔不少于 `_SAVE_ORDER_MIN_INTERVAL`（4s），间隔不足就等待剩余时间，等待结束后只做一次停止检查。手动、自动、检漏与鉴权重发走同一条路径，没有自动模式的特殊分支。业务任务由 Scheduler 串行执行，单飞请求不会与其他下单重叠，因此限流不需要锁，只用模块级 `_save_sent_at`（单调时钟）记录实际 HTTP 发送时间；它与 `Operation.last_called_at`（业务操作执行时间）职责不同。
-- **`sent` 语义**：`saveOrder` 真正发出即 `sent=True`，包括网络异常、超时与鉴权失败；只有限流等待期间任务被停止才返回 `sent=False`，此时没有任何请求离开本机。
+- 每个业务接口只有一个单次发送函数：`get_order_once()`（场地查询）、`save_order_once()`（下单）、`order_request_once()`（订单接口）、`list_gyms_once()` / `list_grounds_once()`（场馆与场地分页）。它们只发送请求、解析业务响应，返回 `{ok, auth_fail, error}`（下单另带 `sent` / `http_status` / 时间信息），不判断是否恢复凭证、也不重试。
+- **成功后冷却**：`save_order_once()` 自己保证成功预约后 `_SAVE_ORDER_MIN_INTERVAL`（5s）内不再发送新的 `saveOrder`，间隔不足就等待剩余时间。手动、自动、检漏与两种重发走同一条路径，没有自动模式的特殊分支。业务任务由 Scheduler 串行执行，单飞请求不会与其他下单重叠，因此冷却不需要锁，只用模块级 `_save_success_at`（单调时钟）记录上次成功时刻；它与 `Operation.last_called_at`（业务操作执行时间）职责不同。
+- **`sent` 语义**：`saveOrder` 真正发出即 `sent=True`，包括网络异常、超时与鉴权失败；没有发出请求时返回 `sent=False`（未取得 Token 或账号不一致），此时没有任何请求离开本机。
 - `is_auth_fail(payload, status)` 是**唯一的鉴权失败判断**：HTTP 401/403（`AUTH_STATUS`）、业务响应中的鉴权错误（`msg` 含「鉴权失败」、token 失效/无效/过期，`code` 为 401/403），或已由该函数标记过 `auth_fail` 的返回结构。所有发送函数都用它标记结果，不再有 `AuthRejected` 之类的第二种判断。
-- 明确的 HTTP 401/403 表示请求未被受理：`save_order_once()` 因此清除 `uncertain` 并标记 `auth_fail`，非 JSON 响应也不会漏掉鉴权恢复；网络超时与连接中断仍标记 `uncertain`，保持未确认订单语义。
+- 明确的 HTTP 401/403 表示请求未被受理：`save_order_once()` 标记 `auth_fail`，非 JSON 响应也不会漏掉鉴权恢复。`is_transient(reply)` 是**唯一的可重发失败判断**：已发出请求且 HTTP 状态码为 5xx，或没有 HTTP 响应（超时、连接中断）。重发由调用方（`Operations._save_order`）执行，单次发送函数自己不重试。
 
 ### 5.5 统一 Token 获取与鉴权恢复（`Operations`）
 
@@ -222,8 +222,8 @@ async def authenticated_request(self, send, *, account):
 - **Token 快照**：每次发送都用局部变量保存实际使用的 Token，鉴权失败时恢复的是这个 Token；绝不用响应到达时的 `runtime.token` 判断哪个 Token 失效。等待响应期间其他请求已换成新 Token 时，`recover_token` 发现后直接复用。
 - **鉴权层不处理任务生命周期**：请求入口不感知任务是否停止、是否被抢占；任务应当继续还是结束由 Task 自己决定。
 - **`sent`**：只有下单的 `save_order_once()` 维护该字段并统一标记 `sent=True`（含网络异常与鉴权失败）；查询类结果不带 `sent`，也不会被误标为未发送。
-- **写请求**：`saveOrder` 的每次发送（包括鉴权重发）都在 `save_order_once()` 内遵守同一个 4 秒最小间隔，间隔不足就等待后发送，所有模式没有例外。发送前不做停止检查：已经开始的下单自然完成。
-- **取消订单**：订单详情与取消走同一条路径；取消结果仍按订单核对语义处理。
+- **写请求**：`saveOrder` 的每次发送（包括鉴权重发与可重发失败的重发）都在 `save_order_once()` 内遵守同一个成功后 5 秒冷却，所有模式没有例外。发送前不做停止检查：已经开始的下单自然完成。
+- **取消订单**：订单详情与取消走同一条路径，失败时提示刷新订单。
 - **统一 Token 获取**：主动刷新（页面「自动获取 Token」的 ActionTask）、AutoTask 的提前获取、鉴权恢复与首次初始化都调用 `refresh_token(due_at)`，实际获取只有 `_token_operation`。同时发生的鉴权失败等待同一个 `_token_fetch`。
 - **不递归**：采集端凭证捕获 `CollectorLink.request_refresh()` 是原始请求，不经过 `authenticated_request`。
 - **账号固定**：`Operations.bind(account=...)` 注入当前凭证账号；账号不一致时直接返回错误，不会用新账号凭证重发。
@@ -251,9 +251,9 @@ class Operation:
 ```
 
 - **全局去重**：每个 Operation 只有一个 `last_called_at`，不区分场馆、场地、任务与预约目标。同一 `due_at` 之后的调用一律返回 `SKIPPED`；并发查询必须使用不同的 `due_at`（检漏整轮就是如此）。
-- **时间戳**：统一使用 Unix 时间戳（`time.time()`）；`due_at` 是计划执行的绝对时刻。只要开始执行就保留本次时间戳，业务结果（成功、失败、未确认、异常）都不会回滚。
+- **时间戳**：统一使用 Unix 时间戳（`time.time()`）；`due_at` 是计划执行的绝对时刻。只要开始执行就保留本次时间戳，业务结果（成功、失败、异常）都不会回滚。
 - **返回值**：`SKIPPED` 是一个独立对象，与实际执行的成功、失败结果（包括 `None`）区分；文案统一为「操作已跳过」。
-- **业务重试在内部**：鉴权恢复后的重发、未确认订单核对都在 Operation 内完成；每个原始请求最多重发一次。
+- **业务重试在内部**：鉴权恢复后的重发与下单的可重发失败重试都在 Operation 内完成，两者彼此独立，各自最多一次。
 - 全局清单：`_token_operation`（实际 Token 获取）、`start_vid_pool`、`stop_vid_pool`、`refresh_courts`、`scan_courts`、`reserve`、`refresh_orders`、`cancel_order`。Token 与单场地的 HTTP 查询分别是 `Operations.refresh_token()` / `_query_court()` 内部工具，不额外占用 `due_at`。
 - **全部刷新**：`refresh_courts` 先探测首个场地，成功后并发刷新其余场地；探测最多 `PROBE_MAX_TRIES = 2` 次。
 - **检漏扫描**：外部 `due_at` 只决定一轮是否执行；一个日期的全部场地并发查询，按完成顺序处理，首个可预约场地立即返回为答案，其余查询协程取消并回收。查询总量受 14 次 / 8.7 秒 GET 共享限流约束。
@@ -333,7 +333,7 @@ def update_priority(self):
 async def _run(self):
     if stop_requested:                         结束：已停止（reason=stopped）
     if now() >= trigger:                       结束：错过触发时刻（reason=missed）
-    await ops.refresh_token(trigger - TOKEN_LEAD)          # 提前量 120s；失败只记录警告
+    await ops.refresh_courts(trigger - TOKEN_LEAD, venue, date)  # 提前量 45s；失败只记录警告
     await ops.start_vid_pool(trigger - VID_LEAD)           # 提前量 30s
     if now() < trigger - ORDER_LEAD:           返回调度器，等待下一次调度
     result = await ops.reserve(trigger - ORDER_LEAD, target, trigger_at=trigger, scope="auto")
@@ -341,10 +341,10 @@ async def _run(self):
 ```
 
 - 计划快照（`AutoPlan`：目标场地、日期、触发时刻）在任务创建时冻结。
-- `due_at` 由 `trigger_at` 换算：Token 为触发前 120s，VID 池为触发前 30s，下单为触发前 0.2s。
-- **生命周期**：Token 提前获取失败但仍有旧 Token 时记录警告并继续计划；到点时由统一鉴权入口尝试获取并返回失败。停止、错过触发时刻与正常完成分别使用 `stopped`、`missed`、`success` / `failed`。
+- `due_at` 由 `trigger_at` 换算：只读探测为触发前 45s，VID 池为触发前 30s，下单为触发前 0.2s。
+- **生命周期**：只读探测用一次目标日期的场地刷新验证 Token，鉴权失效在这里由统一入口恢复；探测失败只记录警告并继续计划。停止、错过触发时刻与正常完成分别使用 `stopped`、`missed`、`success` / `failed`。
 - **一次执行一个阶段**：每次 `_run()` 推进已经到期的阶段后返回 Scheduler。临界阶段内没有到期 Operation 时 `_run()` 立即返回，但优先级保持 50，因此检漏查询（10）在这一窗口内自然排在它之后。
-- **不补单**：到了触发时刻才获得执行机会时本次取消；已经开始的下单即使遇到限流也等待后发送，并走完订单核对。
+- **不补单**：到了触发时刻才获得执行机会时本次取消；已经开始的下单即使遇到冷却等待也发送完成。
 
 ### 6.5 WatchTask（检漏模式）
 
@@ -355,19 +355,22 @@ def update_priority(self):
     else:                                      self.priority = 0
 
 async def _run(self):
-    orders = await ops.refresh_orders(now())
-    if orders is SKIPPED or not orders["ok"]:  self.plan_next_scan(); return
-    for date in self.target_dates():
-        result = await ops.scan_courts(now(), venue, date)
-        if result["found"]:
-            await self._reserve(result["target"], result["found"])
-            return
-    self.plan_next_scan()
+    try:
+        for date in self.target_dates():
+            result = await ops.scan_courts(now(), venue, date)
+            if result["found"]:
+                await self._reserve(result["target"], result["found"])
+                return
+    except Exception:                          # 单轮异常只结束本轮
+        记录本轮失败
+    finally:
+        self.plan_next_scan()
 ```
 
 - 目标日期：最近三天内（20 点后多看一天）的周二与周四，已有有效预约的日期跳过；每块场地取 18:00–20:00 起算、尚未开始的第一个两小时时段。
-- 一轮 = 订单核对 + 逐目标日期并发查询；`LeakRound` 记录当前日期、场地总数、已完成、成功与失败，任务与 `scan_courts()` 共享同一个对象，进度随 `jobs` 快照发布。
-- **状态语义**：`running` 为任务是否已注册；`scanning` 为本轮查询（含订单核对）是否进行中；`round` 为当前日期的实际查询进度。
+- 一轮 = 逐目标日期并发查询；`LeakRound` 记录当前日期、场地总数、已完成、成功与失败，任务与 `scan_courts()` 共享同一个对象，进度随 `jobs` 快照发布。
+- **状态语义**：`running` 为任务是否已注册；`scanning` 为本轮查询是否进行中；`round` 为当前日期的实际查询进度。
+- **单轮异常不退出**：一轮中的任何异常只记录本轮失败并安排下一轮，任务继续检漏。
 - **查询被去重或失败**：本轮没有可用结果，直接等待下一轮（`SKIPPED` 不派生额外状态）。
 - **发现即预约**：找到目标后立即下单；预约成功即结束任务（`success`），失败则记录结果并等待下一轮。剩余查询协程在该轮结束时取消并回收。
 - **非抢占**：一轮执行结束才返回调度器；自动任务进入临界阶段（优先级 50）时，检漏的下一轮自然排在它之后。
@@ -400,12 +403,12 @@ class ActionTask(Task):
 
 ## 7. 订单协调
 
-- 全局唯一 `Operations.current_order`：同一时刻最多一笔订单处于"准备中/发送中/未确认"。
-- 明确被拒绝的鉴权失败（HTTP 401/403）不是未确认：由统一鉴权入口恢复凭证并重发一次；重发仍被拒绝时本次下单失败，不产生订单核对义务。
-- 未确认订单在下单接口上**不重试**（鉴权拒绝以外的失败也不自动重发），必须先通过订单列表核对；核对完成前任何场馆都不能产生新订单（后到者收到 `busy` 并提示正在下单的场馆）。
-- 订单结果不明确（超时、连接中断、响应无法判定）时标记 `unconfirmed`，用订单列表核对：找到即 `ok`，确认不存在才可重试；核对结论以 `order.settled` 事件（按 `link_id`）发布。
-- 程序重启不等于未确认订单失败；再次下单前必须核对真实订单状态。
-- 取消订单先刷新、再校验状态、再提交，失败时返回"取消未确认，请刷新核对"。
+- 全局唯一 `Operations.current_order`：同一时刻最多一笔订单处于"准备中/发送中"。
+- 下单只有一次业务调用：所有模式都走 `_reserve → _save_order`，没有模式分支。
+- 明确被拒绝的鉴权失败（HTTP 401/403）由统一鉴权入口恢复凭证并重发一次；重发仍被拒绝时本次下单失败。
+- 可重发的失败（HTTP 5xx、超时、连接中断）等待 1s 后重发一次，复用同一个 `vid`；平台按该 id 去重，重发不会产生两笔订单。
+- 下单成功后直接登记本地订单：取 `saveOrder` 响应中的订单对象加入订单列表并发布 `orders.updated`，不等订单列表刷新；手动刷新会用服务端列表整表替换。
+- 取消订单先刷新、再校验状态、再提交，失败时提示刷新订单。
 
 ## 8. 配置
 
@@ -418,7 +421,7 @@ class ActionTask(Task):
 - 只接受多场馆结构，旧版单场馆配置不迁移、不猜测。
 - 热重载每 1s 检查 mtime，整棵 `Config` / `Venues` 一次替换；同一场馆 ID + 场地 ID 的查询结果与预约规则会被继承。
 - 跨天时按场馆 `daily_restart` 决定是否启动全自动；网球默认关闭，未选目标场地时不启动。
-- Token 获取提前量（120s）与 VID 池提前量（30s）是自动预约的固定业务参数，不通过配置文件调整；全部刷新的探测次数固定为 2。
+- 下单前只读探测的提前量（45s）与 VID 池提前量（30s）是自动预约的固定业务参数，不通过配置文件调整；全部刷新的探测次数固定为 2。
 
 ## 9. 前端（`web/src`）
 

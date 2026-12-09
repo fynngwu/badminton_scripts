@@ -155,6 +155,17 @@ def is_auth_fail(payload: dict | None, status: int | None = None) -> bool:
     return payload.get("code") in AUTH_STATUS
 
 
+def is_transient(reply: dict) -> bool:
+    """可以等待后重发的失败：网关 5xx、超时与连接中断（没有 HTTP 响应）。
+
+        没有发出请求（未取得 Token 或账号不一致）不属于可重发失败。
+    """
+    if reply.get("sent") is False:
+        return False
+    status = reply.get("http_status")
+    return status is None or status >= 500
+
+
 def auth_error(message: str) -> dict:
     """请求没有发出：没有可用 Token 或登录账号已变化。
 
@@ -174,8 +185,6 @@ def classify_order_reply(reply: dict) -> tuple[str, str]:
     if reply.get("auth_fail"):
         # 鉴权已被统一入口恢复并重发一次；仍然失败说明本次请求未被受理。
         return "error", "❌ 鉴权失败（已尝试恢复 Token）"
-    if reply.get("uncertain"):
-        return "uncertain", "⚠ 结果不明确，正在核对订单"
     message = str(reply.get("msg", "") or "")
     for keyword in ("繁忙", "稍后", "系统忙", "请求过于", "频繁",
                     "frequent", "too many", "try again", "busy"):
@@ -352,7 +361,7 @@ async def save_order_once(
     """One POST saveOrder. Return the raw response dict; no events, no recovery.
 
         所有预约操作共用成功后的冷却时间，间隔不足时等待剩余时间。真正发出的请求一律标记 sent=True，包括网络异常与鉴权失败。
-        鉴权拒绝标记 auth_fail 且不算未确认；超时与连接中断仍标记 uncertain。
+        鉴权拒绝标记 auth_fail；超时与连接中断没有 HTTP 状态码，由调用方决定是否重发。
     """
     global _save_success_at
     start_at = f"{date} {start}:00"
@@ -393,36 +402,29 @@ async def save_order_once(
         try:
             result = response.json()
         except Exception:
-            result = {"success": False, "msg": "响应不是 JSON", "uncertain": True}
+            result = {"success": False, "msg": "响应不是 JSON"}
     except Exception as exc:
         elapsed_ms = int((time.monotonic() - started) * 1000)
         returned_at = format_stamp()
         log.warning("✗ 下单 %s 异常 (+%dms): %s", tag, elapsed_ms, exc)
-        result = {"success": False, "msg": str(exc), "uncertain": True}
+        result = {"success": False, "msg": str(exc)}
         http_status = None
     if not isinstance(result, dict):
-        result = {"success": False, "msg": "响应格式异常", "uncertain": True}
+        result = {"success": False, "msg": "响应格式异常"}
     if http_status is not None:
-        result.setdefault("http_status", http_status)
+        result["http_status"] = http_status
     auth_fail = is_auth_fail(result, http_status)
     if http_status is not None and http_status >= 500:
         result["success"] = False
         result["auth_fail"] = False
-        result["uncertain"] = True
-    if auth_fail:
-        # 明确的鉴权拒绝：请求未被受理，不属于"结果未确认"，必须走鉴权恢复。
-        result["uncertain"] = False
+    elif auth_fail:
+        # 明确的鉴权拒绝：请求未被受理，必须走鉴权恢复。
         result["auth_fail"] = True
     else:
         result.setdefault("auth_fail", False)
     if http_status == 502:
-        result.update(success=False, uncertain=False,
-                      auth_fail=False, msg="HTTP 502：网关响应异常")
-    if result.get("uncertain") and http_status is not None:
-        detail = result.get("msg") or "服务端响应异常"
-        result["msg"] = f"HTTP {http_status}：{detail}"
-    if (http_status == 200 and result.get("success") is True
-            and not result.get("uncertain") and not result.get("auth_fail")):
+        result["msg"] = "HTTP 502：网关响应异常"
+    if http_status == 200 and result.get("success") is True and not result.get("auth_fail"):
         _save_success_at = time.monotonic()
     result.setdefault("sent", True)
     result.setdefault("sent_at", sent_at)

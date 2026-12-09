@@ -9,7 +9,8 @@ from datetime import datetime, timedelta
 from server.operations import SKIPPED, Operations
 from server.structures.job import AutoPlan
 from server.structures.state import Runtime
-from server.tasks.task import FINISH_FAILED, FINISH_MISSED, FINISH_STOPPED, FINISH_SUCCESS, FINISH_UNCONFIRMED, Task
+from server.tasks.task import (FINISH_FAILED, FINISH_MISSED, FINISH_STOPPED,
+                               FINISH_SUCCESS, Task)
 from server.utils.timefmt import format_stamp
 
 log = logging.getLogger("court")
@@ -21,7 +22,7 @@ CRITICAL_PRIORITY = 50
 VID_LEAD = 30
 # 下单准备与发送之间的余量；限流不足时等待后发送。
 ORDER_LEAD = 0.2
-# 只读鉴权探测提前量：预留时间给 VID 池准备。
+# 下单前只读探测的提前量：用一次场地刷新验证 Token，并预留 VID 池准备时间。
 TOKEN_LEAD = 45
 
 AUTO_PHASE = {
@@ -56,7 +57,6 @@ class AutoTask(Task):
         self.trigger_dt = parse_hms(plan.trigger_at)
         self.trigger_at = at_trigger(self.trigger_dt)
         self._vid_started = False
-        self._token_checked = False
 
     @property
     def critical_start(self) -> datetime:
@@ -87,9 +87,13 @@ class AutoTask(Task):
                         (datetime.now() - self.trigger_dt).total_seconds() * 1000)
             self.finish(reason=FINISH_MISSED)
             return
-        if not self._token_checked and time.time() >= at_trigger(self.trigger_dt, TOKEN_LEAD):
-            self._token_checked = True
-            await self.ops.refresh_orders(time.time(), quiet=True)
+        if time.time() >= at_trigger(self.trigger_dt, TOKEN_LEAD):
+            # 只读探测先行：鉴权失效在这里恢复，避免在下单时刻才发现。
+            probe = await self.ops.refresh_courts(
+                at_trigger(self.trigger_dt, TOKEN_LEAD), self.venue, self.plan.date)
+            if probe is not SKIPPED and not probe.get("ok"):
+                log.warning("%s 自动模式: 下单前探测失败：%s",
+                            tag, probe.get("msg"))
         self.state.phase = "waiting"
         vid = await self.ops.start_vid_pool(
             at_trigger(self.trigger_dt, VID_LEAD))
@@ -134,10 +138,8 @@ class AutoTask(Task):
             "returned_at": result.get("returned_at") or "",
             "elapsed_ms": int(result.get("elapsed_ms") or 0),
             "link_id": result.get("link_id", ""), "order_id": result.get("order_id", ""),
-            "confirmed_at": result.get("settled_at", ""),
         })
-        status = ("成功" if result.get("ok") else
-                  "待确认" if result.get("kind") == "uncertain" else "失败")
+        status = "成功" if result.get("ok") else "失败"
         log.log(logging.INFO if result.get("ok") else logging.WARNING,
                 "%s 自动模式: 计划触发 %s | 实际下单 %s | 返回 %s | %s",
                  tag, format_stamp(self.trigger_dt), result.get("sent_at") or "未下单",
@@ -147,5 +149,4 @@ class AutoTask(Task):
         self.state.phase = "done"
         self.state.msg = f"结束：{result.get('msg', '')}（目标 {plan.court_name}）"
         self.finish(result, reason=FINISH_SUCCESS if result.get("ok") else
-                    FINISH_UNCONFIRMED if result.get("kind") == "uncertain"
-                    else FINISH_FAILED)
+                    FINISH_FAILED)
