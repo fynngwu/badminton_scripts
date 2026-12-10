@@ -24,6 +24,26 @@ def target_dates(venue: Venue, config: WatchConfig, store: Store) -> list[str]:
             and day.isoformat() not in booked]
 
 
+async def settle_unknown(venue: Venue, api: ReservationAPI, store: Store,
+                         stop: asyncio.Event) -> bool | None:
+    """结果未知后立即核对一次订单。
+
+        返回 True 表示目标日期已有预约（应结束检漏），False 表示确认没有预约
+        （可以继续），None 表示订单查询失败（无法判断，交给下一轮先重查订单）。
+        查询失败时清掉已加载标记，下一轮开始前会先重新查询订单。
+    """
+    result = await api.refresh_orders(quiet=True, stop=stop)
+    if not result.ok:
+        store.orders_known = False
+        log.warning("%s 结果未知且订单查询失败，下一轮先重新查询订单：%s",
+                    venue.label, result.message)
+        return None
+    booked = store.booked_dates(venue.id)
+    log.info("%s 结果未知，订单核对完成：%s", venue.label,
+             "已有预约，结束检漏" if booked else "暂无预约，继续下一轮")
+    return bool(booked)
+
+
 def create_watch_task(venue: Venue, config: WatchConfig, api: ReservationAPI,
                       store: Store, scheduler: Scheduler) -> Task:
     if not config.slots(venue):
@@ -97,8 +117,21 @@ def create_watch_task(venue: Venue, config: WatchConfig, api: ReservationAPI,
                     details.update(found={**record, "outcome": result}, msg=result.message)
                     log.log(logging.INFO if result.ok else logging.WARNING,
                             "%s 检漏 %s %s %s–%s：%s", current.label, date, court.name, start, end, result.message)
-                    # 成功或结果未知都结束轮询：未知时平台可能已受理，重复预约会产生第二笔订单。
-                    task.interval = None
+                    if result.ok:
+                        task.interval = None
+                        return result
+                    if result.status == ResultStatus.UNKNOWN:
+                        # 平台可能已受理：立即核对订单。已预约则结束检漏；确认没有
+                        # 则继续本轮；核对失败无法判断，结束本轮并保留轮询，下一轮
+                        # 开始前会先重新查询订单。
+                        settled = await settle_unknown(current, api, store, stop)
+                        if settled:
+                            task.interval = None
+                            return result
+                        if settled is None:
+                            return Result(ResultStatus.UNKNOWN,
+                                          f"{result.message}；订单核对失败，下一轮先重新查询")
+                        continue
                     return result
             details["msg"] = "已停止" if stop.is_set() else "本轮未发现可约场地"
             return Result(ResultStatus.REJECTED if stop.is_set() else ResultStatus.SUCCESS, details["msg"])

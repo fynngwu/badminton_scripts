@@ -36,6 +36,10 @@ IMPERSONATE_ROTATION = (
 )
 
 
+class VidUnavailable(RuntimeError):
+    """无法取得平台签发的验证凭证：任务不能继续提交预约。"""
+
+
 class VidPool:
     def __init__(self):
         self._owners: set[str] = set()
@@ -90,12 +94,12 @@ class VidPool:
         self._wake.set()
         return True
 
-    async def acquire(self, stop: asyncio.Event | None) -> str | None:
-        """取一个有效 VID；任务停止时返回 None。
+    async def acquire(self, stop: asyncio.Event | None) -> str:
+        """取一个有效 VID；任务停止时抛 VidUnavailable，签发失败时同样抛错。
 
             有所有者（预约入口已 start）时先等池中出现凭证；等待超过上限或没有
-            所有者时现解一个。这样既利用后台错峰补充，又不会因为补充失败而把
-            临界时刻的预约无限挂起。
+            所有者时现解一个。错误以异常交给调用方，任务立即结束并交还调度权，
+            不会因为补充失败把整个调度器永久卡在等待上。
         """
         deadline = time.monotonic() + VID_WAIT_SECONDS
         while stop is None or not stop.is_set():
@@ -103,26 +107,31 @@ class VidPool:
             if self._available:
                 return self._take()[0]
             if not self._owners or time.monotonic() >= deadline:
-                return await self._solve_inline()
+                break
             self._wake.clear()
             remain = deadline - time.monotonic()
             if stop is None:
                 try:
                     await asyncio.wait_for(self._wake.wait(), timeout=remain)
                 except TimeoutError:
-                    return await self._solve_inline()
+                    break
                 continue
             waiters = (asyncio.create_task(self._wake.wait()), asyncio.create_task(stop.wait()))
             try:
                 done, _ = await asyncio.wait(
                     waiters, timeout=remain, return_when=asyncio.FIRST_COMPLETED)
                 if not done:
-                    return await self._solve_inline()
+                    break
             finally:
                 for waiter in waiters:
                     waiter.cancel()
                 await asyncio.gather(*waiters, return_exceptions=True)
-        return None
+        if stop is not None and stop.is_set():
+            raise VidUnavailable("任务已停止，未发送预约请求")
+        vid = await self._solve_inline()
+        if vid is None:
+            raise VidUnavailable("无法取得平台签发的有效验证凭证，预约未提交")
+        return vid
 
     def _take(self) -> tuple[str, float]:
         """领取最早补入的凭证：先补的先到期，先取先过期。"""

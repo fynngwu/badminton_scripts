@@ -12,7 +12,7 @@ from protocol.messages import Credential, ReservationSite, UserInfo
 
 from server.core.auth import AuthError, AuthManager
 from server.core.http import HttpClient, Response
-from server.core.vid import VidPool
+from server.core.vid import VidPool, VidUnavailable
 from server.data.models import (
     BookingRules, Court, CourtAvailability, Order, ReservationTarget,
     Result, ResultStatus, Venue,
@@ -71,12 +71,10 @@ class ReservationAPI:
     async def request(
         self, endpoint: str, *, method: str = "GET", params: dict | None = None,
         payload: dict | None = None, write: bool = False, stop: asyncio.Event | None = None,
-        prepare: Callable[[UserInfo], Awaitable[dict | None]] | None = None, timeout: float = 6.0,
+        prepare: Callable[[UserInfo], Awaitable[dict]] | None = None, timeout: float = 6.0,
     ) -> Result:
         async def send(credential: Credential) -> Result:
             body = await prepare(credential.user) if prepare else payload
-            if prepare and body is None:
-                return Result(ResultStatus.REJECTED, "任务已停止，未发送请求")
             response = await self.http.request(
                 method, BASE_URL + endpoint,
                 params={**(params or {}), "userid": credential.user.id, "token": credential.token},
@@ -230,16 +228,12 @@ class ReservationAPI:
             return Result(ResultStatus.REJECTED, "预约目标场地不存在")
         if any(order.matches(target, date, court.name) for order in self.store.orders):
             return Result(ResultStatus.REJECTED, "相同目标已预约")
-        if self.store.is_pending(target, date):
-            return Result(ResultStatus.REJECTED, "该目标上一笔预约结果未知，请先刷新订单核对")
         prepared = prepared or self.prepare_order(target, venue, court, date)
         proof = None
 
-        async def prepare(user: UserInfo) -> dict | None:
+        async def prepare(user: UserInfo) -> dict:
             nonlocal proof
             proof = await self.vid.acquire(stop)
-            if proof is None:
-                return None
             order_date = f'{date} {datetime.now().strftime("%H:%M")}:00'
             return {**prepared, "customerId": user.customer_id, "customerName": user.name,
                     "customerTel": user.tel, "id": proof, "orderDate": order_date, "tmpOrderDate": order_date}
@@ -257,18 +251,23 @@ class ReservationAPI:
             if wait > 0:
                 log.info("预约冷却，等待 %.2fs", wait)
                 await asyncio.sleep(wait)
-            result = await submit()
-            if result.status in (ResultStatus.NETWORK_ERROR, ResultStatus.UNKNOWN):
-                log.warning("%s 预约网络异常：%s", venue.label, result.message)
-                await asyncio.sleep(1)
+            try:
+                result = await submit()
+                # 只有明确未送达（DNS / 建连失败，平台不可能收到）才等待后重试一次；
+                # UNKNOWN 表示平台可能已受理，重试会产生第二笔订单，交给调用方核对。
                 if result.status == ResultStatus.NETWORK_ERROR and not stop.is_set():
-                    result = await submit()
+                    log.warning("%s 预约未送达，等待 1s 后重试一次：%s", venue.label, result.message)
+                    await asyncio.sleep(1)
+                    if not stop.is_set():
+                        result = await submit()
+            except VidUnavailable as exc:
+                # 没有可用凭证：请求从未发出，立即结束本次预约并交还调度权。
+                log.warning("%s 无法提交预约：%s", venue.label, exc)
+                return Result(ResultStatus.REJECTED, str(exc))
         finally:
             self.vid.stop(owner)
         if not result.ok:
             if result.status == ResultStatus.UNKNOWN:
-                # 平台可能已受理：在订单核对前拒绝再次提交同一目标。
-                self.store.mark_pending(target, date)
                 result.message = f"{result.message}；预约结果未知"
             return replace(result, data=None)
 
@@ -286,7 +285,6 @@ class ReservationAPI:
         self.store.orders.append(order)
         self.store.orders.sort(key=lambda row: (row.date, row.target.start))
         self.store.last_reservation_at = time.monotonic()
-        self.store.clear_pending(target, date)
         self.store.changed()
         return replace(result, message="预约成功", data=order)
 
@@ -322,10 +320,6 @@ class ReservationAPI:
             self.store.orders = result.data
             self.store.orders_known = True
             self.store.orders_error = ""
-            # 订单列表已经确认：结果未知的预约要么已出现在列表中，要么确实没有创建，
-            # 无论哪种都可以解除阻挡，由用户自行决定是否重新提交。
-            if self.store.pending:
-                self.store.pending.clear()
         elif stop is None or not stop.is_set():
             self.store.orders_error = result.message
             log.log(logging.DEBUG if quiet else logging.WARNING, "订单查询失败：%s", result.message)
