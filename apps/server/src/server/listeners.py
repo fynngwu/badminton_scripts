@@ -13,7 +13,6 @@ import logging
 import socket
 import threading
 import webbrowser
-from contextlib import ExitStack
 
 import uvicorn
 from starlette.types import ASGIApp
@@ -25,15 +24,23 @@ log = logging.getLogger("uvicorn.error")
 
 def _listener(host: str, port: int) -> socket.socket:
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-    else:
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind((host, port))
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((host, port))
+    except OSError:
+        listener.close()
+        raise
     return listener
 
 
 class _BrowserServer(uvicorn.Server):
+    def __init__(self, config, initialized: asyncio.Event | None):
+        super().__init__(config)
+        self.initialized = initialized
+
     async def startup(self, sockets=None):
         await super().startup(sockets=sockets)
         if self.started and not self.should_exit:
@@ -45,12 +52,9 @@ class _BrowserServer(uvicorn.Server):
                 self._open_when_initialized(url))
 
     async def _open_when_initialized(self, url):
-        from server.engine import engine
-
-        if engine.link.config.configured:
+        if self.initialized is not None:
             try:
-                await asyncio.wait_for(
-                    engine.initialization_finished.wait(), timeout=25)
+                await asyncio.wait_for(self.initialized.wait(), timeout=25)
             except TimeoutError:
                 log.warning("初始化等待超时，打开页面供手动处理")
 
@@ -109,13 +113,11 @@ def _open_browser(url):
 
 
 def run(app: ASGIApp, host: str = LOOPBACK, port: int = 8000,
-        open_browser: bool = False) -> None:
+        open_browser: bool = False, initialized: asyncio.Event | None = None) -> None:
     # 使用 socket 的实际地址，不信任任何转发头。
-    server_type = _BrowserServer if open_browser else uvicorn.Server
-    server = server_type(uvicorn.Config(
-        app, host=host, port=port, proxy_headers=False))
-    with ExitStack() as stack:
-        listener = stack.enter_context(_listener(host, port))
+    config = uvicorn.Config(app, host=host, port=port, proxy_headers=False)
+    server = _BrowserServer(config, initialized) if open_browser else uvicorn.Server(config)
+    with _listener(host, port) as listener:
         log.info("Server UI: http://%s:%d/", host, port)
         if host != LOOPBACK:
             log.warning("Server 监听在 %s：除本机浏览器外，能访问该地址的设备也能操作页面", host)

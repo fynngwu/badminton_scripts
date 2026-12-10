@@ -7,7 +7,7 @@ import { courtSort, endOptions, startOptions } from '../../lib'
 import { BusyButton, Chip, Dot, Panel, useAction } from '../ui'
 
 const AUTO_PHASE: Record<string, string> = {
-  init: '初始化', critical: '临界阶段', fetching_token: '获取 Token', ordering: '下单中',
+  init: '初始化', critical: '临界阶段', probed: '已探测', preparing: '准备下单', ordering: '下单中',
   waiting: '等待下单', done: '已结束', stopped: '已停止', idle: '未运行',
 }
 
@@ -16,7 +16,7 @@ const OFFSETS = [0, 1, 2]
 /**
  * 自动预约：未启动时编辑下一次启动的配置，运行期间只展示冻结的 AutoPlan。
  *
- * 启动时先保存本次配置，后端据此生成 AutoPlan 并注册 AutoTask；运行期间隐藏全部
+ * 启动时先保存本次配置，后端据此冻结预约计划。运行期间隐藏全部
  * 可编辑项，避免热更新后的配置或浏览日期改变正在执行任务的显示。
  */
 export function AutoPanel({ venue, notify }: {
@@ -174,7 +174,7 @@ export function stoppingTask(venue: VenueView, id: string): boolean {
 
 /** 自动任务阶段的展示名称；critical 表示已进入临界阶段（优先级 50）。 */
 function AutoStatus({ auto, stopping }: { auto: AutoState; stopping: boolean }) {
-  const critical = auto.phase === 'critical'
+  const critical = auto.running && auto.phase !== 'init'
   return (
     <div className="flex flex-wrap items-center gap-2">
       <Chip tone={stopping ? 'warning' : !auto.running ? 'default' : critical ? 'warning' : 'success'}>

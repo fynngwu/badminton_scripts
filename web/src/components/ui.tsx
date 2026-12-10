@@ -189,12 +189,11 @@ export function SetupGuide({ config, system, onOpenSettings }: {
   system: { syncing: boolean; setup_error: string }
   onOpenSettings: () => void
 }) {
-  const syncing = system.syncing || !!config?.syncing
+  const syncing = system.syncing
   const title = syncing ? '正在生成场馆配置'
-    : config?.error ? '配置文件读取失败'
     : system.setup_error ? '配置同步失败'
     : config?.ready ? '场馆配置不完整' : '尚未生成场馆配置'
-  const detail = config?.error || system.setup_error
+  const detail = system.setup_error
     || '先「自动获取 Token」，Server 会查询账号、场馆与场地并自动生成配置。'
   return (
     <Panel

@@ -15,6 +15,8 @@ export const api = {
     request<JobResult>(`/api/jobs/${name}`, send('PUT')(body)),
   reserve: (body: Record<string, unknown>) =>
     request<ReserveOutcome>('/api/reserve', send('POST')(body)),
+  stopReserve: (id: string) =>
+    request<OrderResult>(`/api/reserve/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   fetchToken: () => request<TokenRefreshOutcome>('/api/token/fetch', send('POST')()),
   syncConfig: () => request<OrderResult>('/api/config/sync', send('POST')()),
   orders: () => request<OrdersOutcome>('/api/orders'),

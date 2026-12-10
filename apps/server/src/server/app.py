@@ -1,113 +1,30 @@
-"""FastAPI shell: HTTP, SSE and static files only.
-
-    Operations, task scheduling and platform details live in their own modules.
-"""
+"""FastAPI、现有前端状态格式及 SSE 增量推送。"""
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import logging
-import os
-import platform
-import subprocess
-import sys
-from contextlib import asynccontextmanager
+import time
+from dataclasses import asdict
 from datetime import date as Date
-from ipaddress import ip_address
+from datetime import datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from server import listeners, paths
-from server.engine import engine
-from server.structures import settings as config
+from server.core.auth import AuthError
+from server.core.scheduler import CRITICAL_PRIORITY, MANUAL_PRIORITY, Scheduler, Task
+from server.data.models import ReservationTarget, Result, ResultStatus
+from server.tasks.auto import create_auto_task
+from server.tasks.watch import create_watch_task, target_dates
+from server.utils.time import format_stamp
 
-WEB_DIST = paths.WEB_DIST
-
-
-# ══════════════════════════════════════════════════════
-# lifespan
-# ══════════════════════════════════════════════════════
-@asynccontextmanager
-async def lifespan(app):
-    logging.getLogger("court").info("[生命周期] FastAPI 启动 PID=%s, PPID=%s", os.getpid(), os.getppid())
-    await engine.start()
-    try:
-        yield
-    finally:
-        logging.getLogger("court").warning("[生命周期] FastAPI lifespan 收到关闭流程，正在清理任务")
-        await engine.stop()
-
-
-app = FastAPI(title="Court Reserver", lifespan=lifespan)
-
-if (WEB_DIST / "assets").is_dir():
-    app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")
-
-
-# ══════════════════════════════════════════════════════
-# 静态页面
-# ══════════════════════════════════════════════════════
-@app.get("/")
-def index():
-    page = WEB_DIST / "index.html"
-    if not page.is_file():
-        return PlainTextResponse(
-            "前端未构建：请在 web/ 目录执行 npm ci && npm run build，然后重启服务。",
-            status_code=503)
-    return FileResponse(page, headers={"Cache-Control": "no-store"})
-
-
-@app.get("/favicon.svg")
-def favicon():
-    return FileResponse(WEB_DIST / "favicon.svg", media_type="image/svg+xml")
-
-
-# ══════════════════════════════════════════════════════
-# 配置
-#
-#   场馆归属由请求体显式给出：不同浏览器可以同时停在不同的场馆，
-#   服务端不保存"当前选中场馆"。
-# ══════════════════════════════════════════════════════
-def _venue_or_404(venue: str | None) -> str:
-    try:
-        return engine.runtime.venue(venue).category
-    except KeyError as exc:
-        raise HTTPException(404, str(exc.args[0] if exc.args else exc)) from None
-
-
-def _watch_or_400(venue: str, watch: dict):
-    """检漏配置与 config.toml 走同一套校验，非法配置在写文件前拒绝。"""
-    try:
-        return config.parse_watch({"watch": watch}, venue, engine.runtime.venue(venue).courts)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
-
-
-@app.get("/api/health")
-async def health():
-    return {"app": "badminton-server", "status": "ok"}
-
-
-@app.get("/api/state")
-async def get_state():
-    return engine.snapshot()
-
-
-@app.get("/api/system")
-async def system_state():
-    """配置是否需要同步、上一次自动生成失败的原因。"""
-    return await engine.system_state()
-
-
-@app.post("/api/config/sync")
-async def sync_config():
-    """用当前完整凭证重新查询场馆与场地并生成配置；Token 失效时返回 ok=false。"""
-    return await engine.request_sync()
+log = logging.getLogger("court")
+WEB_DIST = Path(__file__).resolve().with_name("web_dist")
 
 
 class ConfigIn(BaseModel):
@@ -122,55 +39,10 @@ class ConfigIn(BaseModel):
     watch: dict | None = None
 
 
-@app.patch("/api/config")
-async def set_config(d: ConfigIn):
-    # 配置解析失败时先说明原因，不要等写文件才失败。
-    problem = engine.config_error
-    if problem:
-        return {"ok": False, "msg": problem}
-    try:
-        if d.offset_days is not None:
-            venue = _venue_or_404(d.venue)
-            engine.update_offset_days(venue, d.offset_days)
-        if d.token:
-            engine.update_token(d.token)
-        if any(v is not None for v in (d.slot_start, d.slot_end, d.save_order_at,
-                                       d.court_no, d.daily_restart)):
-            venue = _venue_or_404(d.venue)
-            auto = engine.runtime.config.auto(venue)
-            await engine.update_auto_config(
-                venue, d.slot_start or auto.target.start,
-                d.slot_end or auto.target.end,
-                d.save_order_at or auto.trigger_at,
-                d.court_no if d.court_no is not None else None,
-                d.daily_restart)
-        if d.watch is not None:
-            venue = _venue_or_404(d.venue)
-            engine.update_watch_config(venue, _watch_or_400(venue, d.watch))
-        await engine.apply_config_change()
-        return {"ok": True, "venues": {key: engine.runtime.target_date(key)
-                                       for key in engine.runtime.venues}}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        return {"ok": False, "msg": str(exc)}
-
-
 class JobIn(BaseModel):
-    # 场馆目前没有用 PATCH 改名；id 与显示名只在任务启动时读取配置。
     venue: str | None = None
     running: bool
     date: Date | None = None
-
-
-@app.put("/api/jobs/{name}")
-async def control_job(name: str, d: JobIn):
-    options = {"date": d.date.isoformat()} if d.date else {}
-    try:
-        return await engine.control_job(name, _venue_or_404(d.venue), d.running,
-                                        **options)
-    except ValueError as exc:
-        raise HTTPException(404, str(exc)) from None
 
 
 class ReserveIn(BaseModel):
@@ -181,248 +53,416 @@ class ReserveIn(BaseModel):
     date: Date | None = None
 
 
-@app.post("/api/reserve")
-async def reserve_ep(d: ReserveIn):
-    venue = _venue_or_404(d.venue)
-    return engine.reserve(
-        venue, d.court_no, d.start, d.end,
-        d.date.isoformat() if d.date else None)
+def response(result: Result) -> dict:
+    return {"ok": result.ok, "msg": result.message, "status": result.status.value}
 
 
-@app.get("/api/device")
-async def device_state():
-    return engine.link.state()
+def stamp(value: float | None) -> str:
+    return format_stamp(value) if value is not None else ""
 
 
-@app.post("/api/token/fetch")
-async def token_fetch():
-    return await engine.refresh_token_action()
+def display_result(result: Result) -> dict:
+    return {"result": "成功" if result.ok else "未知" if result.status == ResultStatus.UNKNOWN else "失败",
+            "msg": result.message, "sent_at": stamp(result.sent_at), "returned_at": stamp(result.returned_at),
+            "elapsed_ms": result.elapsed_ms}
 
 
-@app.get("/api/orders")
-async def orders_ep():
-    return await engine.refresh_orders()
+def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs, *,
+               lifespan, sync_config, reload_config) -> FastAPI:
+    app = FastAPI(title="Court Reserver", lifespan=lifespan)
+    subscribers: set[asyncio.Queue] = set()
+    if (WEB_DIST / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")
 
+    def publish(topic=None, data=None) -> None:
+        for queue in subscribers:
+            if topic is None and not queue.empty():
+                continue
+            if queue.full():
+                queue.get_nowait()
+            queue.put_nowait((topic, data))
 
-@app.delete("/api/orders/{order_id}")
-async def cancel_order_ep(order_id: str):
-    return await engine.cancel_order(order_id)
+    app.state.changed = publish
 
+    def gym_for(key: str | None):
+        venue = store.venues.get(key or next(iter(store.venues), ""))
+        if venue is None:
+            raise HTTPException(404, f"未知场馆 {key!r}")
+        return venue
 
-class AutoCancelIn(BaseModel):
-    running: bool
-
-
-@app.put("/api/orders/{order_id}/auto-cancel")
-async def auto_cancel_ep(order_id: str, d: AutoCancelIn):
-    """开场前 15 分钟自动退订：只保存计划与注册定时任务，不立即取消订单。"""
-    return await engine.control_auto_cancel(order_id, d.running)
-
-
-@app.get("/api/stream")
-async def stream_ep():
-    def frame(topic, data, seq=None):
-        prefix = f"id: {seq}\n" if seq is not None else ""
-        return prefix + f"event: {topic}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-
-    async def gen():
-        q = engine.runtime.bus.subscribe()
+    def start_auto(venue) -> Result:
         try:
-            last = engine.runtime.bus.seq
-            yield frame("snapshot", engine.snapshot(), last)
-            while True:
-                try:
-                    event = await asyncio.wait_for(q.get(), timeout=20)
-                except asyncio.TimeoutError:
-                    yield ": ping\n\n"
-                    continue
-                if event is None:
-                    last = engine.runtime.bus.seq
-                    yield frame("snapshot", engine.snapshot(), last)
-                elif event["_seq"] > last:
-                    last = event["_seq"]
-                    yield frame(event["_topic"], event, last)
-        finally:
-            engine.runtime.bus.unsubscribe(q)
+            task = create_auto_task(venue, config.auto(venue.category),
+                                    config.target_date(venue.category), api, vid, scheduler)
+            scheduler.add(task)
+        except ValueError as exc:
+            return Result(ResultStatus.REJECTED, str(exc))
+        return Result(ResultStatus.SUCCESS, "自动模式已启动")
 
-    return StreamingResponse(gen(), media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    async def run(key, name, action) -> Result:
+        if not scheduler.get(key):
+            scheduler.add(Task(key, name, action, time.time(), priority=MANUAL_PRIORITY))
+        return await scheduler.wait(key)
 
+    def auto_view(key) -> dict:
+        task_id = f"auto:{key}"
+        details = scheduler.details(task_id)
+        plan = details.get("plan")
+        result = scheduler.history.get(task_id)
+        schedule = ({"venue": key, "venue_name": plan.venue_name, "date": plan.date,
+                     "court_no": plan.court_no, "court_name": plan.court_name,
+                     "start": plan.target.start, "end": plan.target.end,
+                     "trigger_at": plan.trigger_at} if plan else None)
+        applied = details.get("applied")
+        if isinstance(applied, Result) and plan:
+            applied = [{"court": plan.court_no, "name": plan.court_name,
+                        "scheduled_at": stamp(plan.trigger_time), **display_result(applied)}]
+        return {"running": scheduler.get(task_id) is not None, "plan": schedule,
+                "phase": details.get("phase", "idle"),
+                "msg": details.get("msg") or (result.message if result else ""),
+                "applied": applied or []}
 
-LOOPBACK = "127.0.0.1"
+    def jobs_view() -> dict:
+        venues = {}
+        for key, venue in store.venues.items():
+            task_id = f"watch:{key}"
+            task = scheduler.get(task_id)
+            details = scheduler.details(task_id)
+            watch = details.get("config", config.watches[key]) if task else config.watches[key]
+            dates = target_dates(venue, watch, store) if task else []
+            refresh = next((row for row in scheduler.tasks.values() if row.id.startswith(f"refresh:{key}:")), None)
+            venues[key] = {
+                "auto": auto_view(key),
+                "refresh": {"running": refresh is not None, **(refresh.details if refresh else {})},
+                "leak": {"running": task is not None, "scanning": details.get("scanning", False),
+                         "config": asdict(watch), "dates": dates,
+                         "next_in": max(0, round(task.run_at - time.time())) if task else 0,
+                         **{field: details.get(field, "" if field in ("date", "msg") else 0)
+                            for field in ("date", "msg", "total", "done", "ok", "failed")}},
+            }
+        return {"venues": venues, "vid": vid.snapshot(), "scheduler": scheduler.snapshot()}
 
+    def orders_view() -> dict:
+        return {"ok": store.orders_known and not store.orders_error, "msg": store.orders_error, "orders": [
+            {"id": order.id, "date": order.date, "start": order.target.start, "end": order.target.end,
+             "gym_id": order.target.venue_id, "gym": order.venue_name,
+             "court": order.court_name, "court_id": order.target.court_id}
+            for order in store.orders
+        ]}
 
-def _initial_config(template: str) -> str:
-    """The launchable skeleton: [order] plus the [device] section of the template."""
-    marker = "[device]"
-    device = template[template.index(marker):] if marker in template else ""
-    return "\n".join([
-        "# Created by the launcher. [device] points at the Windows Collector; the",
-        "# account, Token and venues are filled in automatically once it connects.",
-        "",
-        "[order]",
-        'token = ""',
-        "",
-        device,
-    ]).rstrip() + "\n"
+    def order_view() -> dict:
+        current = scheduler.current
+        if current and (details := current.details.get("order")):
+            return {"busy": True, "task_id": current.id, **details}
+        return {"busy": False}
 
+    def system_view() -> dict:
+        ready = bool(store.venues and config.user and auth.user and config.user.id == auth.user.id)
+        return {"ready": ready, "needs_sync": bool(auth.user and not ready),
+                "syncing": scheduler.get("config:sync") is not None,
+                "setup_error": config.sync_error}
 
-def discover_tailscale_peers() -> list[dict]:
-    """当前在线的 Windows 设备：来自本机 Tailscale 的 Peer 列表，名称排序。
+    def device_view() -> dict:
+        return {**device.snapshot(), **auth.snapshot()}
 
-        Tailscale 未安装、未登录或输出无法解析时说明原因并返回空列表；调用方据此让
-        主服务以采集端离线状态启动，而不是在启动阶段报错退出。
-    """
-    try:
-        result = subprocess.run(["tailscale", "status", "--json"],
-                                capture_output=True, text=True, check=True, timeout=5)
-        status = json.loads(result.stdout)
-    except FileNotFoundError:
-        print("The tailscale command was not found; install and sign in to Tailscale "
-              "on this machine to discover the Collector.")
-        return []
-    except subprocess.CalledProcessError as exc:
-        print(f"tailscale status failed ({exc.stderr.strip() or exc}); "
-              "check that Tailscale is signed in on this machine.")
-        return []
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(f"Could not run tailscale status ({exc}).")
-        return []
-    except ValueError as exc:
-        print(f"tailscale status returned unreadable JSON ({exc}).")
-        return []
+    def found_view(found: dict) -> dict:
+        outcome = found["outcome"]
+        kind = "ok" if outcome.ok else "unknown" if outcome.status == ResultStatus.UNKNOWN else "error"
+        return {**{key: value for key, value in found.items() if key != "outcome"},
+                **display_result(outcome), "result": kind}
 
-    candidates = []
-    for peer in (status.get("Peer") or {}).values():
-        if str(peer.get("OS") or "").lower() != "windows" or peer.get("Online") is not True:
-            continue
-        for address in peer.get("TailscaleIPs") or []:
-            if ip_address(address).version == 4:
-                candidates.append({"name": peer.get("HostName") or address, "ip": address})
-                break
-    return sorted(candidates, key=lambda candidate: candidate["name"])
+    def snapshot(*, include_logs: bool = True) -> dict:
+        venues = config.snapshot()
+        device_state = device_view()
+        system = system_view()
+        courts = []
+        for key, venue in store.venues.items():
+            for day, entries in store.availability.get(venue.id, {}).items():
+                for court in venue.courts.values():
+                    entry = entries.get(court.id)
+                    if entry:
+                        courts.append({"venue": key, "gym": venue.name, "date": day, "court": court.no,
+                                       "name": court.name, "ok": True, "ts": entry.queried_at.strftime("%H:%M:%S"),
+                                       "avail": dict(entry.slots), "blocks": [dict(block) for block in entry.blocks]})
+        return {
+            "config": {"venues": venues, "venue_order": list(venues), "ready": system["ready"]},
+            "jobs": jobs_view(), "courts": courts, "logs": logs.since() if include_logs else [],
+            "leak_found": {key: found_view(found) for key in venues
+                           if (found := scheduler.details(f"watch:{key}").get("found"))},
+            "orders": orders_view(), "order": order_view(), "system": system, "device": device_state,
+            "results": {key: response(value) for key, value in scheduler.history.items()},
+        }
 
+    app.state.start_auto = start_auto
 
-def _choose_collector(candidates: list[dict]) -> str | None:
-    """展示候选设备并取得用户选择；返回所选地址，跳过时返回 None。"""
-    print("Available Collector devices:")
-    width = max(len(candidate["name"]) for candidate in candidates) + 2
-    for number, candidate in enumerate(candidates, 1):
-        print(f"  {number}. {candidate['name'].ljust(width)}({candidate['ip']})")
-    print()
-    while True:
-        answer = input(f"Select Collector [1-{len(candidates)}, 0 to skip]: ").strip()
-        if answer == "0":
-            return None
-        if answer.isdigit() and 1 <= int(answer) <= len(candidates):
-            return candidates[int(answer) - 1]["ip"]
-        print("Enter one of the numbers above.")
+    def drop_plan(order_id: str) -> None:
+        if order_id in config.auto_cancel:
+            plans = {key: at for key, at in config.auto_cancel.items() if key != order_id}
+            config.save_auto_cancel(plans)
+        scheduler.stop(f"auto_cancel:{order_id}")
 
-
-def _confirm_collector(candidate: dict) -> bool:
-    """只有一个候选设备时请用户确认；无法识别的回答重新询问。"""
-    while True:
-        answer = input(f"Found Collector {candidate['name']} ({candidate['ip']}). "
-                       "Use it as the Collector? [Y/n]: ").strip().lower()
-        if answer in ("", "y", "yes"):
-            return True
-        if answer in ("n", "no"):
-            return False
-
-
-def configure_collector(config_file: Path) -> None:
-    """首次启动时发现 Collector 并写入 [device].host。
-
-        已配置的 [device].host 直接沿用；Windows 未配置时默认使用本机回环地址，
-        其他平台继续发现 Tailscale 设备。
-    """
-    try:
-        device = config.parse_device(config.read_existing_config(config_file).get("device"))
-    except (OSError, ValueError) as exc:
-        print(f"Could not read [device] from {config_file} ({exc}); "
-              "skipping Collector discovery and using the current settings.")
-        return
-    if device.configured:
-        return
-    if platform.system() == "Windows":
-        address = LOOPBACK
-    else:
-        if not sys.stdin.isatty():
-            print(f"[device].host is empty and no interactive terminal is attached; "
-                  f"set it in {config_file} and restart. The Server starts with the "
-                  "Collector offline.")
-            return
-        print("Looking for Windows devices on Tailscale ...")
-        candidates = discover_tailscale_peers()
-        if not candidates:
-            print("No online Windows device found on Tailscale; the Server starts with the "
-                  "Collector offline. Configure the Collector, then clear [device].host "
-                  "and restart to try again.")
-            return
-        if len(candidates) == 1:
-            address = candidates[0]["ip"] if _confirm_collector(candidates[0]) else None
-        else:
-            address = _choose_collector(candidates)
-    if address is None:
-        print(f"Skipped; the Server starts with the Collector offline. Set [device].host "
-              f"in {config_file} to connect.")
-        return
-
-    try:
-        config.write_config(config.ConfigWrite("device", "host", address),
-                            config.ConfigWrite("device", "port", config.DEFAULT_DEVICE_PORT),
-                            path=config_file, preserve_mtime=False)
-    except (OSError, RuntimeError, ValueError) as exc:
-        print(f"Could not save [device] to {config_file} ({exc}); "
-              "the Server starts with the Collector offline.")
-        return
-    print(f"Collector saved in {config_file}: {address}:{config.DEFAULT_DEVICE_PORT}. "
-          "The Server connects to it now.")
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(prog="python -m server.app", description="场馆预约助手主服务")
-    parser.add_argument("--host", default=LOOPBACK,
-                        help=f"监听地址（默认 {LOOPBACK}；主服务不需要接受远程入站连接）")
-    parser.add_argument("--port", type=int, default=8000, help="监听端口（默认 8000）")
-    parser.add_argument("--data-dir", default="",
-                        help="数据目录，存放 config.toml 与 logs/（默认当前目录）")
-    parser.add_argument("--config-template", type=Path,
-                        help="template copied on first startup when config.toml is missing")
-    parser.add_argument("--open-browser", action="store_true",
-                        help="Open the web UI after startup")
-    args = parser.parse_args()
-    if not 1 <= args.port <= 65535:
-        parser.error("--port must be between 1 and 65535.")
-    if args.data_dir:
-        os.environ["SERVER_DATA_DIR"] = args.data_dir
-    config_file = paths.config_path(paths.data_dir())
-    if args.config_template is not None and not config_file.is_file():
-        # 首次启动：只写 [device] 与空 token，之后照常启动服务。配置可以不存在或只有
-        # [device]；用户资料与场馆在第一次取得凭证后由 Server 自动查询并写入。
+    def finish_plan(order_id: str) -> None:
         try:
-            template = args.config_template.read_text(encoding="utf-8")
-            config_file.parent.mkdir(parents=True, exist_ok=True)
-            with config_file.open("x", encoding="utf-8") as file:
-                file.write(_initial_config(template))
-        except FileExistsError:
-            if not config_file.is_file():
-                parser.error(f"{config_file} is not a file.")
-        except OSError as exc:
-            parser.error(f"Could not initialize {config_file}: {exc}")
-        else:
-            print(f"Created {config_file}. Once the Collector connects, the Server "
-                  "fetches the Token and fills in the account and venues by itself.")
-    elif not config_file.is_file():
-        print(f"{config_file} not found. The server starts without business configuration: "
-              "set [device] after the first start; the Token and venues are then fetched "
-              "automatically once the Collector connects.")
-    configure_collector(config_file)
-    try:
-        listeners.run(app, args.host, args.port, args.open_browser)
-    except OSError as exc:
-        parser.error(f"Could not start the server: {exc}")
+            drop_plan(order_id)
+        except (OSError, ValueError) as exc:
+            scheduler.stop(f"auto_cancel:{order_id}")
+            log.warning("[自动退订] 订单 %s 的计划未能从配置中移除：%s", order_id, exc)
+
+    def register_plan(order_id: str, cancel_at: int, name: str = "") -> None:
+        key = f"auto_cancel:{order_id}"
+
+        async def cancel():
+            try:
+                return await api.cancel_order(order_id, stop=scheduler.stop_event(key))
+            finally:
+                finish_plan(order_id)
+
+        scheduler.add(Task(key, f"{name or order_id} 自动退订", cancel, cancel_at, priority=CRITICAL_PRIORITY))
+
+    def restore_plans() -> None:
+        plans = {key: at for key, at in config.auto_cancel.items() if at > time.time()}
+        if plans != config.auto_cancel:
+            config.save_auto_cancel(plans)
+        for key, task in list(scheduler.tasks.items()):
+            if key.startswith("auto_cancel:") and plans.get(key.split(":", 1)[1]) != task.run_at:
+                scheduler.stop(key)
+        for order_id, at in plans.items():
+            key = f"auto_cancel:{order_id}"
+            if not scheduler.get(key):
+                register_plan(order_id, at)
+
+    app.state.restore_plans = restore_plans
+
+    @app.get("/")
+    def index():
+        page = WEB_DIST / "index.html"
+        if not page.is_file():
+            return PlainTextResponse("前端未构建，请在 web/ 执行 npm ci && npm run build。", status_code=503)
+        return FileResponse(page, headers={"Cache-Control": "no-store"})
+
+    @app.get("/favicon.svg")
+    def favicon():
+        return FileResponse(WEB_DIST / "favicon.svg", media_type="image/svg+xml")
+
+    @app.get("/api/health")
+    async def health():
+        return {"app": "badminton-server", "status": "ok"}
+
+    @app.get("/api/state")
+    async def get_state():
+        return snapshot()
+
+    @app.post("/api/config/sync")
+    async def sync():
+        return response(await run("config:sync", "同步配置", sync_config))
+
+    @app.post("/api/config/reload")
+    async def reload():
+        async def action():
+            try:
+                await reload_config()
+            except (AuthError, OSError, ValueError, TypeError) as exc:
+                return Result(ResultStatus.REJECTED, str(exc))
+            return Result(ResultStatus.SUCCESS, "已重新加载 config.toml")
+        return response(await run("config:reload", "重载配置", action))
+
+    @app.patch("/api/config")
+    async def set_config(data: ConfigIn):
+        changes = data.model_dump(exclude_none=True, exclude={"venue", "token"})
+        venue = gym_for(data.venue) if changes else None
+        key = venue.category if venue else ""
+
+        async def update():
+            try:
+                court = changes.get("court_no")
+                if court and not venue.court(court):
+                    raise ValueError(f"{venue.label} 没有场地 {court!r}")
+                token = data.token.strip() if data.token else ""
+                credential = await auth.verify_manual(token, verify=api.verify_user) if token else None
+                if changes or credential:
+                    config.update(key, changes, manual=credential)
+                if credential:
+                    auth.update(credential)
+            except (AuthError, OSError, TypeError, ValueError) as exc:
+                return Result(ResultStatus.REJECTED, str(exc))
+            return Result(ResultStatus.SUCCESS)
+
+        result = await run(f"config:patch:{uuid4().hex}", "保存配置", update)
+        return {**response(result), "venues": {key: config.target_date(key) for key in store.venues}}
+
+    @app.put("/api/jobs/{name}")
+    async def control_job(name: str, data: JobIn):
+        if name == "vid":
+            (vid.start if data.running else vid.stop)("manual")
+            publish()
+            return {"ok": True, "started": data.running, "count": vid.snapshot()["count"]}
+        if name not in ("auto", "leak", "refresh"):
+            raise HTTPException(404, f"未知任务 {name!r}")
+        venue = gym_for(data.venue)
+        key = venue.category
+        if not data.running:
+            if name == "refresh":
+                for task_id in list(scheduler.tasks):
+                    if task_id.startswith(f"refresh:{key}:"):
+                        scheduler.stop(task_id)
+            else:
+                task_id = f"{'watch' if name == 'leak' else name}:{key}"
+                task = scheduler.get(task_id)
+                if task and task is not scheduler.current:
+                    task.details.update(msg="已停止", phase="stopped")
+                scheduler.stop(task_id)
+            return {"ok": True}
+        if name == "auto":
+            return response(start_auto(venue))
+        if name == "leak":
+            try:
+                scheduler.add(create_watch_task(venue, config.watches[key], api, store, scheduler))
+            except ValueError as exc:
+                return {"ok": False, "msg": str(exc)}
+            return {"ok": True}
+        day = data.date.isoformat() if data.date else config.target_date(key)
+        task_id = f"refresh:{key}:{day}"
+        details = {"done": 0, "total": len(venue.courts)}
+
+        def progress():
+            details["done"] += 1
+            scheduler.changed()
+
+        async def action():
+            return await api.refresh_courts(venue, day, stop=scheduler.stop_event(task_id),
+                                            on_progress=progress)
+
+        if scheduler.get(task_id) is None:
+            scheduler.add(Task(task_id, f"刷新 {venue.label}", action, time.time(), priority=MANUAL_PRIORITY,
+                               details=details))
+        return {"ok": True, "total": len(venue.courts)}
+
+    @app.post("/api/token/fetch")
+    async def token_fetch():
+        async def action():
+            try:
+                await auth.get()
+            except AuthError as exc:
+                return Result(ResultStatus.AUTH_FAILED, str(exc))
+            return Result(ResultStatus.SUCCESS, "已获取 Token")
+        return response(await run("token", "获取 Token", action))
+
+    @app.post("/api/reserve")
+    async def reserve(data: ReserveIn):
+        if not store.venues:
+            return {"accepted": False, "kind": "setup", "msg": "尚未生成配置，请先获取 Token 并同步"}
+        venue = gym_for(data.venue)
+        key = venue.category
+        day = data.date.isoformat() if data.date else config.target_date(key)
+        court = venue.court(data.court_no)
+        problem = (f"{venue.label} 没有场地 {data.court_no!r}" if not court else
+                   "不能预约过去的日期" if day < Date.today().isoformat() else
+                   venue.validate_slot(data.start, data.end))
+        if problem:
+            return {"accepted": False, "kind": "err", "label": "无法预约", "msg": problem}
+        target = ReservationTarget(venue.id, court.id, data.start, data.end)
+        task_id = f"reserve:{key}:{court.no}:{day}:{data.start}-{data.end}"
+        if scheduler.get(task_id):
+            return {"accepted": False, "kind": "warn", "label": "该时段已在提交"}
+        details = {"venue": key, "gym": venue.name, "court": court.no, "name": court.name,
+                   "date": day, "start": data.start, "end": data.end, "scope": "manual"}
+
+        async def action():
+            result = await api.reserve(target, venue=venue, date=day,
+                                       stop=scheduler.stop_event(task_id))
+            kind = "ok" if result.ok else "uncertain" if result.status == ResultStatus.UNKNOWN else "err"
+            log.log(logging.INFO if result.ok else logging.WARNING, "%s %s %s %s–%s：%s",
+                    venue.label, day, court.name, data.start, data.end, result.message)
+            publish("order.result", {**details, **response(result), "kind": kind})
+            return result
+
+        scheduler.add(Task(task_id, f"手动预约 {court.name} {data.start}-{data.end}", action,
+                           time.time(), priority=MANUAL_PRIORITY, details={"order": {**details, "phase": "submitting"}}))
+        return {"accepted": True, **details}
+
+    @app.delete("/api/reserve/{task_id}")
+    async def stop_reserve(task_id: str):
+        return {"ok": task_id.startswith("reserve:") and scheduler.stop(task_id)}
+
+    @app.get("/api/orders")
+    async def list_orders():
+        if not store.venues:
+            return {"ok": False, "kind": "setup", "msg": "尚未生成配置，请先获取 Token 并同步", "orders": []}
+        result = await run("orders", "刷新订单", api.refresh_orders)
+        return {**orders_view(), **response(result)}
+
+    @app.delete("/api/orders/{order_id}")
+    async def cancel_order(order_id: str):
+        async def action():
+            result = await api.cancel_order(order_id)
+            if result.ok:
+                finish_plan(order_id)
+            return result
+        return response(await run(f"cancel:{order_id}", "取消订单", action))
+
+    @app.put("/api/orders/{order_id}/auto-cancel")
+    async def auto_cancel(order_id: str, data: JobIn):
+        key = f"auto_cancel:{order_id}"
+        try:
+            if not data.running:
+                drop_plan(order_id)
+                return {"ok": True, "msg": "已关闭自动退订"}
+            if scheduler.get(key):
+                return {"ok": True, "msg": "自动退订已在计划中"}
+            order = next((order for order in store.orders if order.id == order_id), None)
+            if order is None:
+                return {"ok": False, "msg": "订单列表中找不到该订单，请先刷新订单"}
+            at = int((datetime.fromisoformat(f"{order.date}T{order.target.start}") -
+                      timedelta(minutes=15)).timestamp())
+            if at <= time.time():
+                return {"ok": False, "msg": "已过自动退订时间，请使用「立即取消」"}
+            config.save_auto_cancel({**config.auto_cancel, order_id: at})
+            register_plan(order_id, at, order.court_name)
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "msg": str(exc)}
+        return {"ok": True, "msg": "已计划开场前 15 分钟自动退订"}
+
+    @app.get("/api/stream")
+    async def stream():
+        async def events():
+            queue: asyncio.Queue = asyncio.Queue(maxsize=128)
+            subscribers.add(queue)
+
+            def frame(event, data):
+                return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+            try:
+                previous = snapshot()
+                log_seq = previous["logs"][-1]["seq"] if previous["logs"] else 0
+                yield frame("snapshot", previous)
+                while True:
+                    tick = 1 if any(task.interval for task in scheduler.tasks.values()) else 20
+                    try:
+                        topic, data = await asyncio.wait_for(queue.get(), timeout=tick)
+                        if topic:
+                            yield frame(topic, data)
+                    except TimeoutError:
+                        if tick == 20:
+                            yield ": ping\n\n"
+                    current = snapshot(include_logs=False)
+                    current.pop("logs")
+                    patch = {key: value for key, value in current.items() if value != previous[key]}
+                    if entries := logs.since(log_seq):
+                        patch["logs"] = entries
+                        log_seq = entries[-1]["seq"]
+                    if patch:
+                        yield frame("update", patch)
+                    previous = current
+            finally:
+                subscribers.discard(queue)
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    return app
 
 
 if __name__ == "__main__":
+    from server.main import main
+
     main()

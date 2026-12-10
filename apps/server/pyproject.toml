@@ -6,11 +6,12 @@ requires-python = "==3.11.*"
 dependencies = [
     "fastapi",
     "uvicorn",
-    "websockets",
+    "websockets>=15",
     "curl_cffi",
     "numpy",
     "pillow",
     "opencv-python-headless",
+    "tomli-w",
     "badminton-protocol",
 ]
 
@@ -28,5 +29,5 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"server.utils" = ["fast_db.npz"]
+"server.core" = ["fast_db.npz"]
 "server" = ["web_dist/**/*"]

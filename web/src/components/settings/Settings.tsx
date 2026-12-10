@@ -32,7 +32,7 @@ export function Settings({ app, notify, onReload }: {
   const config: Config | null = app.config
   const system = app.system
   const device = app.connected ? app.device : null
-  const tokenSet = config?.order.token_set ?? false
+  const tokenSet = app.device?.token_set ?? false
 
   const fetchToken = () => run('token', async () => {
     const result = await api.fetchToken()
@@ -50,15 +50,6 @@ export function Settings({ app, notify, onReload }: {
 
   return (
     <>
-      {config?.error && (
-        <Alert status="danger">
-          <Alert.Indicator />
-          <Alert.Content>
-            <Alert.Title>配置文件读取失败</Alert.Title>
-            <Alert.Description>{config.error}</Alert.Description>
-          </Alert.Content>
-        </Alert>
-      )}
       {system.setup_error && (
         <Alert status="danger">
           <Alert.Indicator />
@@ -135,7 +126,9 @@ function TokenLifetime({ device }: { device: DeviceState }) {
 
   const stamp = device.issued_epoch
   const age = stamp == null ? null : Math.max(0, Math.floor(now / 1000 - stamp))
-  const expired = age !== null && age >= 600
+  const threshold = device.expires_epoch
+  const lifetime = stamp != null && threshold != null ? Math.max(1, threshold - stamp) : null
+  const expired = threshold != null && now / 1000 >= threshold
 
   return (
     <div className="flex flex-col gap-2 text-xs text-muted">
@@ -145,15 +138,17 @@ function TokenLifetime({ device }: { device: DeviceState }) {
           <div className="flex justify-between tabular-nums">
             <span>已使用 {Math.floor(age / 60)}m {age % 60}s</span>
             <span className={expired ? 'text-warning' : 'text-success'}>
-              {expired ? '达到刷新阈值' : '未达到刷新阈值'}
+              {expired ? '已到显示有效期' : '显示有效期内'}
             </span>
           </div>
-          <div className="h-1.5 overflow-hidden rounded-full bg-default/30">
-            <div
-              className={`h-full rounded-full ${expired ? 'bg-warning' : 'bg-success'}`}
-              style={{ width: `${Math.min(age / 600 * 100, 100)}%` }}
-            />
-          </div>
+          {lifetime != null && (
+            <div className="h-1.5 overflow-hidden rounded-full bg-default/30">
+              <div
+                className={`h-full rounded-full ${expired ? 'bg-warning' : 'bg-success'}`}
+                style={{ width: `${expired ? 100 : Math.min(age / lifetime * 100, 100)}%` }}
+              />
+            </div>
+          )}
         </>
       )}
     </div>

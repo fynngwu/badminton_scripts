@@ -4,7 +4,7 @@ import type { Config, Order, RegisteredTask } from '../../api'
 import type { App } from '../../state'
 import { BusyButton, Empty, Panel, SetupGuide, useAction, useConfirm } from '../ui'
 
-/** 订单管理：服务端返回有效订单，这里提供刷新与取消。 */
+/** 订单管理：服务端只返回有效订单，这里提供刷新与取消。 */
 export function Orders({ app, notify, onOpenSettings }: {
   app: App
   notify: (kind: 'ok' | 'warn' | 'err', text: string) => void
@@ -29,11 +29,11 @@ export function Orders({ app, notify, onOpenSettings }: {
     onConfirm: () => void run(`cancel:${order.id}`, async () => {
       try {
         const result = await api.cancelOrder(order.id)
-        // 后端取消成功后已重新读取订单并经 orders.updated 推送，不再重复查询。
+        // 后端取消成功后通过 orders.updated 推送本地订单变化。
         if (result.ok) return result.msg || '取消成功'
-        return { kind: 'warn' as const, msg: result.msg || '取消结果未知，请刷新订单' }
+        return { kind: 'warn' as const, msg: result.msg || '取消结果未知，请刷新核对' }
       } catch (error) {
-        return { kind: 'warn' as const, msg: `取消结果未知，请刷新订单：${errorText(error)}` }
+        return { kind: 'warn' as const, msg: `取消结果未知，请刷新订单核对：${errorText(error)}` }
       }
     }),
   })
@@ -82,20 +82,20 @@ export function Orders({ app, notify, onOpenSettings }: {
                   <Table.Column className="text-right">操作</Table.Column>
                 </Table.Header>
                 <Table.Body>
-                  {orders.orders.map((order) => (
-                    <Table.Row key={order.id} id={order.id}>
+                  {orders.orders.map((order, index) => (
+                    <Table.Row key={order.id || `local-${index}`} id={order.id || `local-${index}`}>
                       <Table.Cell className="whitespace-nowrap font-mono text-xs">{order.date}</Table.Cell>
                       <Table.Cell>{order.gym || venueName(order.gym_id)}</Table.Cell>
                       <Table.Cell>{order.court}</Table.Cell>
                       <Table.Cell className="whitespace-nowrap font-mono text-xs">{order.start}-{order.end}</Table.Cell>
                       <Table.Cell>
-                        <AutoCancelCell task={autoCancelTask(order)} disabled={busy !== null}
+                        <AutoCancelCell task={autoCancelTask(order)} disabled={busy !== null || !order.id}
                           busy={busy === `auto:${order.id}`}
                           onChange={(running) => void toggleAutoCancel(order, running)} />
                       </Table.Cell>
                       <Table.Cell className="text-right">
                         <BusyButton size="sm" variant="danger-soft" busy={busy === `cancel:${order.id}`}
-                          onPress={() => cancel(order)}>
+                          isDisabled={!order.id} onPress={() => cancel(order)}>
                           取消预约
                         </BusyButton>
                       </Table.Cell>

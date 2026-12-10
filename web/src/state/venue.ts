@@ -41,9 +41,7 @@ export function useVenueView(app: App) {
     const config = app.config
     if (!config) return
     if (config.venues[current]) return
-    const fallback = config.venues[config.default_venue]
-      ? config.default_venue
-      : config.venue_order[0] || ''
+    const fallback = config.venue_order[0]
     if (fallback) {
       setCurrent(fallback)
       sessionStorage.setItem(VIEW_KEY, fallback)

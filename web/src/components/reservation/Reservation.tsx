@@ -1,3 +1,4 @@
+import { api } from '../../api'
 import { Alert, Button } from '@heroui/react'
 import type { App } from '../../state'
 import type { VenueView } from '../../state'
@@ -19,6 +20,7 @@ export function Reservation({ app, venue, notify, onOpenSettings }: {
   const { config, venue: gym, date, offset, jobs, results } = venue
   const refresh = jobs?.refresh || { running: false }
   const order = app.order
+  const manualTask = order.scope === 'manual' ? order.task_id : undefined
 
   const reserve = (court: string, start: string, end: string) =>
     run(reserveKey(court, start, end), () => venue.reserve(court, start, end))
@@ -30,16 +32,6 @@ export function Reservation({ app, venue, notify, onOpenSettings }: {
 
   return (
     <>
-      {config.error && (
-        <Alert status="danger">
-          <Alert.Indicator />
-          <Alert.Content>
-            <Alert.Title>配置文件读取失败</Alert.Title>
-            <Alert.Description>{config.error}</Alert.Description>
-          </Alert.Content>
-        </Alert>
-      )}
-
       <AutoPanel venue={venue} notify={notify} />
       <WatchPanel venue={venue} notify={notify} />
 
@@ -66,6 +58,12 @@ export function Reservation({ app, venue, notify, onOpenSettings }: {
             <Alert.Description>
               {config.venues[order.venue || '']?.name || order.venue}
               {' '}{order.date} {order.name} {order.start}-{order.end}（{order.scope}/{order.phase}）
+              {manualTask && (
+                <Button size="sm" variant="secondary" onPress={() => void run('stop-reserve', async () => {
+                  const result = await api.stopReserve(manualTask)
+                  return result.ok ? '已请求停止预约' : { kind: 'warn' as const, msg: '该任务已结束' }
+                })}>停止预约</Button>
+              )}
             </Alert.Description>
           </Alert.Content>
         </Alert>
