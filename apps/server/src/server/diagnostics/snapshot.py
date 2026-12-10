@@ -38,8 +38,7 @@ def main() -> None:
                    "venues": {key: {mode: job["msg"] for mode, job in venue.items() if "msg" in job}
                               for key, venue in jobs["venues"].items()},
                    "last_results": state["results"], "courts": len(state["courts"]),
-                   "orders": len(state["orders"]["orders"]),
-                   "unconfirmed": state["order"]["pending_count"]}
+                   "orders": len(state["orders"]["orders"])}
         print("\n```json")
         print(json.dumps(runtime, ensure_ascii=False, indent=2))
         print("```")

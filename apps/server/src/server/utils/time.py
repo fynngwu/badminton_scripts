@@ -49,15 +49,5 @@ def next_midnight() -> float:
     return datetime.combine(tomorrow, clock_time.min).timestamp()
 
 
-async def wait_until(at: float, stop: asyncio.Event | None = None) -> bool:
-    delay = max(0, at - time.time())
-    if stop is None:
-        await asyncio.sleep(delay)
-        return True
-    if delay and not stop.is_set():
-        try:
-            async with asyncio.timeout(delay):
-                await stop.wait()
-        except TimeoutError:
-            pass
-    return not stop.is_set()
+async def wait_until(at: float) -> None:
+    await asyncio.sleep(max(0, at - time.time()))

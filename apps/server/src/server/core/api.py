@@ -7,16 +7,14 @@ import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
 from datetime import datetime
-from itertools import chain
-from uuid import uuid4
 
 from protocol.messages import Credential, ReservationSite, UserInfo
 
 from server.core.auth import AuthError, AuthManager
 from server.core.http import HttpClient, Response
-from server.core.vid import VidPool, VidUnavailable
+from server.core.vid import VidPool
 from server.data.models import (
-    BookingRules, Court, CourtAvailability, Order, PendingOrder, ReservationTarget,
+    BookingRules, Court, CourtAvailability, Order, ReservationTarget,
     Result, ResultStatus, Venue,
 )
 from server.data.store import Store
@@ -25,7 +23,7 @@ from server.utils.time import norm_hm
 log = logging.getLogger("court")
 BASE_URL = f"https://{ReservationSite.host}/api/blade-app/qywx/"
 AUTH_CODES = {"401", "403"}
-ORDER_CONFIRM_GRACE = 10.0
+RESERVATION_COOLDOWN = 5.0
 
 
 def _classify(response: Response, token: str, write: bool) -> Result:
@@ -39,18 +37,20 @@ def _classify(response: Response, token: str, write: bool) -> Result:
         code = code.replace(token, "[已隐藏]")
     invalid_token = "token" in message.lower() and any(
         phrase in message for phrase in ("失效", "无效", "过期"))
+    if response.connection_failed:
+        return Result(ResultStatus.NETWORK_ERROR, response.error or "连接未建立")
     if not response.sent_at:
         return Result(ResultStatus.REJECTED, response.error or "请求未发送")
     if status is None or status >= 500 or status == 408:
         kind = ResultStatus.UNKNOWN if write else ResultStatus.NETWORK_ERROR
         message = response.error or "网络异常"
-    elif status == 200 and success is True:
-        return Result(ResultStatus.SUCCESS, data=payload.get("data"),
-                      sent_at=response.sent_at, returned_at=response.returned_at)
     elif (str(status) in AUTH_CODES or code in AUTH_CODES or
           (success is False and ("鉴权失败" in message or invalid_token))):
         kind = ResultStatus.AUTH_FAILED
         message = message or "平台鉴权失败"
+    elif status == 200 and success is True:
+        return Result(ResultStatus.SUCCESS, data=payload.get("data"),
+                      sent_at=response.sent_at, returned_at=response.returned_at)
     elif 200 <= status < 400 and (status != 200 or success is not False):
         kind = ResultStatus.UNKNOWN if write else ResultStatus.NETWORK_ERROR
         message = response.error or "响应缺少明确结果"
@@ -67,69 +67,25 @@ class ReservationAPI:
         self.auth = auth
         self.vid = vid
         self.store = store
-        self.on_settled: Callable[[str, PendingOrder, Result], None] | None = None
 
     async def request(
         self, endpoint: str, *, method: str = "GET", params: dict | None = None,
         payload: dict | None = None, write: bool = False, stop: asyncio.Event | None = None,
-        send_before: float | None = None,
-        prepare: Callable[[UserInfo], Awaitable[dict]] | None = None, timeout: float = 6.0,
+        prepare: Callable[[UserInfo], Awaitable[dict | None]] | None = None, timeout: float = 6.0,
     ) -> Result:
-        failed_token = ""
-        failed = None
-        for _ in range(2):
-            delay = None if send_before is None else max(0.0, send_before - time.time())
-            try:
-                async with asyncio.timeout(delay):
-                    credential = await self._credential(stop)
-            except AuthError as exc:
-                return Result(ResultStatus.AUTH_FAILED, str(exc)) if failed is None else replace(
-                    failed, message=f"{failed.message}；凭证恢复失败：{exc}")
-            except TimeoutError:
-                return failed or Result(ResultStatus.REJECTED, "已错过发送时限")
-            if credential is None:
-                return failed or Result(ResultStatus.REJECTED, "任务已停止，未发送请求")
-            if failed is not None and credential.token == failed_token:
-                break
+        async def send(credential: Credential) -> Result:
+            body = await prepare(credential.user) if prepare else payload
+            if prepare and body is None:
+                return Result(ResultStatus.REJECTED, "任务已停止，未发送请求")
+            response = await self.http.request(
+                method, BASE_URL + endpoint,
+                params={**(params or {}), "userid": credential.user.id, "token": credential.token},
+                json=body, stop=stop, timeout=timeout)
+            return _classify(response, credential.token, write)
 
-            async def prepare_json() -> dict:
-                return await prepare(credential.user)
-
-            options = {"json": payload} if payload is not None else {}
-            try:
-                response = await self.http.request(
-                    method, BASE_URL + endpoint,
-                    params={**(params or {}), "userid": credential.user.id,
-                            "token": credential.token},
-                    stop=stop, send_before=send_before, timeout=timeout,
-                    prepare_json=prepare_json if prepare is not None else None, **options)
-            except VidUnavailable as exc:
-                return Result(ResultStatus.REJECTED, str(exc)) if failed is None else replace(
-                    failed, message=f"{failed.message}；没有新的验证凭证，未重发预约")
-            result = _classify(response, credential.token, write)
-            if result.status != ResultStatus.AUTH_FAILED:
-                return result
-            self.auth.invalidate(credential.token)
-            failed_token, failed = credential.token, result
-        assert failed is not None
-        return failed
-
-    async def _credential(self, stop: asyncio.Event | None) -> Credential | None:
-        if stop is None:
-            return await self.auth.get()
-        if stop.is_set():
-            return None
-        # Cancelling this waiter leaves AuthManager's shared refresh running.
-        auth = asyncio.create_task(self.auth.get())
-        stopped = asyncio.create_task(stop.wait())
-        try:
-            await asyncio.wait((auth, stopped), return_when=asyncio.FIRST_COMPLETED)
-            return None if stop.is_set() else auth.result()
-        finally:
-            for task in (auth, stopped):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(auth, stopped, return_exceptions=True)
+        if stop is not None and stop.is_set():
+            return Result(ResultStatus.REJECTED, "任务已停止，未发送请求")
+        return await self.auth.request(send)
 
     async def verify_user(self, token: str, user_id: str) -> UserInfo:
         response = await self.http.request(
@@ -183,7 +139,7 @@ class ReservationAPI:
             "gymId": gym_id, "status": "", "startTime": "", "endTime": "", "groundId": "",
         }, method="POST")
 
-    async def probe(self, venue: Venue, court: Court, date: str, *,
+    async def probe(self, court: Court, date: str, *,
                     stop: asyncio.Event | None = None) -> Result:
         return await self.request("getOrderTimeConfigList", params={
             "groundId": court.id, "startDate": date, "endDate": date,
@@ -191,7 +147,7 @@ class ReservationAPI:
 
     async def query_court(self, venue: Venue, court: Court, date: str, *,
                           stop: asyncio.Event | None = None) -> Result:
-        result = await self.probe(venue, court, date, stop=stop)
+        result = await self.probe(court, date, stop=stop)
         if result.ok:
             try:
                 data = result.data
@@ -222,19 +178,19 @@ class ReservationAPI:
 
     async def query_courts(
         self, venue: Venue, courts: Iterable[Court], date: str, *,
-        stop: asyncio.Event | None = None, on_progress: Callable[[Court, Result], None] | None = None,
+        stop: asyncio.Event | None = None, on_progress: Callable[[], None] | None = None,
     ) -> dict[str, Result]:
         async def query(court: Court) -> tuple[str, Result]:
             result = await self.query_court(venue, court, date, stop=stop)
             if on_progress is not None:
-                on_progress(court, result)
+                on_progress()
             return court.id, result
 
         return dict(await asyncio.gather(*(query(court) for court in courts)))
 
     async def refresh_courts(
         self, venue: Venue, date: str, *, stop: asyncio.Event | None = None,
-        on_progress: Callable[[Court, Result], None] | None = None,
+        on_progress: Callable[[], None] | None = None,
     ) -> Result:
         courts = list(venue.courts.values())
         if not courts:
@@ -245,7 +201,7 @@ class ReservationAPI:
             log.warning("%s %s 首块场地探测失败，重试一次：%s", venue.label, date, first.message)
             first = await self.query_court(venue, courts[0], date, stop=stop)
         if on_progress is not None:
-            on_progress(courts[0], first)
+            on_progress()
         if not first.ok:
             return replace(first, message=f"探测失败：{first.message}", data={"refreshed": 0})
         results = await self.query_courts(venue, courts[1:], date, stop=stop,
@@ -257,68 +213,90 @@ class ReservationAPI:
             return Result(ResultStatus.SUCCESS, data=data)
         return Result(failure.status, f"刷新 {refreshed}/{len(courts)} 块场地成功", data)
 
+    @staticmethod
+    def prepare_order(target: ReservationTarget, venue: Venue, court: Court, date: str) -> dict:
+        start, end = f"{date} {target.start}:00", f"{date} {target.end}:00"
+        return {"customerEmail": "", "endTime": end, "groundId": court.id, "groundName": court.name,
+                "groundType": "0", "gymId": venue.id, "gymName": venue.name, "isIllegal": "0",
+                "messagePushType": "0", "startTime": start, "tmpEndTime": end,
+                "tmpStartTime": start, "userNum": "1"}
+
     async def reserve(
-        self, target: ReservationTarget, *, venue: Venue, date: str, link_id: str = "",
-        stop: asyncio.Event | None = None, send_before: float | None = None,
+        self, target: ReservationTarget, *, venue: Venue, date: str, owner: str,
+        stop: asyncio.Event, prepared: dict | None = None,
     ) -> Result:
-        link_id = link_id or uuid4().hex
-        info = {"link_id": link_id}
         court = venue.court_by_id(target.court_id)
         if venue.id != target.venue_id or court is None:
-            return Result(ResultStatus.REJECTED, "预约目标场地不存在", info)
-        for key, pending in self.store.pending_orders.items():
-            if pending.date == date and pending.target == target:
-                return Result(ResultStatus.UNKNOWN, "相同目标已有待确认订单，请刷新订单核对",
-                              {"link_id": key})
-        known_orders = chain(self.store.orders.values(), self.store.unidentified_orders.values())
-        if any(order.matches(target, date, court.name) for order in known_orders):
-            return Result(ResultStatus.REJECTED, "相同目标已预约，请刷新订单核对", info)
+            return Result(ResultStatus.REJECTED, "预约目标场地不存在")
+        if any(order.matches(target, date, court.name) for order in self.store.orders):
+            return Result(ResultStatus.REJECTED, "相同目标已预约")
+        prepared = prepared or self.prepare_order(target, venue, court, date)
+        proof = None
 
-        proof = ""
-
-        async def prepare(user: UserInfo) -> dict:
+        async def prepare(user: UserInfo) -> dict | None:
             nonlocal proof
-            proof = await self.vid.acquire()
-            start, end = f"{date} {target.start}:00", f"{date} {target.end}:00"
+            proof = await self.vid.acquire(stop)
+            if proof is None:
+                return None
             order_date = f'{date} {datetime.now().strftime("%H:%M")}:00'
-            return {
-                "customerEmail": "", "customerId": user.customer_id, "customerName": user.name,
-                "customerTel": user.tel, "endTime": end, "groundId": court.id,
-                "groundName": court.name, "groundType": "0", "gymId": venue.id, "gymName": venue.name,
-                "id": proof, "isIllegal": "0", "messagePushType": "0", "orderDate": order_date,
-                "startTime": start, "tmpEndTime": end, "tmpOrderDate": order_date,
-                "tmpStartTime": start, "userNum": "1",
-            }
+            return {**prepared, "customerId": user.customer_id, "customerName": user.name,
+                    "customerTel": user.tel, "id": proof, "orderDate": order_date, "tmpOrderDate": order_date}
 
-        result = await self.request(
-            "saveOrder", method="POST", write=True, prepare=prepare, stop=stop, send_before=send_before)
-        if proof:
-            result.message = result.message.replace(proof, "[已隐藏]")
-        if result.ok:
-            self.http.reservation_confirmed()
-            # Only the server's explicit order ID identifies a cancellable order.
-            raw_id = result.data.get("orderId") if isinstance(result.data, dict) else None
-            order_id = str(raw_id) if raw_id and str(raw_id) != proof else ""
-            order = Order(order_id, target, date, venue.name, court.name)
-            if order_id:
-                self.store.orders[order_id] = order
-            else:
-                self.store.unidentified_orders[link_id] = order
-            self.store.changed()
-            return replace(result, message="预约成功", data={**info, "order": order}, order_id=order_id)
-        if result.status == ResultStatus.UNKNOWN:
-            self.store.pending_orders[link_id] = PendingOrder(target, date, court.name)
-            self.store.changed()
-            result.message = f"{result.message}；订单待确认，请刷新订单核对"
-        code = (result.data or {}).get("code")
-        if code and code != proof:
-            info["code"] = code
-        return replace(result, data=info)
+        async def submit() -> Result:
+            result = await self.request("saveOrder", method="POST", write=True, prepare=prepare, stop=stop)
+            if proof:
+                result.message = result.message.replace(proof, "[已隐藏]")
+            return result
+
+        wait = self.store.last_reservation_at + RESERVATION_COOLDOWN - time.monotonic()
+        if wait > 0:
+            log.info("预约冷却，等待 %.2fs", wait)
+            await asyncio.sleep(wait)
+        self.vid.start(owner)
+        try:
+            result = await submit()
+            if result.status in (ResultStatus.NETWORK_ERROR, ResultStatus.UNKNOWN):
+                log.warning("%s 预约网络异常：%s", venue.label, result.message)
+                await asyncio.sleep(1)
+                if result.status == ResultStatus.NETWORK_ERROR and not stop.is_set():
+                    result = await submit()
+        finally:
+            self.vid.stop(owner)
+        if not result.ok:
+            if result.status == ResultStatus.UNKNOWN:
+                result.message = f"{result.message}；预约结果未知"
+            return replace(result, data=None)
+
+        data = result.data if isinstance(result.data, dict) else {}
+        order_id = str(data.get("id") or data.get("orderId") or "")
+        order = self._read_order({
+            "id": order_id, "gymId": data.get("gymId") or target.venue_id,
+            "groundId": data.get("groundId") or target.court_id,
+            "startTime": data.get("startTime") or prepared["startTime"],
+            "endTime": data.get("endTime") or prepared["endTime"], "orderDate": data.get("orderDate") or date,
+            "gymName": data.get("gymName") or venue.name, "groundName": data.get("groundName") or court.name,
+        })
+        if order_id:
+            self.store.orders = [row for row in self.store.orders if row.id != order_id]
+        self.store.orders.append(order)
+        self.store.orders.sort(key=lambda row: (row.date, row.target.start))
+        self.store.last_reservation_at = time.monotonic()
+        self.store.changed()
+        return replace(result, message="预约成功", data=order)
 
     @staticmethod
     def _active_order(row: dict) -> bool:
         return (str(row.get("status")) == "2" and str(row.get("isDeleted")) == "0"
                 and not row.get("cancelTime"))
+
+    @staticmethod
+    def _read_order(row: dict) -> Order:
+        return Order(
+            str(row["id"]),
+            ReservationTarget(str(row["gymId"]), str(row.get("groundId") or ""),
+                              str(row["startTime"])[11:16], str(row["endTime"])[11:16]),
+            str(row["orderDate"])[:10], row.get("gymName") or "", row.get("groundName") or "",
+        )
 
     async def list_orders(self, *, stop: asyncio.Event | None = None) -> Result:
         result = await self._records("getOrderPageListByParam", {
@@ -327,73 +305,25 @@ class ReservationAPI:
         if not result.ok:
             return result
         try:
-            orders = [Order(
-                str(row["id"]),
-                ReservationTarget(str(row["gymId"]), str(row.get("groundId") or ""),
-                                  row["startTime"][11:16], row["endTime"][11:16]),
-                row["orderDate"][:10], row.get("gymName") or "", row.get("groundName") or "",
-            ) for row in result.data if self._active_order(row)]
+            orders = [self._read_order(row) for row in result.data if self._active_order(row)]
         except (KeyError, TypeError):
             return Result(ResultStatus.REJECTED, "订单响应格式异常")
         return replace(result, data=sorted(orders, key=lambda order: (order.date, order.target.start)))
 
     async def refresh_orders(self, *, quiet: bool = False, stop: asyncio.Event | None = None) -> Result:
         result = await self.list_orders(stop=stop)
-        if not result.ok and stop is not None and stop.is_set():
-            return replace(result, data={"orders": list(self.store.orders.values()), "settled": {}})
-        self.store.orders_error = "" if result.ok else result.message
-        settled = {}
         if result.ok:
-            self.store.orders = {order.id: order for order in result.data}
-            now = time.time()
-            orders = self.store.orders
-            for key, attempt in tuple(self.store.pending_orders.items()):
-                if attempt.cancel_id:
-                    if attempt.cancel_id not in orders:
-                        resolution = Result(ResultStatus.SUCCESS, "退订已确认", order_id=attempt.cancel_id)
-                    elif attempt.first_empty_at is None or now - attempt.first_empty_at < ORDER_CONFIRM_GRACE:
-                        attempt.first_empty_at = attempt.first_empty_at or now
-                        continue
-                    else:
-                        resolution = Result(ResultStatus.REJECTED, "订单仍存在，退订未生效",
-                                            order_id=attempt.cancel_id)
-                else:
-                    matched = next((order for order in orders.values() if order.matches(
-                        attempt.target, attempt.date, attempt.court_name)), None)
-                    if matched:
-                        resolution = Result(ResultStatus.SUCCESS, "订单已确认", order_id=matched.id)
-                    elif attempt.first_empty_at is None or now - attempt.first_empty_at < ORDER_CONFIRM_GRACE:
-                        attempt.first_empty_at = attempt.first_empty_at or now
-                        continue
-                    else:
-                        resolution = Result(ResultStatus.REJECTED, "确认未产生订单")
-                del self.store.pending_orders[key]
-                settled[key] = resolution
-                log.info("订单核对：%s", resolution.message)
-                if self.on_settled is not None:
-                    self.on_settled(key, attempt, resolution)
-            today = datetime.now().date().isoformat()
-            for key, local in tuple(self.store.unidentified_orders.items()):
-                if local.date < today or any(order.matches(local.target, local.date, local.court_name)
-                                             for order in orders.values()):
-                    del self.store.unidentified_orders[key]
-        else:
+            self.store.orders = result.data
+            self.store.orders_known = True
+            self.store.orders_error = ""
+        elif stop is None or not stop.is_set():
+            self.store.orders_error = result.message
             log.log(logging.DEBUG if quiet else logging.WARNING, "订单查询失败：%s", result.message)
         self.store.changed()
-        return replace(result, data={"orders": list(self.store.orders.values()), "settled": settled})
+        return result
 
     async def cancel_order(self, order_id: str, *, stop: asyncio.Event | None = None) -> Result:
-        key = f"cancel:{order_id}"
-        if key in self.store.pending_orders:
-            return Result(ResultStatus.UNKNOWN, "退订待确认，请刷新订单核对", order_id=order_id)
-        order = self.store.orders.get(order_id)
-        if order is None:
-            refreshed = await self.refresh_orders(stop=stop)
-            if not refreshed.ok:
-                return refreshed
-            order = self.store.orders.get(order_id)
-        if order is None:
-            return Result(ResultStatus.REJECTED, "该订单已不存在或不可取消")
+        order = next((order for order in self.store.orders if order.id == order_id), None)
         detail = await self.request("getOrderDetailByParam", method="POST",
                                     params={"orderId": order_id}, stop=stop)
         if not detail.ok:
@@ -401,19 +331,20 @@ class ReservationAPI:
         if (not isinstance(detail.data, dict) or str(detail.data.get("id")) != order_id
                 or not self._active_order(detail.data)):
             return Result(ResultStatus.REJECTED, "订单状态已变化，请刷新")
+        try:
+            order = order or self._read_order(detail.data)
+        except (KeyError, TypeError):
+            return Result(ResultStatus.REJECTED, "订单详情缺少退订所需字段")
         appointment = f"{order.date.replace('-', '/')} {order.target.start}-{order.target.end}"
         result = await self.request(
             "operatOrder", method="POST", write=True, stop=stop,
             payload={**detail.data, "status": 6, "appointmentTime": appointment})
         if result.ok:
-            self.store.orders.pop(order_id, None)
+            self.store.orders = [row for row in self.store.orders if row.id != order_id]
             result.message = "取消预约成功"
             self.store.changed()
         elif result.status == ResultStatus.UNKNOWN:
-            self.store.pending_orders[key] = PendingOrder(
-                order.target, order.date, order.court_name, cancel_id=order_id)
-            result.message = f"{result.message}；取消未确认，请刷新订单核对"
-            self.store.changed()
+            result.message = f"{result.message}；取消结果未知"
         log.log(logging.INFO if result.ok else logging.WARNING, "%s %s %s：%s",
                 order.venue_name, order.date, order.court_name, result.message)
-        return replace(result, data=None, order_id=order_id)
+        return replace(result, data=None)

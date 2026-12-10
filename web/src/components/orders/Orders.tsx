@@ -2,9 +2,9 @@ import { Switch, Table } from '@heroui/react'
 import { api, errorText } from '../../api'
 import type { Config, Order, RegisteredTask } from '../../api'
 import type { App } from '../../state'
-import { BusyButton, Chip, Dot, Empty, Panel, SetupGuide, useAction, useConfirm } from '../ui'
+import { BusyButton, Empty, Panel, SetupGuide, useAction, useConfirm } from '../ui'
 
-/** 订单管理：服务端只返回有效订单，这里提供刷新、取消与未确认订单核对。 */
+/** 订单管理：服务端只返回有效订单，这里提供刷新与取消。 */
 export function Orders({ app, notify, onOpenSettings }: {
   app: App
   notify: (kind: 'ok' | 'warn' | 'err', text: string) => void
@@ -14,7 +14,6 @@ export function Orders({ app, notify, onOpenSettings }: {
   const [confirmEl, ask] = useConfirm()
   const config: Config | null = app.config
   const orders = app.orders
-  const current = app.order
 
   const refresh = () => run('refresh', async () => {
     const result = await api.orders()
@@ -60,21 +59,6 @@ export function Orders({ app, notify, onOpenSettings }: {
 
   return (
     <>
-      {current.busy && (
-        <Panel title={`订单核对（待确认 ${current.pending_count || 0} 笔）`} contentClassName="flex flex-col gap-2" desc="核对待确认订单，不阻塞其他预约目标">
-          <div className="flex flex-wrap items-center gap-3 text-sm">
-            <Chip tone="warning">{current.scope}</Chip>
-            <span>
-              {config?.venues[current.venue || '']?.name || current.venue}
-              {' '}{current.date} {current.name} {current.start}-{current.end}
-            </span>
-            <Dot tone="warning">阶段 {current.phase}</Dot>
-            <BusyButton size="sm" variant="secondary" busy={busy === 'refresh'}
-              onPress={() => void refresh()}>核对订单</BusyButton>
-          </div>
-        </Panel>
-      )}
-
       <Panel
         title="我的预约"
         desc={orders.ok ? `有效订单 ${orders.orders.length} 笔` : orders.msg}
@@ -98,20 +82,20 @@ export function Orders({ app, notify, onOpenSettings }: {
                   <Table.Column className="text-right">操作</Table.Column>
                 </Table.Header>
                 <Table.Body>
-                  {orders.orders.map((order) => (
-                    <Table.Row key={order.id} id={order.id}>
+                  {orders.orders.map((order, index) => (
+                    <Table.Row key={order.id || `local-${index}`} id={order.id || `local-${index}`}>
                       <Table.Cell className="whitespace-nowrap font-mono text-xs">{order.date}</Table.Cell>
                       <Table.Cell>{order.gym || venueName(order.gym_id)}</Table.Cell>
                       <Table.Cell>{order.court}</Table.Cell>
                       <Table.Cell className="whitespace-nowrap font-mono text-xs">{order.start}-{order.end}</Table.Cell>
                       <Table.Cell>
-                        <AutoCancelCell task={autoCancelTask(order)} disabled={busy !== null}
+                        <AutoCancelCell task={autoCancelTask(order)} disabled={busy !== null || !order.id}
                           busy={busy === `auto:${order.id}`}
                           onChange={(running) => void toggleAutoCancel(order, running)} />
                       </Table.Cell>
                       <Table.Cell className="text-right">
                         <BusyButton size="sm" variant="danger-soft" busy={busy === `cancel:${order.id}`}
-                          onPress={() => cancel(order)}>
+                          isDisabled={!order.id} onPress={() => cancel(order)}>
                           取消预约
                         </BusyButton>
                       </Table.Cell>

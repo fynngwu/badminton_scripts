@@ -39,15 +39,10 @@ export type VenueConfig = {
 }
 
 export type Config = {
-  order: { token_set: boolean }
   venues: Record<string, VenueConfig>
   venue_order: string[]
-  default_venue: string
   /** 已加载完整业务配置（用户资料与场馆场地都来自当前凭证账号）。 */
   ready: boolean
-  /** 正在查询业务数据并生成配置。 */
-  syncing: boolean
-  error: string
 }
 
 export type Applied = {
@@ -58,7 +53,6 @@ export type Applied = {
   scheduled_at?: string
   sent_at?: string
   returned_at?: string
-  confirmed_at?: string
   elapsed_ms?: number
 }
 
@@ -194,7 +188,7 @@ export type OrdersState = {
 
 export type OrderState = {
   busy: boolean
-  pending_count?: number
+  task_id?: string
   venue?: string
   scope?: string
   court?: string
@@ -215,7 +209,6 @@ export type LeakRecord = {
   end: string
   sent_at?: string
   returned_at?: string
-  confirmed_at?: string
   result: string
   msg?: string
   elapsed_ms?: number
@@ -238,7 +231,6 @@ export type OrdersOutcome = OrdersState & { kind?: string }
 export type SystemState = {
   needs_sync: boolean
   setup_error: string
-  config_error: string
   ready: boolean
   syncing: boolean
 }
@@ -249,8 +241,7 @@ export type DeviceState = {
   token_set: boolean
   issued_at: string
   issued_epoch?: number | null
-  refresh_epoch?: number | null
-  valid?: boolean
+  expires_epoch?: number | null
   last_refresh: TokenRefreshOutcome | null
   error?: string
 }
@@ -266,18 +257,6 @@ export type Snapshot = {
   device: DeviceState
   system: SystemState
 }
-
-export type SseEvent = {
-  _seq: number
-  _topic: string
-  data: unknown
-}
-
-/** SSE 订阅的 topic；与 Server 的 EventBus 发布点一一对应。 */
-export type Topic =
-  | 'jobs' | 'log' | 'refresh.result' | 'refresh.reset' | 'config.updated'
-  | 'device.updated' | 'system.updated' | 'order.result' | 'order.state'
-  | 'orders.updated' | 'leak.found'
 
 export type ConfigPatch = {
   venue?: string

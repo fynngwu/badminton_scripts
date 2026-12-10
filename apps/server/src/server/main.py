@@ -5,7 +5,6 @@ import argparse
 import asyncio
 import json
 import os
-import platform
 import subprocess
 import sys
 import time
@@ -35,57 +34,52 @@ def assemble(folder: Path, template: Path | None = None):
     auth = AuthManager(device, expected_user=lambda: config.user)
     http, vid = HttpClient(), VidPool()
     api = ReservationAPI(http, auth, vid, store)
-    scheduler, logs = Scheduler(store.results), LogBuffer()
+    scheduler, logs = Scheduler(), LogBuffer()
     initialized = asyncio.Event()
 
     async def sync_config(*, automatic: bool = False) -> Result:
-        config.sync_error = ""
         try:
             credential = await auth.get()
-            if automatic and store.venues:
-                return Result(ResultStatus.SUCCESS, "配置已就绪")
-            result = await config.sync(credential.user, api.list_venues, api.list_courts)
+            result = (Result(ResultStatus.SUCCESS, "配置已就绪") if automatic and store.venues
+                      else await config.sync(credential.user, api.list_venues, api.list_courts))
         except AuthError as exc:
             result = Result(ResultStatus.AUTH_FAILED, str(exc))
         except (OSError, ValueError, TypeError) as exc:
             result = Result(ResultStatus.REJECTED, str(exc))
+        config.sync_error = "" if result.ok else result.message
         if not result.ok:
-            config.sync_error = result.message
             log.warning("[配置] 同步失败：%s", result.message)
+        initialized.set()
         return result
 
-    async def apply_manual(token: str, issued_at: str) -> None:
-        if token:
-            credential = await auth.verify_manual(token, verify=api.verify_user, issued_at=issued_at)
-            if not issued_at:
-                config.update("", {}, manual=credential)
-            auth.update(credential)
-
-    async def reload_config() -> None:
+    async def load_config(*, startup: bool = False) -> None:
         token, issued_at = config.load(expected_user=config.user or auth.user)
+        if token:
+            try:
+                credential = await auth.verify_manual(token, verify=api.verify_user, issued_at=issued_at)
+                if not issued_at:
+                    config.update("", {}, manual=credential)
+                auth.update(credential)
+            except (AuthError, OSError, ValueError) as exc:
+                if not startup:
+                    raise
+                log.warning("[凭证] 无法载入手动 Token：%s", exc)
+        app.state.restore_plans()
         if device.url != config.device_url:
             await device.close()
             device.url = config.device_url
             await device.connect()
-        app.state.restore_plans()
-        await apply_manual(token, issued_at)
-
-    async def initialize() -> Result:
-        try:
-            return await sync_config(automatic=True)
-        finally:
-            initialized.set()
 
     def on_connected() -> None:
         if auth.user and store.venues:
             initialized.set()
         elif scheduler.get("config:sync") is None:
-            scheduler.add(Task("config:sync", "初始化业务配置", initialize, time.time(), priority=20))
+            async def initialize() -> Result:
+                return await sync_config(automatic=True)
+            scheduler.add(Task("config:sync", "初始化业务配置", initialize, time.time()))
 
     @asynccontextmanager
     async def lifespan(app):
-        token, issued_at = config.load()
-        device.url = config.device_url
         changed = app.state.changed
         loop = asyncio.get_running_loop()
         store.on_change = scheduler.on_change = device.on_change = changed
@@ -105,21 +99,9 @@ def assemble(folder: Path, template: Path | None = None):
         )
         try:
             await scheduler.start()
-            app.state.restore_plans()
-            if token:
-                async def manual():
-                    try:
-                        await apply_manual(token, issued_at)
-                    except (AuthError, OSError, ValueError) as exc:
-                        log.warning("[凭证] 无法载入手动 Token：%s", exc)
-                        return Result(ResultStatus.AUTH_FAILED, str(exc))
-                    return Result(ResultStatus.SUCCESS, "已加载手动 Token")
-                scheduler.add(Task("token:manual", "加载手动 Token", manual, time.time(), priority=20))
-                await scheduler.wait("token:manual")
-                token = ""
+            await load_config(startup=True)
             if not device.url:
                 initialized.set()
-            await device.connect()
             log.info("[系统] 服务已启动")
             yield
         finally:
@@ -135,7 +117,7 @@ def assemble(folder: Path, template: Path | None = None):
             logs.on_change = None
 
     app = create_app(config, store, auth, device, vid, api, scheduler, logs,
-                     lifespan=lifespan, sync_config=sync_config, reload_config=reload_config)
+                     lifespan=lifespan, sync_config=sync_config, reload_config=load_config)
     return app, initialized
 
 
@@ -148,7 +130,7 @@ def configure_collector(config: Config, template: Path | None) -> None:
     host, port = device_address(data)
     if host:
         return
-    if platform.system() == "Windows":
+    if sys.platform == "win32":
         address = listeners.LOOPBACK
     elif sys.stdin.isatty():
         try:

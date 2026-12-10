@@ -199,8 +199,7 @@ function LeakFound({ found }: { found?: LeakRecord }) {
       <span className="font-mono">{found.date} {found.start}-{found.end}</span>
       <span className="text-muted">发现 {found.found_at || '-'}</span>
       {found.sent_at && <span className="text-muted">下单 {found.sent_at}</span>}
-      {found.confirmed_at && <span className="text-muted">确认 {found.confirmed_at}</span>}
-      <Chip tone={found.result === 'ok' ? 'success' : found.result === 'pending' ? 'warning' : 'danger'}>
+      <Chip tone={found.result === 'ok' ? 'success' : found.result === 'unknown' ? 'warning' : 'danger'}>
         {found.result}
       </Chip>
       {found.msg && <span className="w-full text-muted">{found.msg}</span>}

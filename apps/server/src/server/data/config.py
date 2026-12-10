@@ -169,13 +169,9 @@ class Config:
             "token": manual.token, "issued_at": manual.issued_at,
             "issued_for": sha256(manual.token.encode()).hexdigest(),
         }
-        persisted = deepcopy(data)
-        redacted = deepcopy(data)
-        for key in MANUAL_FIELDS:
-            redacted.get("order", {}).pop(key, None)
-            if key in saved:
-                persisted.setdefault("order", {})[key] = saved[key]
-        text = tomli_w.dumps(persisted)
+        order = {key: value for key, value in data.get("order", {}).items() if key not in MANUAL_FIELDS}
+        secrets = {key: saved[key] for key in MANUAL_FIELDS if key in saved}
+        text = tomli_w.dumps({**data, "order": {**order, **secrets}})
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False) as file:
             temp = Path(file.name)
@@ -185,7 +181,7 @@ class Config:
                 os.replace(temp, self.path)
             finally:
                 temp.unlink(missing_ok=True)
-        self._apply(redacted, parsed)
+        self._apply({**data, "order": order}, parsed)
 
     def update(self, venue: str, changes: dict, *, manual: Credential | None = None) -> None:
         data = deepcopy(self._raw)

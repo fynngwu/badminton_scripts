@@ -13,7 +13,6 @@ import logging
 import socket
 import threading
 import webbrowser
-from contextlib import ExitStack
 
 import uvicorn
 from starlette.types import ASGIApp
@@ -25,11 +24,15 @@ log = logging.getLogger("uvicorn.error")
 
 def _listener(host: str, port: int) -> socket.socket:
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-    else:
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind((host, port))
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((host, port))
+    except OSError:
+        listener.close()
+        raise
     return listener
 
 
@@ -114,8 +117,7 @@ def run(app: ASGIApp, host: str = LOOPBACK, port: int = 8000,
     # 使用 socket 的实际地址，不信任任何转发头。
     config = uvicorn.Config(app, host=host, port=port, proxy_headers=False)
     server = _BrowserServer(config, initialized) if open_browser else uvicorn.Server(config)
-    with ExitStack() as stack:
-        listener = stack.enter_context(_listener(host, port))
+    with _listener(host, port) as listener:
         log.info("Server UI: http://%s:%d/", host, port)
         if host != LOOPBACK:
             log.warning("Server 监听在 %s：除本机浏览器外，能访问该地址的设备也能操作页面", host)

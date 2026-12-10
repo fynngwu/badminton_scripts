@@ -20,10 +20,6 @@ class ReservationTarget:
     start: str
     end: str
 
-    @property
-    def selected(self) -> bool:
-        return bool(self.court_id)
-
 
 @dataclass(frozen=True)
 class BookingRules:
@@ -132,23 +128,13 @@ class Order:
     venue_name: str = ""
     court_name: str = ""
 
-    def matches(self, target: ReservationTarget, date: str, court_name: str = "") -> bool:
+    def matches(self, target: ReservationTarget, date: str, court_name: str) -> bool:
         if self.date != date or self.target.venue_id != target.venue_id:
             return False
         if (self.target.start, self.target.end) != (target.start, target.end):
             return False
-        if self.target.court_id and target.court_id:
-            return self.target.court_id == target.court_id
-        return bool(court_name) and self.court_name == court_name
-
-
-@dataclass
-class PendingOrder:
-    target: ReservationTarget
-    date: str
-    court_name: str
-    cancel_id: str = ""
-    first_empty_at: float | None = None
+        return (self.target.court_id == target.court_id if self.target.court_id and target.court_id
+                else self.court_name == court_name)
 
 
 @dataclass(frozen=True)
@@ -201,7 +187,6 @@ class Result:
     data: Any = None
     sent_at: float | None = None
     returned_at: float | None = None
-    order_id: str = ""
 
     @property
     def ok(self) -> bool:
