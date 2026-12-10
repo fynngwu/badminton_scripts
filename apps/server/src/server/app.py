@@ -368,7 +368,7 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
                    "date": day, "start": data.start, "end": data.end, "scope": "manual"}
 
         async def action():
-            result = await api.reserve(target, venue=venue, date=day, owner=task_id,
+            result = await api.reserve(target, venue=venue, date=day,
                                        stop=scheduler.stop_event(task_id))
             kind = "ok" if result.ok else "uncertain" if result.status == ResultStatus.UNKNOWN else "err"
             log.log(logging.INFO if result.ok else logging.WARNING, "%s %s %s %s–%s：%s",

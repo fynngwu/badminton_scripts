@@ -95,11 +95,11 @@ class VidPool:
         return True
 
     async def acquire(self, stop: asyncio.Event | None) -> str:
-        """取一个有效 VID；任务停止时抛 VidUnavailable，签发失败时同样抛错。
+        """预约唯一取凭证入口：等待池中凭证，或现解一个。
 
-            有所有者（预约入口已 start）时先等池中出现凭证；等待超过上限或没有
-            所有者时现解一个。错误以异常交给调用方，任务立即结束并交还调度权，
-            不会因为补充失败把整个调度器永久卡在等待上。
+            有所有者（自动模式预热或预约入口登记）时最多等待 1.5 秒领取池中的
+            凭证，否则直接现解。任务停止或签发失败时抛 VidUnavailable，调用方
+            立即结束本次预约并交还调度权。
         """
         deadline = time.monotonic() + VID_WAIT_SECONDS
         while stop is None or not stop.is_set():

@@ -220,7 +220,7 @@ class ReservationAPI:
                 "tmpStartTime": start, "userNum": "1"}
 
     async def reserve(
-        self, target: ReservationTarget, *, venue: Venue, date: str, owner: str,
+        self, target: ReservationTarget, *, venue: Venue, date: str,
         stop: asyncio.Event, prepared: dict | None = None,
     ) -> Result:
         court = venue.court_by_id(target.court_id)
@@ -228,42 +228,41 @@ class ReservationAPI:
             return Result(ResultStatus.REJECTED, "预约目标场地不存在")
         if any(order.matches(target, date, court.name) for order in self.store.orders):
             return Result(ResultStatus.REJECTED, "相同目标已预约")
-        prepared = prepared or self.prepare_order(target, venue, court, date)
-        proof = None
 
-        async def prepare(user: UserInfo) -> dict:
-            nonlocal proof
-            proof = await self.vid.acquire(stop)
-            order_date = f'{date} {datetime.now().strftime("%H:%M")}:00'
-            return {**prepared, "customerId": user.customer_id, "customerName": user.name,
-                    "customerTel": user.tel, "id": proof, "orderDate": order_date, "tmpOrderDate": order_date}
-
-        async def submit() -> Result:
-            result = await self.request("saveOrder", method="POST", write=True, prepare=prepare, stop=stop)
-            if proof:
-                result.message = result.message.replace(proof, "[已隐藏]")
-            return result
-
-        # 先注册所有者：冷却等待期间池就可以错峰补充凭证。
+        owner = f"reserve:{venue.id}:{target.court_id}:{target.start}:{date}"
         self.vid.start(owner)
         try:
             wait = self.store.last_reservation_at + RESERVATION_COOLDOWN - time.monotonic()
             if wait > 0:
                 log.info("预约冷却，等待 %.2fs", wait)
                 await asyncio.sleep(wait)
+            # 唯一的凭证获取入口：冷却期间池已开始补充，这里领取或现解。
             try:
-                result = await submit()
-                # 只有明确未送达（DNS / 建连失败，平台不可能收到）才等待后重试一次；
-                # UNKNOWN 表示平台可能已受理，重试会产生第二笔订单，交给调用方核对。
-                if result.status == ResultStatus.NETWORK_ERROR and not stop.is_set():
-                    log.warning("%s 预约未送达，等待 1s 后重试一次：%s", venue.label, result.message)
-                    await asyncio.sleep(1)
-                    if not stop.is_set():
-                        result = await submit()
+                proof = await self.vid.acquire(stop)
             except VidUnavailable as exc:
-                # 没有可用凭证：请求从未发出，立即结束本次预约并交还调度权。
                 log.warning("%s 无法提交预约：%s", venue.label, exc)
                 return Result(ResultStatus.REJECTED, str(exc))
+            prepared = prepared or self.prepare_order(target, venue, court, date)
+
+            async def prepare(user: UserInfo) -> dict:
+                order_date = f'{date} {datetime.now().strftime("%H:%M")}:00'
+                return {**prepared, "customerId": user.customer_id, "customerName": user.name,
+                        "customerTel": user.tel, "id": proof, "orderDate": order_date,
+                        "tmpOrderDate": order_date}
+
+            async def submit() -> Result:
+                result = await self.request("saveOrder", method="POST", write=True,
+                                            prepare=prepare, stop=stop)
+                return replace(result, message=result.message.replace(proof, "[已隐藏]"))
+
+            result = await submit()
+            # 只有明确未送达（DNS / 建连失败）才等待后重试一次：平台没有收到首个
+            # 请求，复用同一个 VID 仍然有效。UNKNOWN 表示平台可能已受理，交给调用方核对。
+            if result.status == ResultStatus.NETWORK_ERROR and not stop.is_set():
+                log.warning("%s 预约未送达，等待 1s 后重试一次：%s", venue.label, result.message)
+                await asyncio.sleep(1)
+                if not stop.is_set():
+                    result = await submit()
         finally:
             self.vid.stop(owner)
         if not result.ok:

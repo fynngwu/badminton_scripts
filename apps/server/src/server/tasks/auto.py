@@ -60,7 +60,7 @@ def create_auto_task(venue: Venue, config: AutoConfig, date: str,
             details["order"]["phase"] = "sending"
             details.update(phase="ordering", msg=f"{court.name} 正在下单")
             scheduler.changed()
-            result = await api.reserve(target, venue=venue, date=date, owner=task_id, stop=stop,
+            result = await api.reserve(target, venue=venue, date=date, stop=stop,
                                        prepared=prepared)
             details.update(phase="done", msg=result.message, applied=result)
             log.log(logging.INFO if result.ok else logging.WARNING, "%s 自动预约 计划 %s 实际 %s：%s",

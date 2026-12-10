@@ -25,12 +25,12 @@ def target_dates(venue: Venue, config: WatchConfig, store: Store) -> list[str]:
 
 
 async def settle_unknown(venue: Venue, api: ReservationAPI, store: Store,
+                         target: ReservationTarget, date: str, court_name: str,
                          stop: asyncio.Event) -> bool | None:
-    """结果未知后立即核对一次订单。
+    """结果未知后立即核对一次订单，只看本次预约的目标是否已创建。
 
-        返回 True 表示目标日期已有预约（应结束检漏），False 表示确认没有预约
-        （可以继续），None 表示订单查询失败（无法判断，交给下一轮先重查订单）。
-        查询失败时清掉已加载标记，下一轮开始前会先重新查询订单。
+        返回 True 表示该目标已有订单（应结束检漏），False 表示确认没有
+        （可以继续），None 表示订单查询失败（无法判断，下一轮先重新查询）。
     """
     result = await api.refresh_orders(quiet=True, stop=stop)
     if not result.ok:
@@ -38,10 +38,10 @@ async def settle_unknown(venue: Venue, api: ReservationAPI, store: Store,
         log.warning("%s 结果未知且订单查询失败，下一轮先重新查询订单：%s",
                     venue.label, result.message)
         return None
-    booked = store.booked_dates(venue.id)
+    created = any(order.matches(target, date, court_name) for order in store.orders)
     log.info("%s 结果未知，订单核对完成：%s", venue.label,
-             "已有预约，结束检漏" if booked else "暂无预约，继续下一轮")
-    return bool(booked)
+             "目标已预约，结束检漏" if created else "目标未预约，继续检漏")
+    return created
 
 
 def create_watch_task(venue: Venue, config: WatchConfig, api: ReservationAPI,
@@ -112,8 +112,8 @@ def create_watch_task(venue: Venue, config: WatchConfig, api: ReservationAPI,
                                    order={**record, "scope": "leak", "phase": "sending"})
                     log.info("%s %s，进入预约", current.label, details["msg"])
                     scheduler.changed()
-                    result = await api.reserve(ReservationTarget(current.id, court.id, start, end),
-                                               venue=current, date=date, owner=task_id, stop=stop)
+                    target = ReservationTarget(current.id, court.id, start, end)
+                    result = await api.reserve(target, venue=current, date=date, stop=stop)
                     details.update(found={**record, "outcome": result}, msg=result.message)
                     log.log(logging.INFO if result.ok else logging.WARNING,
                             "%s 检漏 %s %s %s–%s：%s", current.label, date, court.name, start, end, result.message)
@@ -121,12 +121,16 @@ def create_watch_task(venue: Venue, config: WatchConfig, api: ReservationAPI,
                         task.interval = None
                         return result
                     if result.status == ResultStatus.UNKNOWN:
-                        # 平台可能已受理：立即核对订单。已预约则结束检漏；确认没有
-                        # 则继续本轮；核对失败无法判断，结束本轮并保留轮询，下一轮
-                        # 开始前会先重新查询订单。
-                        settled = await settle_unknown(current, api, store, stop)
+                        # 平台可能已受理：立即核对本次预约的目标。已创建则结束检漏并
+                        # 把结果记为成功；确认没有则继续本轮；核对失败无法判断，结束
+                        # 本轮并保留轮询，下一轮开始前会先重新查询订单。
+                        settled = await settle_unknown(current, api, store, target,
+                                                       date, court.name, stop)
                         if settled:
                             task.interval = None
+                            result.status = ResultStatus.SUCCESS
+                            result.message = "预约已确认创建"
+                            details.update(found={**record, "outcome": result}, msg=result.message)
                             return result
                         if settled is None:
                             return Result(ResultStatus.UNKNOWN,
