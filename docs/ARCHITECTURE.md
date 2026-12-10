@@ -288,7 +288,7 @@ class Task(ABC):
 
 | 任务 | 任务 ID | 优先级 | 行为 |
 |---|---|---:|---|
-| `AutoTask` | `auto:<venue>` | 0 / 50 | 触发时刻前 `CRITICAL_LEAD`（120s）起为 50；其余时间为 0 |
+| `AutoTask` | `auto:<venue>` | 0 / 50 | 触发时刻前 `CRITICAL_LEAD`（900s）起为 50；其余时间为 0 |
 | `ActionTask` | `reserve:*`、`refresh:*`、`orders:*`、`cancel:*`、`token:*`、`vid:*` | 100 | 所有一次性用户操作固定 100；完成后注销 |
 | `WatchTask` | `watch:<venue>` | 0 / 10 | 到达下一轮查询时刻为 10，等待下一轮期间为 0；仅羽毛球 |
 
@@ -327,7 +327,7 @@ async def schedule(self):
 ```python
 def update_priority(self):
     if self.completed or self.stop_requested:  self.priority = 0
-    elif now() >= critical_start:              self.priority = 50    # trigger - 120s
+    elif now() >= critical_start:              self.priority = 50    # trigger - 900s
     else:                                      self.priority = 0
 
 async def _run(self):
@@ -344,6 +344,7 @@ async def _run(self):
 - `due_at` 由 `trigger_at` 换算：只读探测为触发前 45s，VID 池为触发前 30s，下单为触发前 0.2s。
 - **生命周期**：只读探测用一次目标日期的场地刷新验证 Token，鉴权失效在这里由统一入口恢复；探测失败只记录警告并继续计划。停止、错过触发时刻与正常完成分别使用 `stopped`、`missed`、`success` / `failed`。
 - **一次执行一个阶段**：每次 `_run()` 推进已经到期的阶段后返回 Scheduler。临界阶段内没有到期 Operation 时 `_run()` 立即返回，但优先级保持 50，因此检漏查询（10）在这一窗口内自然排在它之后。
+- **临界窗口 900s**：提前 15 分钟取得优先级 50，使检漏任务充分让渡；到 45s 探测时旧 Token 通常已过期，由探测触发现有鉴权恢复。
 - **不补单**：到了触发时刻才获得执行机会时本次取消；已经开始的下单即使遇到冷却等待也发送完成。
 
 ### 6.5 WatchTask（检漏模式）

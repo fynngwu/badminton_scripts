@@ -15,8 +15,9 @@ from server.utils.timefmt import format_stamp
 
 log = logging.getLogger("court")
 
-# 临界阶段：触发时刻前两分钟取得 50 优先级，排在检漏查询之前。
-CRITICAL_LEAD = 120.0
+# 临界阶段：触发时刻前十五分钟取得 50 优先级，排在检漏查询之前；
+# 窗口较长时检漏充分让渡，45s 探测时旧 Token 通常已过期，触发鉴权恢复。
+CRITICAL_LEAD = 900.0
 CRITICAL_PRIORITY = 50
 # VID 池在触发时刻前启动的提前量。
 VID_LEAD = 30
