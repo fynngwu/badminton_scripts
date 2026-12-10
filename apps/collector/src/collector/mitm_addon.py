@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import logging
-import time
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -135,7 +135,7 @@ def response(flow) -> None:
 
 
 def _stamp() -> str:
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.now().astimezone().isoformat(sep=" ", timespec="seconds")
 
 
 def _success_data(flow) -> dict | None:

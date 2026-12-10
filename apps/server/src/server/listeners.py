@@ -34,6 +34,10 @@ def _listener(host: str, port: int) -> socket.socket:
 
 
 class _BrowserServer(uvicorn.Server):
+    def __init__(self, config, initialized: asyncio.Event | None):
+        super().__init__(config)
+        self.initialized = initialized
+
     async def startup(self, sockets=None):
         await super().startup(sockets=sockets)
         if self.started and not self.should_exit:
@@ -45,12 +49,9 @@ class _BrowserServer(uvicorn.Server):
                 self._open_when_initialized(url))
 
     async def _open_when_initialized(self, url):
-        from server.engine import engine
-
-        if engine.link.config.configured:
+        if self.initialized is not None:
             try:
-                await asyncio.wait_for(
-                    engine.initialization_finished.wait(), timeout=25)
+                await asyncio.wait_for(self.initialized.wait(), timeout=25)
             except TimeoutError:
                 log.warning("初始化等待超时，打开页面供手动处理")
 
@@ -109,11 +110,10 @@ def _open_browser(url):
 
 
 def run(app: ASGIApp, host: str = LOOPBACK, port: int = 8000,
-        open_browser: bool = False) -> None:
+        open_browser: bool = False, initialized: asyncio.Event | None = None) -> None:
     # 使用 socket 的实际地址，不信任任何转发头。
-    server_type = _BrowserServer if open_browser else uvicorn.Server
-    server = server_type(uvicorn.Config(
-        app, host=host, port=port, proxy_headers=False))
+    config = uvicorn.Config(app, host=host, port=port, proxy_headers=False)
+    server = _BrowserServer(config, initialized) if open_browser else uvicorn.Server(config)
     with ExitStack() as stack:
         listener = stack.enter_context(_listener(host, port))
         log.info("Server UI: http://%s:%d/", host, port)

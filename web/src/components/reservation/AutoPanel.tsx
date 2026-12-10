@@ -16,7 +16,7 @@ const OFFSETS = [0, 1, 2]
 /**
  * 自动预约：未启动时编辑下一次启动的配置，运行期间只展示冻结的 AutoPlan。
  *
- * 启动时先保存本次配置，后端据此生成 AutoPlan 并注册 AutoTask；运行期间隐藏全部
+ * 启动时先保存本次配置，后端据此冻结预约计划。运行期间隐藏全部
  * 可编辑项，避免热更新后的配置或浏览日期改变正在执行任务的显示。
  */
 export function AutoPanel({ venue, notify }: {

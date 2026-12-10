@@ -1,151 +1,152 @@
-"""AutoTask：时间驱动的全自动预约，目标为计划快照中唯一指定的场地。"""
-
+"""自动模式在临界阶段取得执行权，按冻结计划依次准备和下单。"""
 from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime, timedelta
+from collections.abc import Callable, Mapping
+from uuid import uuid4
 
-from server.operations import SKIPPED, Operations
-from server.structures.job import AutoPlan
-from server.structures.state import Runtime
-from server.tasks.task import FINISH_FAILED, FINISH_MISSED, FINISH_STOPPED, FINISH_SUCCESS, FINISH_UNCONFIRMED, Task
-from server.utils.timefmt import format_stamp
+from server.core.api import ReservationAPI
+from server.core.scheduler import Scheduler, Task
+from server.core.vid import VidPool
+from server.data.models import AutoConfig, AutoPlan, Court, Result, ResultStatus, Venue
+from server.utils.time import format_stamp, local_time, next_midnight, wait_until
 
 log = logging.getLogger("court")
-
-# 临界阶段：触发时刻前两分钟取得 50 优先级，排在检漏查询之前。
-CRITICAL_LEAD = 120.0
-CRITICAL_PRIORITY = 50
-# VID 池在触发时刻前启动的提前量。
+CRITICAL_LEAD = 15 * 60
+AUTH_LEAD = 45
 VID_LEAD = 30
-# 下单准备与发送之间的余量；限流不足时等待后发送。
-ORDER_LEAD = 0.2
-# 只读鉴权探测提前量：预留时间给 VID 池准备。
-TOKEN_LEAD = 45
-
-AUTO_PHASE = {
-    "init": "初始化", "critical": "临界阶段", "waiting": "等待下单",
-    "ordering": "下单中", "done": "已结束", "stopped": "已停止", "idle": "待启动",
-}
+# 保留原来用于准备下单的 200ms 余量，容纳唤醒和开始发送的延迟。
+SEND_WINDOW = 0.2
 
 
-def parse_hms(text: str) -> datetime:
-    parsed = datetime.strptime(
-        text, "%H:%M:%S.%f" if "." in text else "%H:%M:%S")
-    return datetime.now().replace(
-        hour=parsed.hour, minute=parsed.minute,
-        second=parsed.second, microsecond=parsed.microsecond)
-
-
-def at_trigger(trigger: datetime, seconds: float = 0) -> float:
-    """把触发时刻前 seconds 秒换算成 Unix 时间戳。"""
-    return (trigger - timedelta(seconds=seconds)).timestamp()
-
-
-class AutoTask(Task):
-    """全自动任务：优先级只由时间决定，每次执行推进本次计划已到期的阶段。"""
-
-    def __init__(self, runtime: Runtime, ops: Operations, plan: AutoPlan):
-        venue = plan.venue
-        super().__init__(f"auto:{venue}", f"{runtime.venue_label(venue)} 全自动", ops)
-        self.runtime = runtime
-        self.venue = venue
-        self.plan = plan
-        self.state = runtime.job_states[venue].auto
-        self.trigger_dt = parse_hms(plan.trigger_at)
-        self.trigger_at = at_trigger(self.trigger_dt)
-        self._vid_started = False
-        self._token_checked = False
-
-    @property
-    def critical_start(self) -> datetime:
-        return self.trigger_dt - timedelta(seconds=CRITICAL_LEAD)
-
-    @property
-    def critical_text(self) -> str:
-        return self.critical_start.strftime("%H:%M:%S")
-
-    def update_priority(self) -> None:
-        if self.completed or self.stop_requested:
-            self.priority = 0
-        elif datetime.now() >= self.critical_start:
-            self.priority = CRITICAL_PRIORITY
+def auto_conflict(scheduler: Scheduler, *, start: float, end: float,
+                  exclude: str = "") -> Task | None:
+    for task in scheduler.tasks.values():
+        if task.id == exclude or scheduler.stop_event(task.id).is_set():
+            continue
+        if task.id.startswith("auto:"):
+            until = task.details["plan"].trigger_time
+        elif task.id.startswith("auto_cancel:"):
+            until = task.run_at
         else:
-            self.priority = 0
+            continue
+        if start <= until and task.run_at <= end:
+            return task
+    return None
 
-    async def _run(self) -> None:
-        tag = self.runtime.venue_label(self.venue)
-        if self.stop_requested:
-            self._stop()
-            return
-        if datetime.now() >= self.trigger_dt:
-            # 到达触发时刻才获得执行机会：本次取消，不补单。
-            self.state.phase = "done"
-            self.state.msg = "自动模式: 错过触发时刻，本次取消"
-            log.warning("%s %s（迟到 %.0fms）", tag, self.state.msg,
-                        (datetime.now() - self.trigger_dt).total_seconds() * 1000)
-            self.finish(reason=FINISH_MISSED)
-            return
-        if not self._token_checked and time.time() >= at_trigger(self.trigger_dt, TOKEN_LEAD):
-            self._token_checked = True
-            await self.ops.refresh_orders(time.time(), quiet=True)
-        self.state.phase = "waiting"
-        vid = await self.ops.start_vid_pool(
-            at_trigger(self.trigger_dt, VID_LEAD))
-        if vid is not SKIPPED and vid.get("started"):
-            self._vid_started = True
-            log.info("%s 自动模式: VID 池已启动", tag)
-        if time.time() < self.trigger_at - ORDER_LEAD:
-            # 尚未到达下单时刻：本次执行到此结束，临界阶段由优先级保证优先调度。
-            self.state.phase = "critical"
-            self.state.msg = (f"临界阶段：{self.critical_text} 起优先调度，"
-                              f"等待 {self.plan.trigger_at} 下单")
-            return
-        await self._order()
 
-    async def cleanup(self) -> None:
-        if self._vid_started:
-            await self.ops.stop_vid_pool(time.time())
-            self._vid_started = False
-            log.info("%s 自动模式结束: VID 池已关闭",
-                     self.runtime.venue_label(self.venue))
+def create_auto_task(venue: Venue, config: AutoConfig, date: str,
+                     api: ReservationAPI, vid: VidPool, scheduler: Scheduler) -> Task:
+    target = config.target
+    court = venue.court_by_id(target.court_id) if target.selected else None
+    if court is None:
+        raise ValueError(f"{venue.label} 请选择一个目标场地后再启动")
+    trigger = local_time(config.trigger_at).timestamp()
+    if time.time() >= trigger:
+        raise ValueError(f"{venue.label} 已错过触发时刻，本次取消")
+    run_at = trigger - CRITICAL_LEAD
+    conflict = auto_conflict(scheduler, start=run_at, end=trigger)
+    if conflict is not None:
+        raise ValueError(f"{venue.label} 自动模式的临界阶段与「{conflict.name}」时间冲突")
+    plan = AutoPlan(venue.category, venue.name, target, date, config.trigger_at,
+                    court.no, court.name, trigger)
+    details = {"phase": "init", "msg": f"等待 {format_stamp(run_at)} 进入临界阶段",
+               "plan": plan}
 
-    def _stop(self, msg: str = "自动模式已停止", result=None) -> None:
-        self.state.phase = "stopped"
-        self.state.msg = msg
-        self.finish(result, reason=FINISH_STOPPED)
+    async def action() -> Result:
+        return await run_auto(plan, venue, court, api, vid, scheduler, details)
 
-    async def _order(self) -> None:
-        plan = self.plan
-        tag = self.runtime.venue_label(self.venue)
-        self.state.phase = "ordering"
-        self.state.msg = f"{plan.court_name} 正在下单"
-        log.info("%s 自动模式: 等待触发时刻（目标 %s %s-%s）", tag,
-                 plan.court_name, plan.target.start, plan.target.end)
-        result = await self.ops.reserve(
-            self.trigger_at - ORDER_LEAD, plan.target, venue=self.venue,
-            date=plan.date, trigger_at=self.trigger_dt, scope="auto")
-        self.state.applied.append({
-            "court": plan.court_no, "name": plan.court_name, "msg": result.get("msg", ""),
-            "result": result.get("kind", "error"),
-            "scheduled_at": format_stamp(self.trigger_dt),
-            "sent_at": result.get("sent_at") or "",
-            "returned_at": result.get("returned_at") or "",
-            "elapsed_ms": int(result.get("elapsed_ms") or 0),
-            "link_id": result.get("link_id", ""), "order_id": result.get("order_id", ""),
-            "confirmed_at": result.get("settled_at", ""),
-        })
-        status = ("成功" if result.get("ok") else
-                  "待确认" if result.get("kind") == "uncertain" else "失败")
-        log.log(logging.INFO if result.get("ok") else logging.WARNING,
-                "%s 自动模式: 计划触发 %s | 实际下单 %s | 返回 %s | %s",
-                 tag, format_stamp(self.trigger_dt), result.get("sent_at") or "未下单",
-                 result.get("returned_at") or "",
-                 f"{plan.court_name} 下单"
-                 f"{status}: {result.get('msg', '')}")
-        self.state.phase = "done"
-        self.state.msg = f"结束：{result.get('msg', '')}（目标 {plan.court_name}）"
-        self.finish(result, reason=FINISH_SUCCESS if result.get("ok") else
-                    FINISH_UNCONFIRMED if result.get("kind") == "uncertain"
-                    else FINISH_FAILED)
+    return Task(f"auto:{venue.category}", f"{venue.label} 全自动", action, run_at, 50,
+                details=details, keep_details=True)
+
+
+async def run_auto(plan: AutoPlan, venue: Venue, court: Court, api: ReservationAPI,
+                   vid: VidPool, scheduler: Scheduler, details: dict) -> Result:
+    task_id = f"auto:{plan.venue}"
+    stop = scheduler.stop_event(task_id)
+    trigger = plan.trigger_time
+    owns_vid = False
+
+    def update(phase: str, msg: str) -> None:
+        details.update(phase=phase, msg=msg)
+        scheduler.changed()
+
+    def stopped() -> Result:
+        update("stopped", "自动模式已停止")
+        return Result(ResultStatus.REJECTED, details["msg"])
+
+    def missed() -> Result:
+        msg = "错过触发时刻，本次取消"
+        update("done", msg)
+        log.warning("%s 自动模式: %s（计划 %s）", venue.label, msg, format_stamp(trigger))
+        return Result(ResultStatus.REJECTED, msg)
+
+    try:
+        if time.time() >= trigger:
+            return missed()
+        update("critical", f"临界阶段：等待 {plan.trigger_at} 下单")
+        log.info("%s 自动模式进入临界阶段，计划 %s 预约 %s %s–%s", venue.label,
+                 format_stamp(trigger), plan.court_name, plan.target.start, plan.target.end)
+        if not await wait_until(trigger - AUTH_LEAD, stop):
+            return stopped()
+        if time.time() >= trigger:
+            return missed()
+        probe = await api.probe(venue, court, plan.date, stop=stop)
+        log.log(logging.INFO if probe.ok else logging.WARNING,
+                "%s 自动模式鉴权探测%s：%s", venue.label,
+                "成功" if probe.ok else "失败", probe.message or "已收到只读接口响应")
+        if not await wait_until(trigger - VID_LEAD, stop):
+            return stopped()
+        if time.time() >= trigger:
+            return missed()
+        details["order"] = {"venue": plan.venue, "scope": "auto", "court": plan.court_no,
+                            "name": plan.court_name, "date": plan.date,
+                            "start": plan.target.start, "end": plan.target.end,
+                            "phase": "preparing"}
+        update("waiting", f"等待 {plan.trigger_at} 下单")
+        owns_vid = True
+        await vid.start(task_id)
+        if not await wait_until(trigger, stop):
+            return stopped()
+        if time.time() > trigger + SEND_WINDOW:
+            return missed()
+
+        details["order"]["phase"] = "sending"
+        update("ordering", f"{plan.court_name} 正在下单")
+        result = await api.reserve(plan.target, venue=venue, date=plan.date, stop=stop,
+                                   link_id=f"{task_id}:{uuid4().hex}",
+                                   send_before=trigger + SEND_WINDOW)
+        if stop.is_set() and result.sent_at is None:
+            return stopped()
+        details["applied"] = result
+        update("done", f"结束：{result.message}（目标 {plan.court_name}）")
+        log.log(logging.INFO if result.ok else logging.WARNING,
+                "%s 自动模式: 计划 %s | 实际下单 %s | 返回 %s | %s",
+                venue.label, format_stamp(trigger),
+                format_stamp(result.sent_at) if result.sent_at is not None else "未下单",
+                format_stamp(result.returned_at) if result.returned_at is not None else "",
+                result.message)
+        return result
+    finally:
+        details.pop("order", None)
+        if owns_vid:
+            await vid.stop(task_id)
+        if details["phase"] not in ("done", "stopped"):
+            update("done", "自动模式异常结束，请查看日志")
+
+
+async def daily_restart(scheduler: Scheduler, venues: Mapping[str, Venue],
+                        get_auto_config: Callable[[str], AutoConfig],
+                        start_auto: Callable[[Venue], Result],
+                        on_day_change: Callable[[], None]) -> None:
+    while True:
+        await wait_until(next_midnight())
+        on_day_change()
+        for key, venue in venues.items():
+            if not get_auto_config(key).daily_restart or scheduler.get(f"auto:{key}"):
+                continue
+            result = start_auto(venue)
+            log.log(logging.INFO if result.ok else logging.WARNING,
+                    "%s 跨天自动启动%s：%s", venue.label,
+                    "成功" if result.ok else "失败", result.message)

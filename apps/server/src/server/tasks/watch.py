@@ -1,135 +1,193 @@
-"""WatchTask：按检漏配置周期性查询，一轮是订单核对 + 逐目标日期并发查询选中场地。
-
-    配置在任务启动时冻结：用户修改规则需先停止检漏、保存配置再重新启动。
-    scanning 表示本轮查询是否进行中，round 是本轮的实际进度；两者都在 state 上，
-    由 Engine 随 jobs 快照发布。
-"""
+"""检漏业务执行一轮，下一轮时间由调度器安排。"""
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta
+from uuid import uuid4
 
-from server.operations import SKIPPED, Operations
-from server.structures.common import ReservationTarget
-from server.structures.config import WatchConfig
-from server.structures.job import LeakRound
-from server.structures.state import Runtime
-from server.tasks.task import FINISH_SUCCESS, Task
+from server.core.api import ReservationAPI
+from server.core.scheduler import Scheduler, Task
+from server.data.models import Court, ReservationTarget, Result, ResultStatus, Venue, WatchConfig
+from server.data.store import Store
+from server.utils.time import format_stamp
 
 log = logging.getLogger("court")
 
-QUERY_PRIORITY = 10
+
+def target_dates(venue: Venue, config: WatchConfig, store: Store) -> list[str]:
+    now = datetime.now()
+    booked = store.booked_dates(venue.id)
+    offsets = (1, 2) if now.hour >= 20 else (0, 1)
+    return [day.isoformat() for offset in offsets
+            if (day := now.date() + timedelta(days=offset)).weekday() in config.weekdays
+            and day.isoformat() not in booked]
 
 
-class WatchTask(Task):
-    """检漏任务：只在检漏模式下注册，每轮到期时参与调度。"""
+def target_slots(venue: Venue, config: WatchConfig, date: str) -> list[tuple[str, str]]:
+    now = datetime.now()
+    return [(start, end) for start, end in config.slots(venue)
+            if datetime.fromisoformat(f"{date}T{start}") > now]
 
-    def __init__(self, runtime: Runtime, ops: Operations, venue: str,
-                 config: WatchConfig):
-        super().__init__(f"watch:{venue}", f"{runtime.venue_label(venue)} 检漏模式", ops)
-        self.runtime = runtime
-        self.venue = venue
-        self.config = config
-        self.state = runtime.state(venue).leak
-        self.next_scan_at = time.time()
-        self._failed_rounds = 0
 
-    def update_priority(self) -> None:
-        self.priority = (QUERY_PRIORITY if not self.completed and not self.stop_requested
-                         and time.time() >= self.next_scan_at else 0)
+def create_watch_task(venue: Venue, config: WatchConfig, api: ReservationAPI,
+                      store: Store, scheduler: Scheduler) -> Task:
+    if not venue.courts:
+        raise ValueError(f"请先配置 {venue.name} 的场地")
+    if not config.slots(venue):
+        raise ValueError(f"{venue.label} 没有满足检漏配置的合法时段")
 
-    def plan_next_scan(self) -> None:
-        self.next_scan_at = time.time() + self.config.interval
-        self.state.next_scan_at = self.next_scan_at
+    task_id = f"watch:{venue.category}"
+    failed_rounds = 0
+    details = {"config": config, "msg": "等待检查", "scanning": False, "found": None,
+               "date": "", "total": 0, "done": 0, "ok": 0, "failed": 0}
 
-    def target_dates(self) -> list[str]:
-        now = datetime.now()
-        booked = self.ops.booked_dates_in(self.venue)
-        offsets = (1, 2) if now.hour >= 20 else (0, 1)
-        return [
-            date.isoformat()
-            for i in offsets
-            if (date := now.date() + timedelta(days=i)).weekday() in self.config.weekdays
-            and date.isoformat() not in booked
-        ]
-
-    def target_slots(self, date: str) -> list[tuple[str, str]]:
-        """该日期尚未开始的候选时段；规则与场馆当前 BookingRules 一致。"""
-        gym = self.runtime.venue(self.venue)
-        now = datetime.now()
-        return [(start, end) for start, end in self.config.slots(gym)
-                if datetime.fromisoformat(f"{date}T{start}") > now]
-
-    def _record_round(self, error: str = "") -> None:
+    def record_round(error: str = "") -> None:
+        nonlocal failed_rounds
         if error:
-            self._failed_rounds += 1
-            if self._failed_rounds == 3:
-                log.warning("%s 检漏连续3轮异常：%s", self.runtime.venue_label(self.venue), error)
+            failed_rounds += 1
+            if failed_rounds == 3:
+                log.warning("%s 检漏连续3轮异常：%s", venue.label, error)
         else:
-            if self._failed_rounds >= 3:
-                log.info("%s 检漏已恢复正常", self.runtime.venue_label(self.venue))
-            self._failed_rounds = 0
+            if failed_rounds >= 3:
+                log.info("%s 检漏已恢复正常", venue.label)
+            failed_rounds = 0
 
-    async def _run(self) -> None:
-        self.state.round = LeakRound()
-        self.state.scanning = True
-        try:
-            orders = await self.ops.refresh_orders(time.time(), quiet=True)
-            if orders is SKIPPED or not orders.get("ok"):
-                self.state.msg = "订单核对失败：" + (
-                    "操作已跳过" if orders is SKIPPED else str(orders.get("msg")))
-                if orders is not SKIPPED:
-                    self._record_round(self.state.msg)
-                return
-            failed = 0
-            gym = self.runtime.venue(self.venue)
-            courts = tuple(gym.courts[no] for no in self.config.courts if no in gym.courts)
-            for date in self.target_dates():
-                slots = self.target_slots(date)
-                if not slots:
-                    continue
-                self.state.round = LeakRound(date=date)
-                result = await self.ops.scan_courts(
-                    time.time(), self.venue, date, courts, slots, self.state.round)
-                if result is SKIPPED:
-                    self.state.msg = "本轮查询已跳过"
-                    return
-                failed += self.state.round.failed
-                if result["found"] is not None:
-                    self._record_round()
-                    self.state.scanning = False
-                    await self._reserve(result["target"], result["found"])
-                    return
-            self.state.msg = (f"本轮有 {failed} 个场地查询失败" if failed
-                              else "本轮未发现可约场地")
-            self._record_round(self.state.msg if failed else "")
-        finally:
-            self.state.scanning = False
-            if not self.completed:
-                self.plan_next_scan()
+    async def action() -> Result:
+        current_venue = store.venues.get(venue.category)
+        if current_venue is None or not any(no in current_venue.courts for no in config.courts):
+            msg = f"{venue.label} 检漏所选场地已不存在，任务已停止"
+            details["msg"] = msg
+            log.warning(msg)
+            scheduler.stop(task_id)
+            return Result(ResultStatus.REJECTED, msg)
+        return await scan_once(current_venue, config, api, store, scheduler, details, record_round)
 
-    async def _reserve(self, target: ReservationTarget, found: dict) -> None:
-        venue = self.runtime.venue(self.venue)
-        self.state.msg = f"发现 {found['date']} {found['name']} {found['start']}-{found['end']}，正在自动预约"
-        log.info("%s 检漏发现：%s %s %s-%s", venue.label, found["date"], found["name"],
-                 found["start"], found["end"])
-        order = await self.ops.reserve(
-            time.time(), target, venue=self.venue, date=found["date"], scope="leak")
-        record = {**found, "sent_at": order.get("sent_at", ""),
-                  "returned_at": order.get("returned_at", ""),
-                  "confirmed_at": order.get("settled_at", ""),
-                  "result": order.get("kind", "error"), "msg": order.get("msg", ""),
-                  "elapsed_ms": int(order.get("elapsed_ms") or 0),
-                  "link_id": order.get("link_id", ""),
-                  "order_id": order.get("order_id", "")}
-        self.state.found = record
-        await self.runtime.bus.publish("leak.found", record.copy())
-        if order.get("ok"):
-            self.state.msg = f"预约成功：{found['date']} {found['name']} {found['start']}-{found['end']}"
-            log.info("%s 检漏预约成功：发现 %s | 下单 %s | 返回 %s | 耗时 %dms",
-                     venue.label, record["found_at"], record["sent_at"],
-                     record["returned_at"], record["elapsed_ms"])
-            self.finish(order, reason=FINISH_SUCCESS)
-            return
-        self.state.msg = f"预约结果（继续检漏）：{order.get('msg', '')}"
+    log.info("%s 检漏模式启动：星期 %s 场地 %s %s–%s 起 %d 分钟，间隔 %gs",
+             venue.label, config.weekdays, config.courts, config.start, config.end,
+             config.duration, config.interval)
+    return Task(task_id, f"{venue.label} 检漏模式", action, time.time(),
+                interval=config.interval, details=details, keep_details=True)
+
+
+async def scan_once(venue: Venue, config: WatchConfig, api: ReservationAPI, store: Store,
+                    scheduler: Scheduler, details: dict,
+                    record_round: Callable[[str], None]) -> Result:
+    task_id = f"watch:{venue.category}"
+    stop = scheduler.stop_event(task_id)
+
+    def stopped() -> Result:
+        details["msg"] = "已停止"
+        return Result(ResultStatus.REJECTED, details["msg"])
+
+    details.update(scanning=True, date="", total=0, done=0, ok=0, failed=0)
+    scheduler.changed()
+    try:
+        orders = await api.refresh_orders(quiet=True, stop=stop)
+        if stop.is_set():
+            found = details["found"]
+            if found is not None and found["outcome"].ok:
+                return found["outcome"]
+            return stopped()
+        if not orders.ok:
+            details["msg"] = f"订单核对失败：{orders.message}"
+            record_round(details["msg"])
+            return orders
+
+        courts = [venue.courts[no] for no in config.courts if no in venue.courts]
+        failed = 0
+        last_failure = None
+        for date in target_dates(venue, config, store):
+            if stop.is_set():
+                return stopped()
+            slots = target_slots(venue, config, date)
+            if not slots:
+                continue
+            details.update(date=date, total=len(courts), done=0, ok=0, failed=0)
+            scheduler.changed()
+            query_stop = asyncio.Event()
+
+            async def stop_pending() -> None:
+                await stop.wait()
+                query_stop.set()
+
+            async def query(court: Court) -> tuple[Court, Result]:
+                return court, await api.query_court(venue, court, date, stop=query_stop)
+
+            watcher = asyncio.create_task(stop_pending())
+            queries = [asyncio.create_task(query(court)) for court in courts]
+            try:
+                for completed in asyncio.as_completed(queries):
+                    court, result = await completed
+                    if stop.is_set():
+                        return stopped()
+                    details["done"] += 1
+                    details["ok" if result.ok else "failed"] += 1
+                    scheduler.changed()
+                    if not result.ok:
+                        failed += 1
+                        last_failure = result.status
+                        log.debug("%s 检漏 %s %s 查询失败：%s", venue.label, date,
+                                  court.name, result.message)
+                        continue
+                    block = venue.booking_rules().block
+                    for start, end in slots:
+                        if (datetime.fromisoformat(f"{date}T{start}") > datetime.now()
+                                and result.data.available(start, end, block)):
+                            query_stop.set()
+                            record_round("")
+                            return await _reserve(venue, court, date, start, end, api,
+                                                  scheduler, task_id, details)
+            finally:
+                query_stop.set()
+                watcher.cancel()
+                await asyncio.gather(watcher, *queries, return_exceptions=True)
+
+        details["msg"] = (f"本轮有 {failed} 个场地查询失败" if failed
+                          else "本轮未发现可约场地")
+        record_round(details["msg"] if failed else "")
+        return Result(last_failure or ResultStatus.SUCCESS, details["msg"])
+    finally:
+        details["scanning"] = False
+
+
+async def _reserve(venue: Venue, court: Court, date: str, start: str, end: str,
+                   api: ReservationAPI, scheduler: Scheduler, task_id: str,
+                   details: dict) -> Result:
+    stop = scheduler.stop_event(task_id)
+    found = {"venue": venue.category, "court": court.no, "name": court.name,
+             "date": date, "start": start, "end": end}
+    previous = details["found"]
+    repeated = previous is not None and all(previous[key] == value for key, value in found.items())
+    details.update(scanning=False, msg=f"发现 {date} {court.name} {start}–{end}，正在预约",
+                   order={**found, "scope": "leak", "phase": "sending"})
+    scheduler.changed()
+    found["found_at"] = format_stamp()
+    if not repeated:
+        log.info("%s %s", venue.label, details["msg"])
+    try:
+        result = await api.reserve(ReservationTarget(venue.id, court.id, start, end),
+                                   venue=venue, date=date, stop=stop,
+                                   link_id=f"{task_id}:{uuid4().hex}",
+                                   send_before=datetime.fromisoformat(f"{date}T{start}").timestamp())
+    finally:
+        details.pop("order", None)
+    if stop.is_set() and result.sent_at is None:
+        details["msg"] = "已停止"
+        return result
+    details["found"] = {**found, "outcome": result}
+    if result.ok:
+        details["msg"] = f"预约成功：{date} {court.name} {start}–{end}"
+        scheduler.stop(task_id)
+    else:
+        details["msg"] = f"预约结果（继续检漏）：{result.message}"
+    if not repeated or (result.status, result.message) != (
+            previous["outcome"].status, previous["outcome"].message):
+        elapsed_ms = result.elapsed_ms
+        elapsed = f"耗时 {elapsed_ms}ms" if elapsed_ms is not None else "未发出请求"
+        log.log(logging.INFO if result.ok else logging.WARNING,
+                "%s %s（发现 %s，%s）", venue.label, details["msg"], found["found_at"], elapsed)
+    scheduler.changed()
+    return result

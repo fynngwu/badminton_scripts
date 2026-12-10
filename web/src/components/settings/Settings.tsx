@@ -135,7 +135,9 @@ function TokenLifetime({ device }: { device: DeviceState }) {
 
   const stamp = device.issued_epoch
   const age = stamp == null ? null : Math.max(0, Math.floor(now / 1000 - stamp))
-  const expired = age !== null && age >= 600
+  const threshold = device.refresh_epoch
+  const lifetime = stamp != null && threshold != null ? Math.max(1, threshold - stamp) : null
+  const expired = device.valid === false || (threshold != null && now / 1000 >= threshold)
 
   return (
     <div className="flex flex-col gap-2 text-xs text-muted">
@@ -148,12 +150,14 @@ function TokenLifetime({ device }: { device: DeviceState }) {
               {expired ? '达到刷新阈值' : '未达到刷新阈值'}
             </span>
           </div>
-          <div className="h-1.5 overflow-hidden rounded-full bg-default/30">
-            <div
-              className={`h-full rounded-full ${expired ? 'bg-warning' : 'bg-success'}`}
-              style={{ width: `${Math.min(age / 600 * 100, 100)}%` }}
-            />
-          </div>
+          {lifetime != null && (
+            <div className="h-1.5 overflow-hidden rounded-full bg-default/30">
+              <div
+                className={`h-full rounded-full ${expired ? 'bg-warning' : 'bg-success'}`}
+                style={{ width: `${expired ? 100 : Math.min(age / lifetime * 100, 100)}%` }}
+              />
+            </div>
+          )}
         </>
       )}
     </div>

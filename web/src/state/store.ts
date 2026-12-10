@@ -116,9 +116,11 @@ function applyEvent(state: AppStore, topic: Topic, data: unknown): AppStore {
       return { ...state, order: data as OrderState }
     case 'leak.found': {
       const record = data as LeakRecord
-      return record.venue
-        ? { ...state, leakFound: { ...state.leakFound, [record.venue]: record } }
-        : state
+      if (!record.venue) return state
+      const leakFound = { ...state.leakFound }
+      if (record.result) leakFound[record.venue] = record
+      else delete leakFound[record.venue]
+      return { ...state, leakFound }
     }
     case 'order.result':
       return { ...state, notice: orderNotice(data as OrderNotice) }
