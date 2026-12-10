@@ -105,7 +105,7 @@ def assemble(folder: Path, template: Path | None = None):
             log.info("[系统] 服务已启动")
             yield
         finally:
-            device.on_connected = auth.on_change = None
+            device.on_connected = auth.on_change = device.on_credential = None
             restart.cancel()
             await asyncio.gather(restart, return_exceptions=True)
             await scheduler.shutdown()

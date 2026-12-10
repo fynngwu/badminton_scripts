@@ -97,8 +97,8 @@ def create_watch_task(venue: Venue, config: WatchConfig, api: ReservationAPI,
                     details.update(found={**record, "outcome": result}, msg=result.message)
                     log.log(logging.INFO if result.ok else logging.WARNING,
                             "%s 检漏 %s %s %s–%s：%s", current.label, date, court.name, start, end, result.message)
-                    if result.ok:
-                        task.interval = None
+                    # 成功或结果未知都结束轮询：未知时平台可能已受理，重复预约会产生第二笔订单。
+                    task.interval = None
                     return result
             details["msg"] = "已停止" if stop.is_set() else "本轮未发现可约场地"
             return Result(ResultStatus.REJECTED if stop.is_set() else ResultStatus.SUCCESS, details["msg"])

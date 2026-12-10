@@ -230,6 +230,8 @@ class ReservationAPI:
             return Result(ResultStatus.REJECTED, "预约目标场地不存在")
         if any(order.matches(target, date, court.name) for order in self.store.orders):
             return Result(ResultStatus.REJECTED, "相同目标已预约")
+        if self.store.is_pending(target, date):
+            return Result(ResultStatus.REJECTED, "该目标上一笔预约结果未知，请先刷新订单核对")
         prepared = prepared or self.prepare_order(target, venue, court, date)
         proof = None
 
@@ -248,12 +250,13 @@ class ReservationAPI:
                 result.message = result.message.replace(proof, "[已隐藏]")
             return result
 
-        wait = self.store.last_reservation_at + RESERVATION_COOLDOWN - time.monotonic()
-        if wait > 0:
-            log.info("预约冷却，等待 %.2fs", wait)
-            await asyncio.sleep(wait)
+        # 先注册所有者：冷却等待期间池就可以错峰补充凭证。
         self.vid.start(owner)
         try:
+            wait = self.store.last_reservation_at + RESERVATION_COOLDOWN - time.monotonic()
+            if wait > 0:
+                log.info("预约冷却，等待 %.2fs", wait)
+                await asyncio.sleep(wait)
             result = await submit()
             if result.status in (ResultStatus.NETWORK_ERROR, ResultStatus.UNKNOWN):
                 log.warning("%s 预约网络异常：%s", venue.label, result.message)
@@ -264,6 +267,8 @@ class ReservationAPI:
             self.vid.stop(owner)
         if not result.ok:
             if result.status == ResultStatus.UNKNOWN:
+                # 平台可能已受理：在订单核对前拒绝再次提交同一目标。
+                self.store.mark_pending(target, date)
                 result.message = f"{result.message}；预约结果未知"
             return replace(result, data=None)
 
@@ -281,6 +286,7 @@ class ReservationAPI:
         self.store.orders.append(order)
         self.store.orders.sort(key=lambda row: (row.date, row.target.start))
         self.store.last_reservation_at = time.monotonic()
+        self.store.clear_pending(target, date)
         self.store.changed()
         return replace(result, message="预约成功", data=order)
 
@@ -316,6 +322,10 @@ class ReservationAPI:
             self.store.orders = result.data
             self.store.orders_known = True
             self.store.orders_error = ""
+            # 订单列表已经确认：结果未知的预约要么已出现在列表中，要么确实没有创建，
+            # 无论哪种都可以解除阻挡，由用户自行决定是否重新提交。
+            if self.store.pending:
+                self.store.pending.clear()
         elif stop is None or not stop.is_set():
             self.store.orders_error = result.message
             log.log(logging.DEBUG if quiet else logging.WARNING, "订单查询失败：%s", result.message)
