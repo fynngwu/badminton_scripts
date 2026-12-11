@@ -341,7 +341,7 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
     async def token_fetch():
         async def action():
             try:
-                await auth.get()
+                await auth.refresh()
             except AuthError as exc:
                 return Result(ResultStatus.AUTH_FAILED, str(exc))
             return Result(ResultStatus.SUCCESS, "已获取 Token")
