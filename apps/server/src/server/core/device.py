@@ -12,14 +12,15 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import InvalidHandshake, WebSocketException
 
 from protocol.messages import (
-    PROTOCOL_VERSION, Credential, Envelope, MessageType, hello, refresh_request,
+    PROTOCOL_VERSION, CredentialUpdate, Envelope, MessageType, TokenUpdate,
+    hello, parse_credential_update, refresh_request,
 )
 
 
 log = logging.getLogger("court")
 RECONNECT_DELAY = 3.0
 CONNECT_TIMEOUT = 5.0
-REFRESH_TIMEOUT = 3.0
+REFRESH_TIMEOUT = 5.0
 
 
 class DeviceError(RuntimeError):
@@ -29,7 +30,10 @@ class DeviceError(RuntimeError):
 @dataclass
 class PendingRefresh:
     id: str
-    outcome: asyncio.Future[Credential | str]
+    outcome: asyncio.Future[TokenUpdate | str]
+    received_at: float | None = None
+    candidate: TokenUpdate | None = None
+    initialized: bool = False
 
 
 class Device:
@@ -37,7 +41,7 @@ class Device:
         self.url = url
         self.on_connected = on_connected
         self.on_change: Callable[[], None] | None = None
-        self.on_credential: Callable[[Credential], bool] | None = None
+        self.on_credential: Callable[[CredentialUpdate], bool] | None = None
         self._connection: ClientConnection | None = None
         self._task: asyncio.Task | None = None
         self._pending: PendingRefresh | None = None
@@ -113,29 +117,43 @@ class Device:
         except ValueError:
             log.warning("[设备] 采集端消息格式无效，已忽略")
             return
+        pending = self._pending
         if envelope.type is MessageType.CREDENTIAL_REPORT:
             try:
-                credential = Credential.from_dict(envelope.payload)
+                update = parse_credential_update(envelope.payload)
             except ValueError:
                 log.warning("[设备] 采集端凭证格式无效，已忽略")
                 return
-            if self.on_credential is not None and self.on_credential(credential) and self._pending is not None:
-                self._finish(self._pending, credential)
-        elif envelope.type is MessageType.REFRESH_RESULT:
-            pending = self._pending
-            if pending is not None and pending.id == envelope.id and envelope.payload.get("ok") is not True:
+            if self.on_credential is not None:
+                initialized = self.on_credential(update)
+                if pending is not None:
+                    pending.initialized = initialized
+            if (pending and isinstance(update, TokenUpdate) and not envelope.payload.get("replay")
+                    and (pending.candidate is None
+                         or update.request_started_at >= pending.candidate.request_started_at)):
+                pending.candidate = update
+        elif envelope.type is MessageType.REFRESH_RESULT and pending and pending.id == envelope.id:
+            if envelope.payload.get("ok") is not True:
                 self._finish(pending, "窗口刷新失败")
+                return
+            received_at = envelope.payload.get("received_at")
+            if type(received_at) in (int, float) and 0 < received_at < float("inf"):
+                pending.received_at = received_at
 
-    def _finish(self, pending: PendingRefresh, outcome: Credential | str) -> None:
+        if (pending and pending.initialized and pending.received_at is not None and pending.candidate
+                and pending.candidate.request_started_at > pending.received_at):
+            self._finish(pending, pending.candidate)
+
+    def _finish(self, pending: PendingRefresh, outcome: TokenUpdate | str) -> None:
         if self._pending is not pending:
             return
         self._pending = None
-        ok = isinstance(outcome, Credential)
-        self._last_refresh = {"ok": ok, "msg": "Token 已更新" if ok else outcome}
+        ok = isinstance(outcome, TokenUpdate)
+        self._last_refresh = {"ok": ok, "msg": "已捕获 Token 签发响应" if ok else outcome}
         pending.outcome.set_result(outcome)
         self._changed()
 
-    async def refresh(self) -> Credential:
+    async def refresh(self, deadline: float) -> TokenUpdate:
         connection = self._connection
         if connection is None:
             message = "采集端未连接，无法获取 Token" if self.url else "config.toml 未配置采集端（[device] host）"
@@ -149,7 +167,7 @@ class Device:
         self._changed()
         log.debug("[设备] 请求采集端刷新（%s）", pending.id)
         try:
-            async with asyncio.timeout(REFRESH_TIMEOUT):
+            async with asyncio.timeout_at(deadline):
                 await connection.send(json.dumps(refresh_request(pending.id).to_dict()))
                 await asyncio.shield(pending.outcome)
         except TimeoutError:

@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable, Mapping
 
 from server.core.api import ReservationAPI
+from server.core.auth import AuthError
 from server.core.scheduler import CRITICAL_PRIORITY, Scheduler, Task
 from server.core.vid import VidPool
 from server.data.models import AutoConfig, AutoPlan, Result, ResultStatus, Venue
@@ -42,12 +43,16 @@ def create_auto_task(venue: Venue, config: AutoConfig, date: str,
         if phase == "init":
             log.info("%s 自动模式进入临界阶段，计划 %s", venue.label, format_stamp(trigger))
             advance(trigger - AUTH_LEAD, "critical", f"临界阶段：等待 {plan.trigger_at} 下单")
+        elif phase == "critical" and task.run_at == trigger - AUTH_LEAD:
+            started = time.monotonic()
+            try:
+                changed = await api.auth.refresh()
+                outcome = "获取新 Token" if changed else "获取相同 Token"
+            except AuthError as exc:
+                outcome = f"获取失败（{exc}）"
+            log.info("%s 主动刷新 %s，耗时 %.0fms", venue.label, outcome, (time.monotonic() - started) * 1000)
+            advance(trigger - VID_LEAD, "critical", f"等待 {plan.trigger_at} 下单")
         elif phase == "critical":
-            probe = await api.probe(court, date, stop=stop)
-            log.log(logging.INFO if probe.ok else logging.WARNING, "%s 鉴权探测%s：%s",
-                    venue.label, "成功" if probe.ok else "失败", probe.message or "只读查询完成")
-            advance(trigger - VID_LEAD, "probed", f"等待 {plan.trigger_at} 下单")
-        elif phase == "probed":
             vid.start(task_id)
             advance(trigger - PREPARE_LEAD, "waiting", f"等待 {plan.trigger_at} 下单")
         elif phase == "waiting":

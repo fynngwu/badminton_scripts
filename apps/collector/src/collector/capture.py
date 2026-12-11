@@ -4,7 +4,7 @@
     进程及其输出转发、启动是否成功的判定，以及启动中途失败时释放已经创建的资源。
 
     本模块不保存凭证、不判断初始化状态、不管理刷新任务：投递体在这里校验并转换成
-    两种凭证更新（完整 Credential 或 TokenUpdate），然后交给 Collector.accept。
+    两种采集事件（完整 Credential 或 TokenUpdate），然后交给 Collector.accept。
 """
 from __future__ import annotations
 
@@ -16,51 +16,21 @@ import subprocess
 import sys
 import threading
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from time import monotonic
 
-from protocol.messages import Credential
+from protocol.messages import CredentialUpdate, parse_credential_update
 
 from collector.settings import INBOX_PATH, INBOX_TIMEOUT
 
 log = logging.getLogger("collector")
 
 ADDON = Path(__file__).with_name("mitm_addon.py")
-KIND_CREDENTIAL = "credential"
-KIND_TOKEN = "token"
 MITM_STARTUP_TIMEOUT = 12.0
 MITM_SHUTDOWN_GRACE = 3.0
 # mitmdump 自身启停与健康检查的最大开销；mitmdump 的启动判定另由 MITM_STARTUP_TIMEOUT 限定。
 MITM_OVERHEAD_SEC = 20.0
-
-
-@dataclass(frozen=True)
-class TokenUpdate:
-    """平台重新签发 Token：只更新 token 与签发时间，用户资料由 Collector 沿用。"""
-
-    token: str
-    issued_at: str
-
-
-CredentialUpdate = Credential | TokenUpdate
-
-
-def parse_update(body: bytes) -> CredentialUpdate:
-    """投递体 → 凭证更新。投递体来自另一个进程，在投递边界集中校验。"""
-    payload = json.loads(body)
-    if not isinstance(payload, dict):
-        raise ValueError("投递内容不是 JSON 对象")
-    kind = payload.get("kind")
-    if kind == KIND_CREDENTIAL:
-        return Credential.from_dict(payload)
-    token = payload.get("token")
-    issued_at = payload.get("issued_at")
-    if kind != KIND_TOKEN or not isinstance(token, str) or not token \
-            or not isinstance(issued_at, str):
-        raise ValueError(f"未知投递类型或字段无效：kind={kind!r}")
-    return TokenUpdate(token, issued_at)
 
 
 class Capture:
@@ -123,7 +93,7 @@ class Capture:
 
     def receive(self, body: bytes) -> None:
         """HTTP 线程调用：把投递交给事件循环，并等待 Collector 处理完成。"""
-        update = parse_update(body)
+        update = parse_credential_update(json.loads(body))
         loop = self.loop
         if loop is None:
             raise RuntimeError("采集端尚未启动事件循环")

@@ -2,13 +2,8 @@
 
     两端只共享这一份定义：采集端不知道场馆与订单，主服务不知道窗口与 mitmproxy。
     连接由主服务发起：采集端在本机监听 WebSocket，主服务拨号并主动握手。
-    刷新请求与结果用请求 ID 关联；凭证上报是独立事件，不与刷新请求绑定。
-
-    凭证只有一种形态：token、签发时间与用户资料。初始化时一次提供完整凭证；
-    平台重新签发 Token 时只替换 token 与 issued_at，用户资料沿用已捕获的值。
-
-    刷新事务完全属于主服务：采集端只执行一次窗口操作并回答"是否发出刷新快捷键"，
-    是否拿到新 Token 由主服务比较凭证上报前后的 token 判断。
+    完整凭证与签发事件分别上报。主服务按请求 ID 匹配窗口回执，再用采集机上的
+    请求接收时间与 HTTP 请求开始时间关联实时签发事件。
 """
 from __future__ import annotations
 
@@ -18,7 +13,7 @@ from typing import Any
 
 
 # 主服务连接后第一句话的协议版本；两端版本不一致时拒绝握手，避免静默不兼容。
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 
 
 class ReservationSite(StrEnum):
@@ -115,9 +110,29 @@ class Credential:
         return cls(token=token, issued_at=issued_at,
                    user=UserInfo.from_dict(raw.get("user")))
 
-    def with_token(self, token: str, issued_at: str) -> "Credential":
-        """平台重新签发 Token：只替换 token 与签发时间，用户资料沿用已捕获的值。"""
-        return Credential(token=token, issued_at=issued_at, user=self.user)
+
+@dataclass(frozen=True)
+class TokenUpdate:
+    token: str
+    issued_at: str
+    request_started_at: float
+
+
+CredentialUpdate = Credential | TokenUpdate
+
+
+def parse_credential_update(payload: Any) -> CredentialUpdate:
+    if not isinstance(payload, dict):
+        raise ValueError("投递内容不是 JSON 对象")
+    if payload.get("kind") == "credential":
+        return Credential.from_dict(payload)
+    token, issued_at = payload.get("token"), payload.get("issued_at")
+    started_at = payload.get("request_started_at")
+    if (payload.get("kind") != "token" or not isinstance(token, str) or not token
+            or not isinstance(issued_at, str) or type(started_at) not in (int, float)
+            or not 0 < started_at < float("inf")):
+        raise ValueError("签发事件类型或字段无效")
+    return TokenUpdate(token, issued_at, started_at)
 
 
 @dataclass(frozen=True)
@@ -125,6 +140,7 @@ class RefreshResult:
     """一次窗口刷新的结果：是否成功发出刷新快捷键；失败时给出原因。"""
 
     ok: bool
+    received_at: float
     reason: str = ""
     elapsed_ms: int = 0
 
@@ -133,10 +149,10 @@ def hello(protocol: int = PROTOCOL_VERSION) -> Envelope:
     return Envelope(MessageType.HELLO, "", {"protocol": protocol})
 
 
-def credential_report(credential: Credential) -> Envelope:
-    # asdict 递归展开 UserInfo，payload 就是 Credential.from_dict 的输入格式。
-    return Envelope(MessageType.CREDENTIAL_REPORT, "",
-                    asdict(credential))
+def credential_report(update: CredentialUpdate, *, replay: bool = False) -> Envelope:
+    payload = asdict(update)
+    payload.update(kind="token" if isinstance(update, TokenUpdate) else "credential", replay=replay)
+    return Envelope(MessageType.CREDENTIAL_REPORT, "", payload)
 
 
 def refresh_request(request_id: str) -> Envelope:
@@ -144,6 +160,6 @@ def refresh_request(request_id: str) -> Envelope:
 
 
 def refresh_result(request_id: str, ok: bool, reason: str = "",
-                   elapsed_ms: int = 0) -> Envelope:
+                   elapsed_ms: int = 0, *, received_at: float) -> Envelope:
     return Envelope(MessageType.REFRESH_RESULT, request_id,
-                    asdict(RefreshResult(ok, reason, elapsed_ms)))
+                    asdict(RefreshResult(ok, received_at, reason, elapsed_ms)))

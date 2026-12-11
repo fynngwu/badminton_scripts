@@ -1,14 +1,12 @@
 """Windows 凭证采集端入口。
 
-    采集端只负责本机 Windows 操作：托管 mitmdump、保存捕获到的凭证，并在本机设备
+    采集端负责本机 Windows 操作：托管 mitmdump、转发采集事件，并在本机设备
     通道上响应主服务下发的刷新请求。连接由主服务发起；采集端不读主服务的配置，
     不保存凭证到磁盘，不主动连接任何主服务，也不需要知道自身或主服务的地址。
     设备通道监听所有网卡以便经 Tailscale 被拨号，访问控制由 Windows 防火墙与
     Tailscale ACL 负责。
 
-    运行态只有一份：credential 是唯一的完整凭证，connection 是唯一的 Server 连接，
-    ready 表示该连接已完成握手、可以（且只应）接收刷新请求。凭证与连接状态都只在
-    本事件循环里修改，accept 是凭证的唯一更新入口。
+    握手后重放每一类最近收到的事件，凭证状态由主服务管理。
 """
 from __future__ import annotations
 
@@ -18,16 +16,16 @@ import json
 import logging
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 from protocol.messages import (
-    PROTOCOL_VERSION, Credential, Envelope, MessageType, credential_report, hello, refresh_result,
+    PROTOCOL_VERSION, CredentialUpdate, Envelope, MessageType, credential_report, hello, refresh_result,
 )
 
-from collector.capture import Capture, TokenUpdate
+from collector.capture import Capture
 from collector.settings import Settings, data_dir
 from collector.window import refresh
 
@@ -42,15 +40,14 @@ SEND_TIMEOUT = 5.0
 
 
 class Collector:
-    """采集端运行态：唯一的凭证、唯一的 Server 连接与唯一的窗口刷新入口。"""
+    """采集端运行态：采集事件、Server 连接与窗口刷新入口。"""
 
     def __init__(self, settings: Settings, *, mitm: bool = True) -> None:
         self.settings = settings
-        # 采集只提供两种凭证更新；初始化与否由本地的 credential 决定。
         self.capture = Capture(settings, mitm=mitm, on_update=self.accept)
         self.refresh_window = refresh
 
-        self.credential: Credential | None = None
+        self.reports: dict[type, CredentialUpdate] = {}
         self.connection: ServerConnection | None = None
         self.ready = False
         self.send_lock = asyncio.Lock()
@@ -90,15 +87,16 @@ class Collector:
 
             async with self.send_lock:
                 self.ready = True
-                if self.credential is not None:
-                    await send(ws, credential_report(self.credential))
+                for update in self.reports.values():
+                    await send(ws, credential_report(update, replay=True))
 
             async for raw in ws:
+                received_at = time()
                 message = Envelope.from_dict(json.loads(raw))
                 if message.type is not MessageType.REFRESH_REQUEST:
                     log.warning("[device] 收到主服务不处理的消息：%s", message.type)
                     continue
-                await self.refresh_once(ws, message.id)
+                await self.refresh_once(ws, message.id, received_at)
 
         except ConnectionClosed as exc:
             log.info("[device] 主服务连接已断开：%s", exc)
@@ -125,7 +123,7 @@ class Collector:
             return False
         return True
 
-    async def refresh_once(self, ws: ServerConnection, request_id: str) -> None:
+    async def refresh_once(self, ws: ServerConnection, request_id: str, received_at: float) -> None:
         """一次刷新请求只做一次窗口操作，并回答是否成功发出刷新快捷键。"""
         log.info("[device] 收到刷新请求 %s", request_id)
         started = monotonic()
@@ -142,42 +140,26 @@ class Collector:
         try:
             async with self.send_lock:
                 await send(ws, refresh_result(request_id, ok,
-                                              "" if ok else "窗口刷新失败", elapsed_ms))
+                                              "" if ok else "窗口刷新失败", elapsed_ms,
+                                              received_at=received_at))
         except (ConnectionClosed, OSError, TimeoutError) as exc:
             # 连接已不可用：关闭它，主服务重连后再发起新的刷新请求。
             log.warning("[device] 发送刷新结果失败：%s", exc)
             await ws.close()
 
     # ── 凭证 ───────────────────────────────────────────────
-    async def accept(self, update: Credential | TokenUpdate) -> None:
-        """凭证的唯一更新入口：初始化只接受一次，之后只接受新 Token。
-
-            记录成功就代表本地已经持有该凭证；改了才上报，上报失败不回滚本地状态，
-            主服务重连时按当前完整凭证重新同步。
-        """
+    async def accept(self, update: CredentialUpdate) -> None:
+        """逐条转发采集事件，并保留各类最近收到的事件以供重连同步。"""
         async with self.send_lock:
-            if isinstance(update, Credential):
-                if self.credential is not None:
-                    return
-                self.credential = update
-            else:
-                if self.credential is None:
-                    log.warning("[TOKEN] 初始化尚未完成，忽略新 Token")
-                    return
-                if update.token == self.credential.token:
-                    return
-                self.credential = self.credential.with_token(update.token, update.issued_at)
-
-            log.info("[TOKEN] 已更新凭证 @ %s", self.credential.issued_at)
-
-            if not self.ready or self.connection is None:
+            self.reports[type(update)] = update
+            ws = self.connection
+            if not self.ready or ws is None:
                 return
             try:
-                await send(self.connection, credential_report(self.credential))
+                await send(ws, credential_report(update))
             except (ConnectionClosed, OSError, TimeoutError) as exc:
-                # 本地凭证已保留：关闭连接，主服务重连后同步。
                 log.warning("[device] 凭证上报失败：%s", exc)
-                await self.connection.close()
+                await ws.close()
 
 
 async def send(ws: ServerConnection, message: Envelope) -> None:
