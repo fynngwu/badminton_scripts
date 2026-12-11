@@ -1,11 +1,4 @@
-"""平台签发的验证凭证（VID）：有效期、所有权与后台补充。
-
-    VID 由服务端自行向平台求解（生成旋转验证码、识别角度、提交模拟轨迹），
-    平台校验通过后返回。每个 VID 在平台侧有很短的有效期，因此池只在有所有者
-    （即即将下单的任务）时后台补充，所有者全部注销后立即清空。
-
-    acquire 在池空时直接现解一个：任务在临界时刻不能因为池没货而卡住。
-"""
+"""Server 共享的 VID Pool：管理后台补充、一次性领取和凭证有效期。"""
 from __future__ import annotations
 
 import asyncio
@@ -13,6 +6,7 @@ import logging
 import random
 import time
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime
 
 from server.core.captcha import get_vid_once
@@ -28,7 +22,7 @@ VID_INTERVAL_MIN = 9.0
 VID_INTERVAL_MAX = 11.0
 VID_SOLVE_TIMEOUT = 2.0
 VID_SOLVE_CONCURRENCY = 3
-# 有所有者时等待后台补充的上限：超过后现解，避免预约被补充失败拖住。
+# 池开启时等待后台补充的上限：超过后按需请求一个 VID。
 VID_WAIT_SECONDS = 1.5
 IMPERSONATE_ROTATION = (
     "chrome", "safari17_0", "firefox133", "edge101",
@@ -41,49 +35,39 @@ class VidUnavailable(RuntimeError):
 
 
 class VidPool:
-    def __init__(self):
-        self._owners: set[str] = set()
+    def __init__(self, can_replenish: Callable[[], bool]):
+        self._can_replenish = can_replenish
         self._available: dict[str, float] = {}
         self._used: dict[str, float] = {}
         self._wake = asyncio.Event()
-        self._halt = asyncio.Event()
+        self._lifecycle = asyncio.Lock()
         self._stats: deque[dict] = deque(maxlen=8)
         self._solve_sem = asyncio.Semaphore(VID_SOLVE_CONCURRENCY)
         self._provider: asyncio.Task | None = None
 
-    def start(self, owner: str) -> None:
-        first = not self._owners
-        self._owners.add(owner)
-        if not first:
-            return
-        log.info("VID 池已启动，后台补充验证凭证")
-        # 旧 provider 可能仍在退出过程中：统一取消后新建，避免 worker 越积越多。
-        if self._provider is not None and not self._provider.done():
-            self._provider.cancel()
-        self._halt.clear()
-        self._provider = asyncio.create_task(self._provide(), name="vid-provider")
+    @property
+    def running(self) -> bool:
+        return self._provider is not None and not self._provider.done()
 
-    def stop(self, owner: str) -> None:
-        self._owners.discard(owner)
-        if not self._owners:
-            # 最后一个所有者注销：清空凭证并唤醒补充 worker，让它们尽快退出。
-            self._available.clear()
-            self._halt.set()
-            self._wake.set()
+    async def start(self) -> None:
+        async with self._lifecycle:
+            if not self.running:
+                self._provider = asyncio.create_task(self._provide(), name="vid-provider")
+                log.info("VID 池已开启")
 
     async def close(self) -> None:
-        self._owners.clear()
-        self._available.clear()
-        self._halt.set()
-        provider, self._provider = self._provider, None
-        if provider is not None:
-            provider.cancel()
-            await asyncio.gather(provider, return_exceptions=True)
+        async with self._lifecycle:
+            provider, self._provider = self._provider, None
+            self._available.clear()
+            self._wake.set()
+            if provider is not None:
+                provider.cancel()
+                await asyncio.gather(provider, return_exceptions=True)
 
     def provide(self, vid: str, *, expires_at: float) -> bool:
         """仅由受支持的签发流程在平台验证成功后调用。"""
         self._expire()
-        if (not self._owners or not vid or expires_at <= time.time()
+        if (not self.running or not vid or expires_at <= time.time()
                 or vid in self._available or vid in self._used):
             return False
         if len(self._available) >= VID_QUEUE_SIZE:
@@ -95,28 +79,21 @@ class VidPool:
         return True
 
     async def acquire(self, stop: asyncio.Event | None) -> str:
-        """预约唯一取凭证入口：等待池中凭证，或现解一个。
-
-            有所有者（自动模式预热或预约入口登记）时最多等待 1.5 秒领取池中的
-            凭证，否则直接现解。任务停止或签发失败时抛 VidUnavailable，调用方
-            立即结束本次预约并交还调度权。
-        """
+        """从开启的池领取 VID，空池等待超时后按需请求一个。"""
+        provider = self._provider
         deadline = time.monotonic() + VID_WAIT_SECONDS
         while stop is None or not stop.is_set():
+            self._require_running(provider)
             self._expire()
             if self._available:
                 return self._take()[0]
-            if not self._owners or time.monotonic() >= deadline:
+            remain = deadline - time.monotonic()
+            if remain <= 0 or not self._can_replenish():
                 break
             self._wake.clear()
-            remain = deadline - time.monotonic()
-            if stop is None:
-                try:
-                    await asyncio.wait_for(self._wake.wait(), timeout=remain)
-                except TimeoutError:
-                    break
-                continue
-            waiters = (asyncio.create_task(self._wake.wait()), asyncio.create_task(stop.wait()))
+            waiters = [asyncio.create_task(self._wake.wait())]
+            if stop is not None:
+                waiters.append(asyncio.create_task(stop.wait()))
             try:
                 done, _ = await asyncio.wait(
                     waiters, timeout=remain, return_when=asyncio.FIRST_COMPLETED)
@@ -126,9 +103,10 @@ class VidPool:
                 for waiter in waiters:
                     waiter.cancel()
                 await asyncio.gather(*waiters, return_exceptions=True)
+        provider = self._require_running(provider)
         if stop is not None and stop.is_set():
             raise VidUnavailable("任务已停止，未发送预约请求")
-        vid = await self._solve_inline()
+        vid = await self._solve_inline(provider)
         if vid is None:
             raise VidUnavailable("无法取得平台签发的有效验证凭证，预约未提交")
         return vid
@@ -140,14 +118,35 @@ class VidPool:
         self._used[vid] = expires_at
         return vid, expires_at
 
-    async def _solve_inline(self) -> str | None:
-        vid, _ = await self._solve(random.choice(IMPERSONATE_ROTATION))
+    def _require_running(self, provider: asyncio.Task | None) -> asyncio.Task:
+        if provider is None or provider is not self._provider or provider.done():
+            raise VidUnavailable("VID 池已关闭，预约未提交")
+        return provider
+
+    async def _solve_inline(self, provider: asyncio.Task) -> str | None:
+        request = asyncio.create_task(self._solve(random.choice(IMPERSONATE_ROTATION), provider))
+        try:
+            # 关闭后即使重新开启，本轮申请也不能使用新一轮池的状态。
+            await asyncio.wait((request, provider), return_when=asyncio.FIRST_COMPLETED)
+            self._require_running(provider)
+            vid, _ = request.result()
+        finally:
+            if not request.done():
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
         if vid is not None:
             self._used[vid] = time.time() + VID_MAX_AGE
         return vid
 
-    async def _solve(self, impersonate: str) -> tuple[str | None, dict]:
+    async def _solve(self, impersonate: str, provider: asyncio.Task | None, *,
+                     replenish: bool = False) -> tuple[str | None, dict]:
         async with self._solve_sem:
+            if provider is not self._provider or not self.running:
+                return None, {}
+            if replenish:
+                self._expire()
+                if not self._can_replenish() or len(self._available) >= VID_QUEUE_SIZE:
+                    return None, {}
             try:
                 vid, timing = await get_vid_once(
                     timeout=VID_SOLVE_TIMEOUT, impersonate=impersonate)
@@ -162,7 +161,7 @@ class VidPool:
         return vid, timing
 
     async def _provide(self) -> None:
-        """所有者存在时持续补充：错峰启动，逐个求解后放回池中。"""
+        """在当前池任务内错峰运行 worker，关闭时等待它们退出。"""
         workers = [
             asyncio.create_task(self._worker(index),
                                 name=f"vid-provider-{index + 1}")
@@ -177,27 +176,16 @@ class VidPool:
 
     async def _worker(self, index: int) -> None:
         impersonate = IMPERSONATE_ROTATION[index % len(IMPERSONATE_ROTATION)]
-        if await self._pause(index * VID_STAGGER):
-            return
-        while self._owners:
-            vid, _ = await self._solve(impersonate)
+        await asyncio.sleep(index * VID_STAGGER)
+        while True:
+            vid, _ = await self._solve(impersonate, self._provider, replenish=True)
             if vid is not None:
                 self.provide(vid, expires_at=time.time() + VID_MAX_AGE)
-            if await self._pause(random.uniform(VID_INTERVAL_MIN, VID_INTERVAL_MAX)):
-                return
-
-    async def _pause(self, seconds: float) -> bool:
-        """等待一个补充间隔；所有者全部注销时立即返回 True 让 worker 退出。"""
-        if seconds > 0:
-            try:
-                await asyncio.wait_for(self._halt.wait(), timeout=seconds)
-            except TimeoutError:
-                return False
-        return not self._owners
+            await asyncio.sleep(random.uniform(VID_INTERVAL_MIN, VID_INTERVAL_MAX))
 
     def snapshot(self) -> dict:
         self._expire()
-        return {"running": bool(self._owners), "count": len(self._available), "stats": list(self._stats)}
+        return {"running": self.running, "count": len(self._available), "stats": list(self._stats)}
 
     def _expire(self) -> None:
         now = time.time()

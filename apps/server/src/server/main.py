@@ -32,7 +32,16 @@ def assemble(folder: Path, template: Path | None = None):
     configure_collector(config, template)
     device = Device()
     auth = AuthManager(device, expected_user=lambda: config.user)
-    http, vid = HttpClient(), VidPool()
+
+    def vid_ready() -> bool:
+        user = auth.user
+        if not (store.venues and config.user and user and config.user.id == user.id):
+            return False
+        state = auth.snapshot()
+        expires = state["expires_epoch"]
+        return state["token_set"] and (expires is None or expires > time.time())
+
+    http, vid = HttpClient(), VidPool(vid_ready)
     api = ReservationAPI(http, auth, vid, store)
     scheduler, logs = Scheduler(), LogBuffer()
     initialized = asyncio.Event()
@@ -100,6 +109,7 @@ def assemble(folder: Path, template: Path | None = None):
         try:
             await scheduler.start()
             await load_config(startup=True)
+            await vid.start()
             if not device.url:
                 initialized.set()
             log.info("[系统] 服务已启动")

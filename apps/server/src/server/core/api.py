@@ -250,46 +250,40 @@ class ReservationAPI:
         if any(order.matches(target, date, court.name) for order in self.store.orders):
             return Result(ResultStatus.REJECTED, "相同目标已预约")
 
-        owner = f"reserve:{venue.id}:{target.court_id}:{target.start}:{date}"
-        self.vid.start(owner)
+        wait = self.store.last_reservation_at + RESERVATION_COOLDOWN - time.monotonic()
+        if wait > 0:
+            log.info("预约冷却，等待 %.2fs", wait)
+            await asyncio.sleep(wait)
         try:
-            wait = self.store.last_reservation_at + RESERVATION_COOLDOWN - time.monotonic()
-            if wait > 0:
-                log.info("预约冷却，等待 %.2fs", wait)
-                await asyncio.sleep(wait)
-            # 唯一的凭证获取入口：冷却期间池已开始补充，这里领取或现解。
-            try:
-                proof = await self.vid.acquire(stop)
-            except VidUnavailable as exc:
-                log.warning("%s 无法提交预约：%s", venue.label, exc)
-                return Result(ResultStatus.REJECTED, str(exc))
-            prepared = prepared or self.prepare_order(target, venue, court, date)
-            tag = (f"{venue.label} {court.name}（编号 {court.no}） {date} {target.start}–{target.end} "
-                   f"(vid={sha256(proof.encode()).hexdigest()[:8]})")
-            order_date = f'{date} {datetime.now().strftime("%H:%M")}:00'
+            proof = await self.vid.acquire(stop)
+        except VidUnavailable as exc:
+            log.warning("%s 无法提交预约：%s", venue.label, exc)
+            return Result(ResultStatus.REJECTED, str(exc))
+        prepared = prepared or self.prepare_order(target, venue, court, date)
+        tag = (f"{venue.label} {court.name}（编号 {court.no}） {date} {target.start}–{target.end} "
+               f"(vid={sha256(proof.encode()).hexdigest()[:8]})")
+        order_date = f'{date} {datetime.now().strftime("%H:%M")}:00'
 
-            async def prepare(user: UserInfo) -> dict:
-                return {**prepared, "customerId": user.customer_id, "customerName": user.name,
-                        "customerTel": user.tel, "id": proof, "orderDate": order_date,
-                        "tmpOrderDate": order_date}
+        async def prepare(user: UserInfo) -> dict:
+            return {**prepared, "customerId": user.customer_id, "customerName": user.name,
+                    "customerTel": user.tel, "id": proof, "orderDate": order_date,
+                    "tmpOrderDate": order_date}
 
-            async def submit() -> Result:
-                return await self.request("saveOrder", method="POST", write=True,
-                                          prepare=prepare, stop=stop, order_tag=tag)
+        async def submit() -> Result:
+            return await self.request("saveOrder", method="POST", write=True,
+                                      prepare=prepare, stop=stop, order_tag=tag)
 
-            result = await submit()
-            retryable = result.status == ResultStatus.NETWORK_ERROR or (
-                result.status == ResultStatus.UNKNOWN and result.http_status in (None, 502)
-                and os.getenv("BADMINTON_ORDER_VID_IDEMPOTENT") == "1")
-            if retryable and not stop.is_set():
-                log.warning("%s 等待 1s 后重发一次 | %s", tag, result.message)
-                await asyncio.sleep(1)
-                if not stop.is_set():
-                    retry = await submit()
-                    if retry.ok or result.status != ResultStatus.UNKNOWN:
-                        result = retry
-        finally:
-            self.vid.stop(owner)
+        result = await submit()
+        retryable = result.status == ResultStatus.NETWORK_ERROR or (
+            result.status == ResultStatus.UNKNOWN and result.http_status in (None, 502)
+            and os.getenv("BADMINTON_ORDER_VID_IDEMPOTENT") == "1")
+        if retryable and not stop.is_set():
+            log.warning("%s 等待 1s 后重发一次 | %s", tag, result.message)
+            await asyncio.sleep(1)
+            if not stop.is_set():
+                retry = await submit()
+                if retry.ok or result.status != ResultStatus.UNKNOWN:
+                    result = retry
         if not result.ok:
             if result.status == ResultStatus.UNKNOWN:
                 result.message = f"{result.message}；预约结果未知"

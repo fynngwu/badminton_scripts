@@ -93,7 +93,7 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
     def start_auto(venue) -> Result:
         try:
             task = create_auto_task(venue, config.auto(venue.category),
-                                    config.target_date(venue.category), api, vid, scheduler)
+                                    config.target_date(venue.category), api, scheduler)
             scheduler.add(task)
         except ValueError as exc:
             return Result(ResultStatus.REJECTED, str(exc))
@@ -293,7 +293,7 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
     @app.put("/api/jobs/{name}")
     async def control_job(name: str, data: JobIn):
         if name == "vid":
-            (vid.start if data.running else vid.stop)("manual")
+            await (vid.start if data.running else vid.close)()
             publish()
             return {"ok": True, "started": data.running, "count": vid.snapshot()["count"]}
         if name not in ("auto", "leak", "refresh"):

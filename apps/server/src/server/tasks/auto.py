@@ -8,16 +8,15 @@ from collections.abc import Callable, Mapping
 from server.core.api import ReservationAPI
 from server.core.auth import AuthError
 from server.core.scheduler import CRITICAL_PRIORITY, Scheduler, Task
-from server.core.vid import VidPool
 from server.data.models import AutoConfig, AutoPlan, Result, ResultStatus, Venue
 from server.utils.time import format_stamp, local_time, next_midnight, wait_until
 
 log = logging.getLogger("court")
-CRITICAL_LEAD, AUTH_LEAD, VID_LEAD, PREPARE_LEAD = 900, 45, 30, 0.2
+CRITICAL_LEAD, AUTH_LEAD, PREPARE_LEAD = 900, 45, 0.2
 
 
 def create_auto_task(venue: Venue, config: AutoConfig, date: str,
-                     api: ReservationAPI, vid: VidPool, scheduler: Scheduler) -> Task:
+                     api: ReservationAPI, scheduler: Scheduler) -> Task:
     target = config.target
     court = venue.court_by_id(target.court_id)
     if court is None:
@@ -43,7 +42,7 @@ def create_auto_task(venue: Venue, config: AutoConfig, date: str,
         if phase == "init":
             log.info("%s 自动模式进入临界阶段，计划 %s", venue.label, format_stamp(trigger))
             advance(trigger - AUTH_LEAD, "critical", f"临界阶段：等待 {plan.trigger_at} 下单")
-        elif phase == "critical" and task.run_at == trigger - AUTH_LEAD:
+        elif phase == "critical":
             started = time.monotonic()
             try:
                 changed = await api.auth.refresh()
@@ -51,9 +50,6 @@ def create_auto_task(venue: Venue, config: AutoConfig, date: str,
             except AuthError as exc:
                 outcome = f"获取失败（{exc}）"
             log.info("%s 主动刷新 %s，耗时 %.0fms", venue.label, outcome, (time.monotonic() - started) * 1000)
-            advance(trigger - VID_LEAD, "critical", f"等待 {plan.trigger_at} 下单")
-        elif phase == "critical":
-            vid.start(task_id)
             advance(trigger - PREPARE_LEAD, "waiting", f"等待 {plan.trigger_at} 下单")
         elif phase == "waiting":
             prepared = api.prepare_order(target, venue, court, date)
@@ -75,7 +71,6 @@ def create_auto_task(venue: Venue, config: AutoConfig, date: str,
         return None
 
     def finish() -> None:
-        vid.stop(task_id)
         details.pop("order", None)
         if details["phase"] not in ("done", "stopped"):
             details.update(phase="stopped" if task.stop.is_set() else "done", msg="")
