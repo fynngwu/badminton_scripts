@@ -187,6 +187,7 @@ class Result:
     data: Any = None
     sent_at: float | None = None
     returned_at: float | None = None
+    http_status: int | None = None
 
     @property
     def ok(self) -> bool:

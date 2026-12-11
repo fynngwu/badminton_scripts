@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
 from datetime import datetime
+from hashlib import sha256
 
 from protocol.messages import Credential, ReservationSite, UserInfo
 
@@ -18,7 +20,7 @@ from server.data.models import (
     Result, ResultStatus, Venue,
 )
 from server.data.store import Store
-from server.utils.time import norm_hm
+from server.utils.time import format_stamp, norm_hm
 
 log = logging.getLogger("court")
 BASE_URL = f"https://{ReservationSite.host}/api/blade-app/qywx/"
@@ -58,7 +60,7 @@ def _classify(response: Response, token: str, write: bool) -> Result:
         kind = ResultStatus.REJECTED
         message = message or response.error or f"平台拒绝请求（{code or '无状态码'}）"
     return Result(kind, message, {"code": code} if code else None,
-                  response.sent_at, response.returned_at)
+                  response.sent_at, response.returned_at, http_status=status)
 
 
 class ReservationAPI:
@@ -72,14 +74,33 @@ class ReservationAPI:
         self, endpoint: str, *, method: str = "GET", params: dict | None = None,
         payload: dict | None = None, write: bool = False, stop: asyncio.Event | None = None,
         prepare: Callable[[UserInfo], Awaitable[dict]] | None = None, timeout: float = 6.0,
+        order_tag: str = "",
     ) -> Result:
         async def send(credential: Credential) -> Result:
             body = await prepare(credential.user) if prepare else payload
+            if order_tag and (stop is None or not stop.is_set()):
+                started_at = time.time()
+                log.info("→ 下单 %s 发送 @ %s", order_tag, format_stamp(started_at)[11:])
             response = await self.http.request(
                 method, BASE_URL + endpoint,
                 params={**(params or {}), "userid": credential.user.id, "token": credential.token},
                 json=body, stop=stop, timeout=timeout)
-            return _classify(response, credential.token, write)
+            result = _classify(response, credential.token, write)
+            if order_tag and (response.sent_at or response.connection_failed):
+                user = credential.user
+                message = (response.data or {}).get("msg") or result.message
+                message = message if isinstance(message, str) else ""
+                for secret in (credential.token, body["id"], user.id, user.customer_id, user.name, user.tel):
+                    if secret:
+                        message = message.replace(secret, "[已隐藏]")
+                        result.message = result.message.replace(secret, "[已隐藏]")
+                http = f"HTTP {response.status} | " if response.status is not None else ""
+                log.log(logging.INFO if result.ok else logging.WARNING,
+                        "← 下单 %s 返回 @ %s (+%.0fms) | %s%s | %s", order_tag,
+                        format_stamp(response.returned_at)[11:],
+                        (response.returned_at - (response.sent_at or started_at)) * 1000,
+                        http, result.status, " ".join(message.split())[:180])
+            return result
 
         if stop is not None and stop.is_set():
             return Result(ResultStatus.REJECTED, "任务已停止，未发送请求")
@@ -243,26 +264,30 @@ class ReservationAPI:
                 log.warning("%s 无法提交预约：%s", venue.label, exc)
                 return Result(ResultStatus.REJECTED, str(exc))
             prepared = prepared or self.prepare_order(target, venue, court, date)
+            tag = (f"{venue.label} {court.name}（编号 {court.no}） {date} {target.start}–{target.end} "
+                   f"(vid={sha256(proof.encode()).hexdigest()[:8]})")
+            order_date = f'{date} {datetime.now().strftime("%H:%M")}:00'
 
             async def prepare(user: UserInfo) -> dict:
-                order_date = f'{date} {datetime.now().strftime("%H:%M")}:00'
                 return {**prepared, "customerId": user.customer_id, "customerName": user.name,
                         "customerTel": user.tel, "id": proof, "orderDate": order_date,
                         "tmpOrderDate": order_date}
 
             async def submit() -> Result:
-                result = await self.request("saveOrder", method="POST", write=True,
-                                            prepare=prepare, stop=stop)
-                return replace(result, message=result.message.replace(proof, "[已隐藏]"))
+                return await self.request("saveOrder", method="POST", write=True,
+                                          prepare=prepare, stop=stop, order_tag=tag)
 
             result = await submit()
-            # 只有明确未送达（DNS / 建连失败）才等待后重试一次：平台没有收到首个
-            # 请求，复用同一个 VID 仍然有效。UNKNOWN 表示平台可能已受理，交给调用方核对。
-            if result.status == ResultStatus.NETWORK_ERROR and not stop.is_set():
-                log.warning("%s 预约未送达，等待 1s 后重试一次：%s", venue.label, result.message)
+            retryable = result.status == ResultStatus.NETWORK_ERROR or (
+                result.status == ResultStatus.UNKNOWN and result.http_status in (None, 502)
+                and os.getenv("BADMINTON_ORDER_VID_IDEMPOTENT") == "1")
+            if retryable and not stop.is_set():
+                log.warning("%s 等待 1s 后重发一次 | %s", tag, result.message)
                 await asyncio.sleep(1)
                 if not stop.is_set():
-                    result = await submit()
+                    retry = await submit()
+                    if retry.ok or result.status != ResultStatus.UNKNOWN:
+                        result = retry
         finally:
             self.vid.stop(owner)
         if not result.ok:

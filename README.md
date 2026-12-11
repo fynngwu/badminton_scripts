@@ -116,6 +116,18 @@ git pull --ff-only origin main
 
 重新执行对应的启动脚本即可。
 
+### 前端构建
+
+修改 `web/src` 后，使用 Node.js 20.19+（20.x）或 22.12+，在仓库根目录依次执行以下命令：
+
+```sh
+cd web
+npm ci
+npm run build
+```
+
+构建先检查 TypeScript 类型，再重新生成 `apps/server/src/server/web_dist/`。Windows 启动脚本直接使用该目录，提交前端源码时请一并提交生成的产物。
+
 ## 5. 常见问题
 
 - 启动时连接采集端失败：采集端可能尚未完成启动，Server 会自动重连。
