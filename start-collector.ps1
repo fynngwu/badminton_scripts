@@ -1,14 +1,8 @@
 ﻿# Badminton Collector 一键启动（Windows 10/11），由 start-collector.cmd 调用。
-# 前置条件：已自行安装并配置好 Clash Verge Rev。
-# 主流程：require_clash → ensure_uv → release_ports → sync_dependencies
-#         → ensure_certificate → configure_clash → start_collector
-# 每一步都按实际状态判断，重复运行不会重复安装或改写配置。
-#
-# 参数：-RestoreClash 恢复首次运行前的 Clash 全局扩展脚本后退出。
+# 主流程：准备依赖、释放采集端端口、信任 mitmproxy CA、启动 Collector。
 
 [CmdletBinding()]
 param(
-    [switch]$RestoreClash,
     [switch]$Elevated
 )
 
@@ -17,21 +11,11 @@ $ErrorActionPreference = 'Stop'
 $Root        = Split-Path -Parent $MyInvocation.MyCommand.Path
 $UvDirectory = Join-Path $env:USERPROFILE '.local\bin'
 $CaFile      = Join-Path $env:USERPROFILE '.mitmproxy\mitmproxy-ca-cert.cer'
-$ClashState  = Join-Path $Root '.setup-state\clash'
-$ClashBackup = Join-Path $ClashState 'Script.js.original'
-$ClashAbsent = Join-Path $ClashState 'Script.js.original_absent.flag'
-$ClashPath   = Join-Path $ClashState 'script_path.txt'
-$SiteFile    = Join-Path $Root 'packages\protocol\src\protocol\messages.py'
-$ClashFolder = 'io.github.clash-verge-rev.clash-verge-rev'
-$ProxyName   = 'MITM-Reservation'
-$BlockBegin  = '// BADMINTON_SETUP_BEGIN'
-$BlockEnd    = '// BADMINTON_SETUP_END'
 
-# 采集端监听的三个端口；与 Collector 重构后的默认值保持一致。
-$MitmPort   = 8080
+# 凭证接收与设备通道端口，与 Collector 默认值一致。
 $InboxPort  = 8765
 $DevicePort = 8766
-$CollectorPorts = @($MitmPort, $InboxPort, $DevicePort)
+$CollectorPorts = @($InboxPort, $DevicePort)
 
 Set-Location -LiteralPath $Root
 
@@ -45,62 +29,7 @@ function Test-Admin {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-# ── 1. Clash Verge Rev 前置检查 ─────────────────────────────────────────
-function Find-ClashExe {
-    foreach ($process in @(Get-Process -Name 'clash-verge' -ErrorAction SilentlyContinue)) {
-        try { if ($process.Path -and (Test-Path -LiteralPath $process.Path)) { return $process.Path } } catch { }
-    }
-    $directories = @()
-    foreach ($key in @(
-            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Clash Verge',
-            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Clash Verge',
-            'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Clash Verge')) {
-        $item = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
-        if ($item.InstallLocation) {
-            $directories += [Environment]::ExpandEnvironmentVariables(([string]$item.InstallLocation).Trim('"'))
-        }
-    }
-    $directories += @((Join-Path $env:ProgramFiles 'Clash Verge'),
-        (Join-Path ${env:ProgramFiles(x86)} 'Clash Verge'),
-        (Join-Path $env:LOCALAPPDATA 'Programs\Clash Verge'))
-    foreach ($directory in $directories) {
-        if (-not $directory) { continue }
-        foreach ($name in @('clash-verge.exe', 'Clash Verge.exe')) {
-            $exe = Join-Path $directory $name
-            if (Test-Path -LiteralPath $exe) { return $exe }
-        }
-    }
-    return $null
-}
-
-# 配置根目录：优先环境变量覆盖，其次是启动过之后实际存在的那一个。
-function Find-ClashRoot {
-    $candidates = @()
-    if ($env:CLASH_VERGE_CONFIG_DIR) { $candidates += $env:CLASH_VERGE_CONFIG_DIR }
-    $candidates += @((Join-Path $env:APPDATA $ClashFolder), (Join-Path $env:LOCALAPPDATA $ClashFolder))
-    foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath (Join-Path $candidate 'profiles')) { return $candidate }
-    }
-    return $candidates[0]
-}
-
-function Require-Clash {
-    if (Find-ClashExe) { Ok 'Clash Verge Rev 已安装'; return }
-    if (Test-Path -LiteralPath (Join-Path (Find-ClashRoot) 'profiles')) {
-        Ok 'Clash Verge Rev 已安装'; return
-    }
-    Fail '未检测到 Clash Verge Rev。请先安装并配置好 Clash Verge Rev（全局扩展脚本由本脚本注入）后重试'
-}
-
-# 预约域名与采集端 mitm 过滤同源：都来自 protocol.ReservationSite.host，避免两处漂移。
-function Read-ReservationHost {
-    $match = [regex]::Match((Get-Content -LiteralPath $SiteFile -Raw -Encoding UTF8),
-        '(?m)^\s*host\s*=\s*"([^"]+)"')
-    if (-not $match.Success) { Fail "无法从 $SiteFile 读取 ReservationSite.host" }
-    return $match.Groups[1].Value
-}
-
-# ── 2. uv ───────────────────────────────────────────────────────────────
+# ── 1. uv ───────────────────────────────────────────────────────────────
 function Add-PathDirectory([string]$Directory) {
     # 用户级 PATH 持久化，保留已有内容且不重复添加。
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -137,15 +66,15 @@ function Ensure-Uv {
     Ok "uv 可用：$version"
 }
 
-# ── 3. Python 与项目依赖 ────────────────────────────────────────────────
+# ── 2. Python 与项目依赖 ────────────────────────────────────────────────
 . (Join-Path $Root 'scripts\ensure-python.ps1')
 
 function Sync-Dependencies {
     Sync-ProjectPython 'apps/collector'
 }
 
-# ── 4. 端口 ─────────────────────────────────────────────────────────────
-# 8080、8765、8766 是采集端的固定工作端口：占用它们的进程一律结束，不再区分归属。
+# ── 3. 端口 ─────────────────────────────────────────────────────────────
+# 8765、8766 是采集端的固定工作端口，启动前释放。
 function Test-PortListening([int]$Port) {
     return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
 }
@@ -175,7 +104,7 @@ function Release-Ports {
     Ok "端口已就绪：$($CollectorPorts -join ', ')"
 }
 
-# ── 5. mitmproxy CA ─────────────────────────────────────────────────────
+# ── 4. mitmproxy CA ─────────────────────────────────────────────────────
 function Get-Thumbprint([string]$CertFile) {
     try { return (Get-PfxCertificate -FilePath $CertFile).Thumbprint.ToUpper() }
     catch { return $null }
@@ -192,13 +121,13 @@ function Test-Trusted([string]$Thumbprint) {
 }
 
 # 无头启动一个 mitmdump，让它按官方机制创建 ~/.mitmproxy 下的 CA，随后立即结束。
-# listen-port 0 由系统分配空闲端口，不占用采集端要用的 8080。
+# 生成 CA 时禁用代理服务，无需绑定本地端口。
 function New-Certificate {
     $mitmdump = Join-Path $Root 'apps\collector\.venv\Scripts\mitmdump.exe'
     if (-not (Test-Path -LiteralPath $mitmdump)) { Fail "未找到 $mitmdump；请先同步项目依赖" }
     Step '生成 mitmproxy CA（仅首次运行，约 10 秒）'
     $process = Start-Process -FilePath $mitmdump -PassThru -NoNewWindow -ArgumentList @(
-        '-q', '--listen-host', '127.0.0.1', '--listen-port', '0')
+        '-q', '--set', 'server=false')
     try {
         $deadline = (Get-Date).AddSeconds(45)
         while ((Get-Date) -lt $deadline -and -not $process.HasExited -and -not (Test-Path -LiteralPath $CaFile)) {
@@ -251,134 +180,7 @@ function Ensure-Certificate {
     Install-Certificate $CaFile $thumbprint
 }
 
-# ── 6. Clash 全局扩展脚本 ───────────────────────────────────────────────
-function Get-ScriptPath([string]$ConfigRoot) { return (Join-Path $ConfigRoot 'profiles\Script.js') }
-
-# 只在第一次接管时备份原始脚本；重复运行绝不覆盖备份。
-function Backup-Script([string]$Target) {
-    if ((Test-Path -LiteralPath $ClashBackup) -or (Test-Path -LiteralPath $ClashAbsent)) { return }
-    New-Item -ItemType Directory -Path $ClashState -Force | Out-Null
-    if (Test-Path -LiteralPath $Target) {
-        Copy-Item -LiteralPath $Target -Destination $ClashBackup -Force
-        Ok "已备份 Clash 原始全局扩展脚本：$ClashBackup"
-    } else {
-        Set-Content -LiteralPath $ClashAbsent -Value '1' -Encoding ASCII
-        Ok 'Clash 原本没有 Script.js，已记录原始状态'
-    }
-}
-
-# 在现有脚本上注入预约规则段并返回新内容；无法识别格式时返回 $null。
-function Add-ReservationRule([string]$Text, [string]$ReservationHost, [int]$Port) {
-    $block = @"
-$BlockBegin
-  // 由 badminton_scripts/start-collector.ps1 注入：把预约域名的请求转发给本机 mitmdump。
-  // 本段按标记块整体更新；撤销方式：start-collector.cmd -RestoreClash
-  const __badmintonProxyName = "$ProxyName";
-  const __badmintonRule = "DOMAIN,$ReservationHost,$ProxyName";
-
-  config.proxies = Array.isArray(config.proxies) ? config.proxies : [];
-  config.proxies = config.proxies.filter(
-    p => !(p && p.name === __badmintonProxyName)
-  );
-  config.proxies.push({
-    name: __badmintonProxyName,
-    type: "http",
-    server: "127.0.0.1",
-    port: $Port,
-  });
-
-  config.rules = Array.isArray(config.rules) ? config.rules : [];
-  config.rules = config.rules.filter(r => r !== __badmintonRule);
-  config.rules.unshift(__badmintonRule);
-$BlockEnd
-"@
-    if ($Text.Contains($BlockBegin)) {
-        $pattern = [regex]::Escape($BlockBegin) + '(?s).*?' + [regex]::Escape($BlockEnd)
-        return [regex]::Replace($Text, $pattern, { param($match) $block })
-    }
-    if ([string]::IsNullOrWhiteSpace($Text)) {
-        return "function main(config, profileName) {`r`n$block`r`n  return config;`r`n}`r`n"
-    }
-    if ([regex]::IsMatch($Text, 'function\s+main\s*\(')) {
-        # 原脚本可能在自己逻辑里改写 rules/proxies：重命名原 main 再包一层，
-        # 让原逻辑先执行、预约规则最后追加，保证规则不会被覆盖。
-        $renamed = [regex]::Replace($Text, 'function\s+main\s*\(', 'function __badminton_original_main(', 1)
-        $wrapper = "`r`n`r`nfunction main(config, profileName) {`r`n" +
-            "  config = __badminton_original_main(config, profileName) || config;`r`n" +
-            "$block`r`n  return config;`r`n}`r`n"
-        return $renamed + $wrapper
-    }
-    return $null
-}
-
-function Restart-Clash {
-    $exe = Find-ClashExe
-    $processes = @(Get-Process -Name 'clash-verge' -ErrorAction SilentlyContinue)
-    if (-not $exe -and $processes.Count -eq 0) {
-        Write-Host '[WARN] 未运行 Clash Verge 且找不到可执行文件：请手动启动 Clash Verge 使脚本生效' -ForegroundColor Yellow
-        return
-    }
-    if ($processes.Count -eq 0) {
-        Start-Process -FilePath $exe | Out-Null
-        Ok 'Clash Verge 已启动'
-        return
-    }
-    if (-not $exe) {
-        Write-Host '[WARN] 无法取得 Clash Verge 路径：请手动重启 Clash Verge 使脚本生效' -ForegroundColor Yellow
-        return
-    }
-    Step '重启 Clash Verge 使全局扩展脚本生效'
-    $processes | ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
-    Start-Sleep -Seconds 2
-    Start-Process -FilePath $exe | Out-Null
-    Ok 'Clash Verge 已重启'
-}
-
-function Configure-Clash {
-    $scriptPath = Get-ScriptPath (Find-ClashRoot)
-    $original = ''
-    if (Test-Path -LiteralPath $scriptPath) {
-        $original = Get-Content -LiteralPath $scriptPath -Raw -Encoding UTF8
-    }
-    $updated = Add-ReservationRule $original (Read-ReservationHost) $MitmPort
-    if ($null -eq $updated) {
-        Fail "无法识别 Clash 全局扩展脚本格式（缺少 function main）：$scriptPath。请手动处理后重试"
-    }
-
-    if ($updated -ne $original) {
-        New-Item -ItemType Directory -Path (Split-Path -Parent $scriptPath) -Force | Out-Null
-        Backup-Script $scriptPath
-        Set-Content -LiteralPath $ClashPath -Value $scriptPath -Encoding UTF8
-        [IO.File]::WriteAllText($scriptPath, $updated, (New-Object System.Text.UTF8Encoding($false)))
-        Ok "已注入预约规则：$scriptPath"
-        Restart-Clash
-        return
-    }
-    Ok '预约规则已是最新'
-    if (-not (Get-Process -Name 'clash-verge' -ErrorAction SilentlyContinue)) { Restart-Clash }
-}
-
-# ── 7. 恢复 Clash 原始脚本 ──────────────────────────────────────────────
-function Restore-ClashScript {
-    $scriptPath = Get-ScriptPath (Find-ClashRoot)
-    if (Test-Path -LiteralPath $ClashPath) {
-        $recorded = (Get-Content -LiteralPath $ClashPath -Raw -Encoding UTF8).Trim()
-        if ($recorded) { $scriptPath = $recorded }
-    }
-    if (Test-Path -LiteralPath $ClashBackup) {
-        Copy-Item -LiteralPath $ClashBackup -Destination $scriptPath -Force
-        Ok "已恢复首次运行前的 Clash 全局扩展脚本：$scriptPath"
-    } elseif (Test-Path -LiteralPath $ClashAbsent) {
-        Remove-Item -LiteralPath $scriptPath -Force -ErrorAction SilentlyContinue
-        Ok '首次运行前没有 Script.js，已删除本脚本创建的全局扩展脚本'
-    } else {
-        Fail "没有找到 Clash 原始脚本备份：$ClashState"
-    }
-    Remove-Item -LiteralPath $ClashBackup, $ClashAbsent, $ClashPath -Force -ErrorAction SilentlyContinue
-    Restart-Clash
-}
-
-# ── 8. 启动采集端 ───────────────────────────────────────────────────────
+# ── 5. 启动采集端 ───────────────────────────────────────────────────────
 # 启动命令集中在这里，便于随 Collector 重构统一调整。
 function Start-Collector {
     Write-Host ''
@@ -392,12 +194,8 @@ function Start-Collector {
 Write-Host ''
 Write-Host '========== Badminton Collector ==========' -ForegroundColor DarkCyan
 
-if ($RestoreClash) { Restore-ClashScript; exit 0 }
-
-Require-Clash
 Ensure-Uv
 Release-Ports
 Sync-Dependencies
 Ensure-Certificate
-Configure-Clash
 Start-Collector

@@ -7,7 +7,7 @@ dependencies = [
     "badminton-protocol",
     "httpx>=0.28",
     "websockets>=15",
-    "mitmproxy; sys_platform == 'win32'",
+    "mitmproxy>=10.2; sys_platform == 'win32'",
     "pywinauto; sys_platform == 'win32'",
     "pywin32; sys_platform == 'win32'",
     "comtypes; sys_platform == 'win32'",

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 INBOX_PATH = "/credential"
+MITM_READY = "[MITM_READY]"
 # 一次投递的等待上限：接收端处理投递与插件等待应答共用这一个值，两端语义一致。
 INBOX_TIMEOUT = 7.0
 
@@ -27,8 +28,6 @@ def data_dir(explicit: str) -> Path:
 
 @dataclass(frozen=True)
 class Settings:
-    mitm_host: str = "127.0.0.1"
-    mitm_port: int = 8080
     inbox_host: str = "127.0.0.1"
     inbox_port: int = 8765
     # 设备通道由主服务经 Tailscale 主动拨号：访问控制交给 Windows 防火墙与 Tailscale ACL。

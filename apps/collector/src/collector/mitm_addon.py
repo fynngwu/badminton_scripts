@@ -9,7 +9,7 @@ import httpx
 
 from protocol.messages import ReservationSite
 
-from collector.settings import INBOX_TIMEOUT, Settings, inbox_url
+from collector.settings import INBOX_TIMEOUT, MITM_READY, Settings, inbox_url
 
 
 log = logging.getLogger("mitm")
@@ -20,6 +20,10 @@ PROFILE_API = "/api/blade-app/qywx/getUserInfoByUserid"
 INBOX = inbox_url(Settings.inbox_host, Settings.inbox_port)
 # 采集端用户字段 → 平台用户资料字段。
 USER_FIELDS = {"id": "code", "customer_id": "id", "name": "name", "tel": "tel"}
+
+
+def running() -> None:
+    print(MITM_READY, flush=True)
 
 
 def done() -> None:

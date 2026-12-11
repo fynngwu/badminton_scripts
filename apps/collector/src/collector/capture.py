@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import socket
+import re
 import subprocess
 import sys
 import threading
@@ -20,17 +20,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from time import monotonic
 
-from protocol.messages import CredentialUpdate, parse_credential_update
+from protocol.messages import CredentialUpdate, ReservationSite, parse_credential_update
 
-from collector.settings import INBOX_PATH, INBOX_TIMEOUT
+from collector.settings import INBOX_PATH, INBOX_TIMEOUT, MITM_READY
 
 log = logging.getLogger("collector")
 
 ADDON = Path(__file__).with_name("mitm_addon.py")
-MITM_STARTUP_TIMEOUT = 12.0
+MITM_STARTUP_TIMEOUT = 32.0
 MITM_SHUTDOWN_GRACE = 3.0
-# mitmdump 自身启停与健康检查的最大开销；mitmdump 的启动判定另由 MITM_STARTUP_TIMEOUT 限定。
-MITM_OVERHEAD_SEC = 20.0
 
 
 class Capture:
@@ -89,7 +87,6 @@ class Capture:
         await asyncio.to_thread(server.shutdown)
         server.server_close()
         await asyncio.to_thread(thread.join, 2.0)
-        log.info("[capture] 凭证接收已停止")
 
     def receive(self, body: bytes) -> None:
         """HTTP 线程调用：把投递交给事件循环，并等待 Collector 处理完成。"""
@@ -102,87 +99,67 @@ class Capture:
 
     # ── mitmdump 子进程 ────────────────────────────────────
     async def start_mitmdump(self) -> None:
-        """拉起 mitmdump 并等到它开始监听；失败时抛 RuntimeError。"""
-        host, port = self.settings.mitm_host, self.settings.mitm_port
-        if _listening(host, port):
-            raise RuntimeError(f"端口 {host}:{port} 已被占用；请先停止旧进程再启动采集端")
-
-        log.info("[mitm] 正在拉起 mitmdump（%s:%d，无窗口）…", host, port)
+        """等待 mitmproxy 完成 Local Capture 初始化。"""
+        ready = threading.Event()
         try:
-            self.process = _spawn(self.settings)
+            process = self.process = _spawn()
         except OSError as exc:
             raise RuntimeError(f"mitmdump 启动失败：{exc}") from None
-        threading.Thread(target=_forward, args=(self.process.stdout,),
+        threading.Thread(target=_forward, args=(process.stdout, ready),
                          name="mitm-log", daemon=True).start()
 
-        # 启动预算要覆盖 mitmdump 自身的启停开销，否则采集中途失败会在关闭时被打断。
-        started = monotonic()
-        deadline = started + MITM_STARTUP_TIMEOUT + MITM_OVERHEAD_SEC
-        while monotonic() < deadline:
-            code = self.process.poll()
+        deadline = monotonic() + MITM_STARTUP_TIMEOUT
+        while True:
+            code = process.poll()
             if code is not None:
                 raise RuntimeError(f"mitmdump 提前退出（code={code}）；详见 collector.log")
-            if _listening(host, port):
-                log.info("[mitm] mitmproxy 已就绪：%s:%d", host, port)
+            if ready.is_set():
+                log.info("[mitm] Local Capture 已就绪")
                 return
+            if monotonic() >= deadline:
+                raise RuntimeError("mitmdump 等待就绪超时，请检查 Windows 管理员授权与 collector.log")
             await asyncio.sleep(0.2)
-        raise RuntimeError(
-            f"mitmdump {monotonic() - started:.0f}s 内未监听 {host}:{port}")
 
     def stop_mitmdump(self) -> None:
         process, self.process = self.process, None
         if process is None or process.poll() is not None:
             return
-        log.info("[mitm] 关闭 mitmdump")
         process.terminate()
         try:
             process.wait(timeout=MITM_SHUTDOWN_GRACE)
         except subprocess.TimeoutExpired:
+            log.warning("[mitm] mitmdump 退出超时，强制结束子进程")
             process.kill()
 
 
-def _listening(host: str, port: int) -> bool:
-    try:
-        with socket.create_connection((host, port), timeout=0.2):
-            return True
-    except OSError:
-        return False
-
-
-def _spawn(settings) -> subprocess.Popen:
+def _spawn() -> subprocess.Popen:
     """按当前解释器所在目录找到 mitmdump，并以标准 -s 方式加载 mitm_addon。"""
     exe = Path(sys.executable).with_name("mitmdump.exe")
     if not exe.is_file():
         raise OSError(f"未找到 {exe}；请重新安装采集端依赖")
     command = [
         str(exe),
-        "--listen-host", settings.mitm_host,
-        "--listen-port", str(settings.mitm_port),
+        "--mode", "local:WXWorkWeb.exe",
+        "--allow-hosts", rf"^{re.escape(ReservationSite.host)}:443$",
+        "--set", "flow_detail=0",
+        "--set", "termlog_verbosity=warn",
         "-s", str(ADDON),
     ]
-    log.info("[mitm] 启动命令: %s", " ".join(command))
     return subprocess.Popen(
         command, cwd=str(ADDON.parent), stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
         creationflags=subprocess.CREATE_NO_WINDOW)
 
 
-def _forward(pipe) -> None:
-    """转发 mitmdump 的标准输出：插件状态（[TOKEN]）、监听状态、告警与错误。
-
-        子进程的输出与日志都走这根管道；凭证与用户资料不进入日志，而是由插件
-        投递到本地接收端，因此这里只按行过滤状态与问题信息。
-    """
+def _forward(pipe, ready: threading.Event) -> None:
+    """消费插件的就绪信号，转发 mitmdump 告警和错误。"""
     try:
         for raw in iter(pipe.readline, b""):
-            text = raw.decode("utf-8", errors="replace").rstrip()
-            if (
-                "[TOKEN]" in text
-                or "listening at" in text
-                or "Error" in text
-                or "WARNING" in text
-            ):
-                log.info("[mitm] %s", text)
+            text = raw.decode("utf-8", errors="replace").strip()
+            if text == MITM_READY:
+                ready.set()
+            elif text:
+                log.warning("[mitm] %s", text)
     except (OSError, ValueError) as read_failed:
         log.warning("[mitm] 读取输出失败: %s", read_failed)
     finally:

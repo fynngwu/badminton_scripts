@@ -187,9 +187,8 @@ def main() -> None:
     folder = data_dir(args.data_dir)
     setup_logging(folder)
     settings = Settings()
-    log.info("[collector] 设备通道 %s:%d；mitm %s:%d；凭证接收 %s:%d",
+    log.info("[collector] 设备通道 %s:%d；凭证接收 %s:%d",
              settings.device_host, settings.device_port,
-             settings.mitm_host, settings.mitm_port,
              settings.inbox_host, settings.inbox_port)
     try:
         asyncio.run(Collector(settings).run())

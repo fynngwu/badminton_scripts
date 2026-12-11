@@ -1,6 +1,6 @@
 @echo off
 rem Badminton Collector launcher for Windows 10/11.
-rem Double-click this file. Prerequisite: Clash Verge Rev is installed and configured.
+rem Double-click this file to start mitmproxy Local Capture. Windows may request administrator approval.
 rem All setup lives in start-collector.ps1; the Collector then runs in this window.
 rem Press Ctrl+C to stop it. The window stays open on failure so you can read the error.
 setlocal DisableDelayedExpansion
