@@ -66,6 +66,7 @@ class Scheduler:
             raise ValueError(f"任务已注册: {task.id}")
         task.done = asyncio.get_running_loop().create_future()
         self.tasks[task.id] = task
+        log.info("任务注册: %s", task.id)
         self.history.pop(task.id, None)
         self._last_details.pop(task.id, None)
         self.changed()
@@ -172,6 +173,8 @@ class Scheduler:
 
     def _finish(self, task: Task, result: Result) -> None:
         del self.tasks[task.id]
+        reason = "任务已停止" if task.stop.is_set() else result.message or result.status.value
+        log.info("任务注销: %s（%s）", task.id, reason)
         if task.on_finish is not None:
             task.on_finish()
         if task.keep_details:
