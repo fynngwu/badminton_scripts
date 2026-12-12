@@ -49,10 +49,10 @@ function Add-PathDirectory([string]$Directory) {
 function Ensure-Uv {
     $uvExe = Join-Path $UvDirectory 'uv.exe'
     if (-not (Get-Command uv.exe -ErrorAction SilentlyContinue) -and -not (Test-Path -LiteralPath $uvExe)) {
-        Step '未检测到 uv，使用 Astral 官方安装器安装到 %USERPROFILE%\.local\bin'
+        Step '未检测到 uv，优先通过中科大镜像安装到 %USERPROFILE%\.local\bin'
         $env:UV_INSTALL_DIR = $UvDirectory
         $env:UV_NO_MODIFY_PATH = '1'
-        try { Invoke-RestMethod 'https://astral.sh/uv/install.ps1' | Invoke-Expression }
+        try { Install-Uv }
         catch { Fail "uv 安装失败：$($_.Exception.Message)" }
         finally {
             Remove-Item Env:\UV_INSTALL_DIR, Env:\UV_NO_MODIFY_PATH -ErrorAction SilentlyContinue
