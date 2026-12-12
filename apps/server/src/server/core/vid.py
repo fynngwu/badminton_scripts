@@ -74,7 +74,6 @@ class VidPool:
             # 队列已满：丢弃最早的一个，其余 worker 仍在持续补充。
             self._available.pop(next(iter(self._available)))
         self._available[vid] = min(expires_at, time.time() + VID_MAX_AGE)
-        self._stats.append({"ok": True, "ts": datetime.now().strftime("%H:%M:%S")})
         self._wake.set()
         return True
 

@@ -436,7 +436,7 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
                 log_seq = previous["logs"][-1]["seq"] if previous["logs"] else 0
                 yield frame("snapshot", previous)
                 while True:
-                    tick = 1 if any(task.interval for task in scheduler.tasks.values()) else 20
+                    tick = 1 if vid.running or any(task.interval for task in scheduler.tasks.values()) else 20
                     try:
                         topic, data = await asyncio.wait_for(queue.get(), timeout=tick)
                         if topic:
