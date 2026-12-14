@@ -41,7 +41,7 @@ async def _check_version(app):
             version["error"] = str(exc)
         app.state.version = version
         app.state.changed()
-        await asyncio.sleep(1800)
+        await asyncio.sleep(30 if version["error"] else 1800)
 
 
 def assemble(folder: Path, template: Path | None = None):

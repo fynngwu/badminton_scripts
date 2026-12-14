@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import subprocess
 import time
 from dataclasses import asdict
@@ -34,7 +35,11 @@ def run_git(*args: str) -> str:
                             env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"},
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if result.returncode:
-        raise ValueError("Git 命令失败，请检查仓库、网络及访问权限")
+        error = result.stderr.decode(errors="replace").strip()
+        error = re.sub(r"://[^/\s]+@", "://***@", error)
+        error = re.sub(r"""([?&][^=\s&]+)=[^&\s'"]*""", r"\1=***", error)
+        error = re.sub(r"(?i)(authorization:\s*).+", r"\1***", error)
+        raise ValueError(error[:500] or "Git 命令失败，请检查仓库、网络及访问权限")
     return result.stdout.decode(errors="replace").strip()
 
 
