@@ -56,7 +56,7 @@ def services():
     import win32job
     import win32process
 
-    job = win32job.CreateJobObject(None, None)
+    job = win32job.CreateJobObject(None, "")
     kind = win32job.JobObjectExtendedLimitInformation
     limits = win32job.QueryInformationJobObject(job, kind)
     limits["BasicLimitInformation"]["LimitFlags"] = win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
