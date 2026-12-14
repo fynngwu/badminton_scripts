@@ -14,9 +14,9 @@ from server.core.captcha import get_vid_once
 log = logging.getLogger("court")
 # 单个 VID 的最长存活时间：平台侧有效期比这更短，取用方按剩余时间自行判断。
 VID_MAX_AGE = 7.9
-# 队列上限与后台补充节奏：多个 worker 错峰求解，避免同时打到平台限流。
+# 后台补充的有效库存目标与节奏。
 VID_WORKERS = 7
-VID_QUEUE_SIZE = 6
+VID_REPLENISH_TARGET = 6
 VID_STAGGER = 1.3
 VID_INTERVAL_MIN = 9.0
 VID_INTERVAL_MAX = 11.0
@@ -37,7 +37,7 @@ class VidUnavailable(RuntimeError):
 class VidPool:
     def __init__(self, can_replenish: Callable[[], bool]):
         self._can_replenish = can_replenish
-        self._available: dict[str, float] = {}
+        self._available: deque[tuple[str, float]] = deque(maxlen=6)
         self._used: dict[str, float] = {}
         self._wake = asyncio.Event()
         self._lifecycle = asyncio.Lock()
@@ -66,14 +66,12 @@ class VidPool:
 
     def provide(self, vid: str, *, expires_at: float) -> bool:
         """仅由受支持的签发流程在平台验证成功后调用。"""
-        self._expire()
-        if (not self.running or not vid or expires_at <= time.time()
-                or vid in self._available or vid in self._used):
+        now = time.time()
+        if (not self.running or not vid or expires_at <= now
+                or self._used.get(vid, now) > now
+                or any(vid == queued and expiry > now for queued, expiry in self._available)):
             return False
-        if len(self._available) >= VID_QUEUE_SIZE:
-            # 队列已满：丢弃最早的一个，其余 worker 仍在持续补充。
-            self._available.pop(next(iter(self._available)))
-        self._available[vid] = min(expires_at, time.time() + VID_MAX_AGE)
+        self._available.append((vid, min(expires_at, now + VID_MAX_AGE)))
         self._wake.set()
         return True
 
@@ -81,11 +79,15 @@ class VidPool:
         """从开启的池领取 VID，空池等待超时后按需请求一个。"""
         provider = self._provider
         deadline = time.monotonic() + VID_WAIT_SECONDS
+        now = time.time()
+        self._used = {vid: expiry for vid, expiry in self._used.items() if expiry > now}
         while stop is None or not stop.is_set():
             self._require_running(provider)
-            self._expire()
-            if self._available:
-                return self._take()[0]
+            while self._available:
+                vid, expires_at = self._available.popleft()
+                if expires_at > time.time():
+                    self._used[vid] = expires_at
+                    return vid
             remain = deadline - time.monotonic()
             if remain <= 0 or not self._can_replenish():
                 break
@@ -109,13 +111,6 @@ class VidPool:
         if vid is None:
             raise VidUnavailable("无法取得平台签发的有效验证凭证，预约未提交")
         return vid
-
-    def _take(self) -> tuple[str, float]:
-        """领取最早补入的凭证：先补的先到期，先取先过期。"""
-        vid = next(iter(self._available))
-        expires_at = self._available.pop(vid)
-        self._used[vid] = expires_at
-        return vid, expires_at
 
     def _require_running(self, provider: asyncio.Task | None) -> asyncio.Task:
         if provider is None or provider is not self._provider or provider.done():
@@ -143,8 +138,9 @@ class VidPool:
             if provider is not self._provider or not self.running:
                 return None, {}
             if replenish:
-                self._expire()
-                if not self._can_replenish() or len(self._available) >= VID_QUEUE_SIZE:
+                now = time.time()
+                valid_count = sum(expiry > now for _, expiry in self._available)
+                if not self._can_replenish() or valid_count >= VID_REPLENISH_TARGET:
                     return None, {}
             try:
                 vid, timing = await get_vid_once(
@@ -183,12 +179,6 @@ class VidPool:
             await asyncio.sleep(random.uniform(VID_INTERVAL_MIN, VID_INTERVAL_MAX))
 
     def snapshot(self) -> dict:
-        self._expire()
-        return {"running": self.running, "count": len(self._available), "stats": list(self._stats)}
-
-    def _expire(self) -> None:
         now = time.time()
-        for entries in (self._available, self._used):
-            for vid, expiry in tuple(entries.items()):
-                if expiry <= now:
-                    del entries[vid]
+        count = sum(expiry > now for _, expiry in self._available)
+        return {"running": self.running, "count": count, "stats": list(self._stats)}
