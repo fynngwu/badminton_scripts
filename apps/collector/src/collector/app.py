@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from time import monotonic, time
@@ -61,7 +62,14 @@ class Collector:
                              ping_timeout=20.0):
                 log.info("[device] 监听 %s:%d，等待 Server 连接",
                          self.settings.device_host, self.settings.device_port)
-                await asyncio.Future()
+                session = os.environ.get("COURT_SESSION")
+                if not session:
+                    await asyncio.Future()
+                else:
+                    folder = Path(session)
+                    (folder / "collector.ready").touch()
+                    while not (folder / "stop").exists():
+                        await asyncio.sleep(0.5)
         except RuntimeError as exc:
             # 本地捕获无法就绪时采集端无从工作：明确报错并由进程退出。
             raise SystemExit(f"采集端未就绪：{exc}") from None

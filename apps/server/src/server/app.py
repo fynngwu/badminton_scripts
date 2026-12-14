@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import subprocess
 import time
 from dataclasses import asdict
 from datetime import date as Date
@@ -11,7 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -25,6 +27,15 @@ from server.utils.time import format_stamp
 
 log = logging.getLogger("court")
 WEB_DIST = Path(__file__).resolve().with_name("web_dist")
+
+
+def run_git(*args: str) -> str:
+    result = subprocess.run(["git", *args], capture_output=True, timeout=15,
+                            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"},
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode:
+        raise ValueError("Git 命令失败，请检查仓库、网络及访问权限")
+    return result.stdout.decode(errors="replace").strip()
 
 
 class ConfigIn(BaseModel):
@@ -83,6 +94,9 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
             queue.put_nowait((topic, data))
 
     app.state.changed = publish
+    app.state.device = device
+    app.state.stopping = False
+    app.state.version = None
 
     def gym_for(key: str | None):
         venue = store.venues.get(key or next(iter(store.venues), ""))
@@ -160,7 +174,10 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
         ready = bool(store.venues and config.user and auth.user and config.user.id == auth.user.id)
         return {"ready": ready, "needs_sync": bool(auth.user and not ready),
                 "syncing": scheduler.get("config:sync") is not None,
-                "setup_error": config.sync_error}
+                "setup_error": config.sync_error, "version": app.state.version if local_collector() else None}
+
+    def local_collector():
+        return device.url in ("ws://127.0.0.1:8766/device", "ws://localhost:8766/device")
 
     def device_view() -> dict:
         return {**device.snapshot(), **auth.snapshot()}
@@ -251,6 +268,32 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
     @app.get("/api/state")
     async def get_state():
         return snapshot()
+
+    @app.post("/api/update")
+    async def update(request: Request):
+        session, version = app.state.session, app.state.version
+        host = request.headers.get("host")
+        port = request.scope["server"][1]
+        suffix = f":{port}" if port != 80 else ""
+        if (not session or not local_collector() or not request.client or request.client.host != "127.0.0.1"
+                or host not in (f"127.0.0.1{suffix}", f"localhost{suffix}")
+                or request.headers.get("origin") != f"http://{host}"):
+            raise HTTPException(403, "仅支持 Windows 单机本地更新")
+        if app.state.stopping or (session / "update").exists():
+            raise HTTPException(409, "正在退出或更新")
+        if not version or version["error"] or not version["latest"] or version["latest"] == version["current"]:
+            raise HTTPException(409, "当前没有可用更新")
+        try:
+            if await asyncio.to_thread(run_git, "branch", "--show-current") != "main":
+                raise HTTPException(409, "请先切换到 main 分支")
+            if await asyncio.to_thread(run_git, "status", "--porcelain", "-uno"):
+                raise HTTPException(409, "本地有未提交的修改，已取消更新")
+            (session / "update").touch(exist_ok=False)
+        except FileExistsError:
+            raise HTTPException(409, "正在更新")
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            raise HTTPException(409, str(exc))
+        return {"ok": True}
 
     @app.post("/api/config/sync")
     async def sync():
@@ -435,7 +478,7 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
                 previous = snapshot()
                 log_seq = previous["logs"][-1]["seq"] if previous["logs"] else 0
                 yield frame("snapshot", previous)
-                while True:
+                while not app.state.stopping:
                     tick = 1 if vid.running or any(task.interval for task in scheduler.tasks.values()) else 20
                     try:
                         topic, data = await asyncio.wait_for(queue.get(), timeout=tick)

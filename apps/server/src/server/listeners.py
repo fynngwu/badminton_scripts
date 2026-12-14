@@ -36,6 +36,20 @@ def _listener(host: str, port: int) -> socket.socket:
     return listener
 
 
+class _TrayServer(uvicorn.Server):
+    async def on_tick(self, counter: int) -> bool:
+        if counter % 5 == 0:
+            state = self.config.app.state
+            if (state.session / "stop").exists():
+                self.should_exit = state.stopping = True
+                state.changed()
+            elif state.device.snapshot()["status"] != "offline":
+                ready = state.session / "server.ready"
+                if not ready.exists():
+                    ready.touch()
+        return await super().on_tick(counter)
+
+
 class _BrowserServer(uvicorn.Server):
     def __init__(self, config, initialized: asyncio.Event | None):
         super().__init__(config)
@@ -116,7 +130,10 @@ def run(app: ASGIApp, host: str = LOOPBACK, port: int = 8000,
         open_browser: bool = False, initialized: asyncio.Event | None = None) -> None:
     # 使用 socket 的实际地址，不信任任何转发头。
     config = uvicorn.Config(app, host=host, port=port, proxy_headers=False)
-    server = _BrowserServer(config, initialized) if open_browser else uvicorn.Server(config)
+    if app.state.session:
+        server = _TrayServer(config)
+    else:
+        server = _BrowserServer(config, initialized) if open_browser else uvicorn.Server(config)
     with _listener(host, port) as listener:
         log.info("Server UI: http://%s:%d/", host, port)
         if host != LOOPBACK:

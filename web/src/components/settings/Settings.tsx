@@ -34,6 +34,18 @@ export function Settings({ app, notify, onReload }: {
   const device = app.connected ? app.device : null
   const tokenSet = app.device?.token_set ?? false
 
+  const version = ['localhost', '127.0.0.1'].includes(globalThis.location?.hostname) ? system.version : null
+  const [updating, setUpdating] = useState(false)
+  useEffect(() => {
+    if (!app.connected) setUpdating(false)
+  }, [app.connected])
+  const available = version?.latest && !version.error && version.latest !== version.current
+  const update = () => run('update', async () => {
+    if (!window.confirm('更新将中断运行中的任务并重启整个程序，是否继续？')) return
+    await api.update()
+    setUpdating(true)
+  })
+
   const fetchToken = () => run('token', async () => {
     const result = await api.fetchToken()
     await onReload()
@@ -104,6 +116,18 @@ export function Settings({ app, notify, onReload }: {
           {system.syncing && <span className="text-warning">正在同步</span>}
         </div>
       </Panel>
+
+      {version && (
+        <Panel title="程序更新"
+          desc={updating ? '正在更新并重启' : version.error || (!version.latest ? '正在检查更新' : available ? '发现新版本' : '已是最新版本')}
+          actions={<BusyButton size="sm" variant="secondary" busy={busy === 'update' || updating}
+            isDisabled={!available || !app.connected || updating} onPress={() => void update()}>更新并重启</BusyButton>}
+          contentClassName="flex flex-wrap gap-4 text-sm">
+          <span>当前版本 <code title={version.current}>{version.current.slice(0, 8) || '—'}</code></span>
+          <span>最新版本 <code title={version.latest}>{version.latest.slice(0, 8) || '—'}</code></span>
+          {version.previous && <span className="text-danger">{version.previous}</span>}
+        </Panel>
+      )}
 
       <Panel title="外观" desc="深色为默认主题；选择保存在本浏览器" contentClassName="flex flex-col gap-3">
         <ThemeChoice value={theme} onChange={setTheme} />

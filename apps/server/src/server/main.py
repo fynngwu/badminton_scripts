@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from server import listeners
-from server.app import create_app
+from server.app import create_app, run_git
 from server.core.api import ReservationAPI
 from server.core.auth import AuthError, AuthManager
 from server.core.device import Device
@@ -24,6 +24,24 @@ from server.data.models import Result, ResultStatus
 from server.data.store import Store
 from server.tasks.auto import daily_restart
 from server.utils.log import LogBuffer, close_logging, log, setup_logging
+
+
+async def _check_version(app):
+    while True:
+        version = app.state.version.copy()
+        try:
+            if not version["current"]:
+                version["current"] = await asyncio.to_thread(run_git, "rev-parse", "HEAD")
+            remote = await asyncio.to_thread(run_git, "ls-remote", "--exit-code", "origin", "refs/heads/main")
+            version["latest"] = remote.partition("\t")[0]
+            version["error"] = ""
+        except subprocess.TimeoutExpired:
+            version["error"] = "检查更新超时"
+        except (OSError, ValueError) as exc:
+            version["error"] = str(exc)
+        app.state.version = version
+        app.state.changed()
+        await asyncio.sleep(1800)
 
 
 def assemble(folder: Path, template: Path | None = None):
@@ -117,9 +135,13 @@ def assemble(folder: Path, template: Path | None = None):
             daily_restart(scheduler, store.venues, config.auto, app.state.start_auto, changed),
             name="daily-restart",
         )
+        checker = None
         try:
             await scheduler.start()
             await load_config(startup=True)
+            if app.state.session:
+                app.state.version = {"current": "", "latest": "", "error": "", "previous": os.environ.get("COURT_UPDATE_ERROR", "")}
+                checker = asyncio.create_task(_check_version(app))
             await vid.start()
             if not device.url:
                 initialized.set()
@@ -127,6 +149,9 @@ def assemble(folder: Path, template: Path | None = None):
             yield
         finally:
             device.on_connected = auth.on_change = device.on_credential = None
+            if checker:
+                checker.cancel()
+                await asyncio.gather(checker, return_exceptions=True)
             restart.cancel()
             await asyncio.gather(restart, return_exceptions=True)
             await scheduler.shutdown()
@@ -139,6 +164,8 @@ def assemble(folder: Path, template: Path | None = None):
 
     app = create_app(config, store, auth, device, vid, api, scheduler, logs,
                      lifespan=lifespan, sync_config=sync_config, reload_config=load_config)
+    session = os.environ.get("COURT_SESSION") if sys.platform == "win32" else None
+    app.state.session = Path(session) if session else None
     return app, initialized
 
 
