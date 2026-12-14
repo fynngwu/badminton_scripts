@@ -151,7 +151,10 @@ class Collector:
     async def accept(self, update: CredentialUpdate) -> None:
         """逐条转发采集事件，并保留各类最近收到的事件以供重连同步。"""
         async with self.send_lock:
+            previous = next(reversed(self.reports.values()), None)
+            self.reports.pop(type(update), None)
             self.reports[type(update)] = update
+            log.info("[凭证] %s", "原 Token 仍然有效" if previous and previous.token == update.token else "获取新 Token")
             ws = self.connection
             if not self.ready or ws is None:
                 return

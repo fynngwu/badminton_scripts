@@ -33,6 +33,11 @@ def assemble(folder: Path, template: Path | None = None):
     device = Device()
     auth = AuthManager(device, expected_user=lambda: config.user)
 
+    def config_ready() -> bool:
+        user, expected = auth.user, config.user
+        return bool(store.venues and expected and user and
+                    (user.id, user.customer_id) == (expected.id, expected.customer_id))
+
     def vid_ready() -> bool:
         user = auth.user
         if not (store.venues and config.user and user and config.user.id == user.id):
@@ -48,14 +53,18 @@ def assemble(folder: Path, template: Path | None = None):
 
     async def sync_config(*, automatic: bool = False) -> Result:
         try:
-            credential = await auth.get()
-            result = (Result(ResultStatus.SUCCESS, "配置已就绪") if automatic and store.venues
-                      else await config.sync(credential.user, api.list_venues, api.list_courts))
+            if automatic and not auth.user:
+                await auth.refresh()
+            if automatic and (config_ready() or not auth.user):
+                result = Result(ResultStatus.SUCCESS, "配置已就绪" if auth.user else "等待账号资料")
+            else:
+                credential = await auth.get()
+                result = await config.sync(credential.user, api.list_venues, api.list_courts)
         except AuthError as exc:
             result = Result(ResultStatus.AUTH_FAILED, str(exc))
         except (OSError, ValueError, TypeError) as exc:
             result = Result(ResultStatus.REJECTED, str(exc))
-        config.sync_error = "" if result.ok else result.message
+        config.sync_error = "" if result.ok or config_ready() else result.message
         if not result.ok:
             log.warning("[配置] 同步失败：%s", result.message)
         initialized.set()
@@ -73,14 +82,17 @@ def assemble(folder: Path, template: Path | None = None):
                 if not startup:
                     raise
                 log.warning("[凭证] 无法载入手动 Token：%s", exc)
+        if config.user:
+            ensure_config()
         app.state.restore_plans()
         if device.url != config.device_url:
             await device.close()
             device.url = config.device_url
             await device.connect()
 
-    def on_connected() -> None:
-        if auth.user and store.venues:
+    def ensure_config() -> None:
+        if config_ready():
+            config.sync_error = ""
             initialized.set()
         elif scheduler.get("config:sync") is None:
             async def initialize() -> Result:
@@ -95,12 +107,11 @@ def assemble(folder: Path, template: Path | None = None):
         logs.on_change = lambda: loop.call_soon_threadsafe(changed)
 
         def credential_changed():
+            ensure_config()
             changed()
-            if auth.user and not store.venues:
-                on_connected()
 
         auth.on_change = credential_changed
-        device.on_connected = on_connected
+        device.on_connected = ensure_config
         setup_logging(folder / "logs" / "debug.log", logs)
         restart = asyncio.create_task(
             daily_restart(scheduler, store.venues, config.auto, app.state.start_auto, changed),

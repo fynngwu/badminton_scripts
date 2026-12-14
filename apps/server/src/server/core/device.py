@@ -12,7 +12,7 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import InvalidHandshake, WebSocketException
 
 from protocol.messages import (
-    PROTOCOL_VERSION, CredentialUpdate, Envelope, MessageType, TokenUpdate,
+    PROTOCOL_VERSION, CredentialUpdate, Envelope, MessageType,
     hello, parse_credential_update, refresh_request,
 )
 
@@ -30,10 +30,7 @@ class DeviceError(RuntimeError):
 @dataclass
 class PendingRefresh:
     id: str
-    outcome: asyncio.Future[TokenUpdate | str]
-    received_at: float | None = None
-    candidate: TokenUpdate | None = None
-    initialized: bool = False
+    outcome: asyncio.Future[CredentialUpdate | str]
 
 
 class Device:
@@ -124,36 +121,22 @@ class Device:
             except ValueError:
                 log.warning("[设备] 采集端凭证格式无效，已忽略")
                 return
-            if self.on_credential is not None:
-                initialized = self.on_credential(update)
-                if pending is not None:
-                    pending.initialized = initialized
-            if (pending and isinstance(update, TokenUpdate) and not envelope.payload.get("replay")
-                    and (pending.candidate is None
-                         or update.request_started_at >= pending.candidate.request_started_at)):
-                pending.candidate = update
-        elif envelope.type is MessageType.REFRESH_RESULT and pending and pending.id == envelope.id:
-            if envelope.payload.get("ok") is not True:
-                self._finish(pending, "窗口刷新失败")
-                return
-            received_at = envelope.payload.get("received_at")
-            if type(received_at) in (int, float) and 0 < received_at < float("inf"):
-                pending.received_at = received_at
+            accepted = self.on_credential and self.on_credential(update)
+            if accepted and pending and not envelope.payload.get("replay"):
+                self._finish(pending, update)
+        elif envelope.type is MessageType.REFRESH_RESULT and envelope.payload.get("ok") is not True:
+            log.warning("[设备] 窗口刷新失败（%s）", envelope.id)
 
-        if (pending and pending.initialized and pending.received_at is not None and pending.candidate
-                and pending.candidate.request_started_at > pending.received_at):
-            self._finish(pending, pending.candidate)
-
-    def _finish(self, pending: PendingRefresh, outcome: TokenUpdate | str) -> None:
+    def _finish(self, pending: PendingRefresh, outcome: CredentialUpdate | str) -> None:
         if self._pending is not pending:
             return
         self._pending = None
-        ok = isinstance(outcome, TokenUpdate)
-        self._last_refresh = {"ok": ok, "msg": "已捕获 Token 签发响应" if ok else outcome}
+        ok = not isinstance(outcome, str)
+        self._last_refresh = {"ok": ok, "msg": "已获取 Token" if ok else outcome}
         pending.outcome.set_result(outcome)
         self._changed()
 
-    async def refresh(self, deadline: float) -> TokenUpdate:
+    async def refresh(self, deadline: float) -> CredentialUpdate:
         connection = self._connection
         if connection is None:
             message = "采集端未连接，无法获取 Token" if self.url else "config.toml 未配置采集端（[device] host）"

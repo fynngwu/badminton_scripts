@@ -36,7 +36,6 @@ export function Settings({ app, notify, onReload }: {
 
   const fetchToken = () => run('token', async () => {
     const result = await api.fetchToken()
-    // 取得新凭证后 Server 会自动同步配置；这里再拉一次状态，立即显示新场馆。
     await onReload()
     return { kind: result.ok ? 'ok' as const : 'err' as const, msg: result.msg }
   })
@@ -50,7 +49,7 @@ export function Settings({ app, notify, onReload }: {
 
   return (
     <>
-      {system.setup_error && (
+      {!system.ready && system.setup_error && (
         <Alert status="danger">
           <Alert.Indicator />
           <Alert.Content>

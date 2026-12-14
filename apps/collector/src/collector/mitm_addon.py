@@ -1,4 +1,4 @@
-"""捕获平台的 Token 签发响应与完整初始化凭证，投递到本机采集端。"""
+"""捕获平台的 Token 签发响应与已鉴权的用户资料，投递到本机采集端。"""
 from __future__ import annotations
 
 import logging
@@ -52,12 +52,8 @@ def parse_token_update(flow) -> dict | None:
             "request_started_at": flow.request.timestamp_start}
 
 
-def parse_initial_credential(flow) -> dict | None:
-    """业务请求 + 用户资料响应 → 完整凭证投递体。
-
-        请求里的 token 与 userid 确定会话归属，响应必须回显同一个 Token（或没有回显），
-        用户资料的四个字段齐全才算可用资料。任一条件不满足就等待下一次响应。
-    """
+def parse_credential(flow) -> dict | None:
+    """从成功的用户资料响应确认请求 Token 和账号归属。"""
     token = str(flow.request.query.get("token") or "")
     user_id = str(flow.request.query.get("userid") or "")
     if not token or not user_id:
@@ -66,10 +62,9 @@ def parse_initial_credential(flow) -> dict | None:
     if data is None:
         return None
     user = _user_info(data)
-    if user is None:
+    if user is None or user["id"] != user_id:
         return None
-    echoed = data.get("token")
-    if isinstance(echoed, str) and echoed and echoed != token:
+    if data.get("token") not in (None, "", token):
         return None
     return {"kind": "credential", "token": token, "issued_at": _stamp(), "user": user}
 
@@ -95,7 +90,7 @@ def response(flow) -> None:
     if path == TOKEN_API:
         update = parse_token_update(flow)
     elif path == PROFILE_API:
-        update = parse_initial_credential(flow)
+        update = parse_credential(flow)
     else:
         return
 
@@ -114,6 +109,8 @@ def _success_data(flow) -> dict | None:
     except (ValueError, AttributeError):
         return None
     if not isinstance(payload, dict) or payload.get("success") is not True:
+        return None
+    if str(payload.get("code", 200)) != "200":
         return None
     data = payload.get("data")
     return data if isinstance(data, dict) else None
