@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -102,6 +102,8 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
     app.state.device = device
     app.state.stopping = False
     app.state.version = None
+    app.state.update_wake = asyncio.Event()
+    update_lock = asyncio.Lock()
 
     def gym_for(key: str | None):
         venue = store.venues.get(key or next(iter(store.venues), ""))
@@ -179,7 +181,9 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
         ready = bool(store.venues and config.user and auth.user and config.user.id == auth.user.id)
         return {"ready": ready, "needs_sync": bool(auth.user and not ready),
                 "syncing": scheduler.get("config:sync") is not None,
-                "setup_error": config.sync_error, "version": app.state.version if local_collector() else None}
+                "setup_error": config.sync_error,
+                "version": {**app.state.version, "auto": config.auto_update}
+                if app.state.version and local_collector() else None}
 
     def local_collector():
         return device.url in ("ws://127.0.0.1:8766/device", "ws://localhost:8766/device")
@@ -274,9 +278,8 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
     async def get_state():
         return snapshot()
 
-    @app.post("/api/update")
-    async def update(request: Request):
-        session, version = app.state.session, app.state.version
+    def require_local_update(request: Request):
+        session = app.state.session
         host = request.headers.get("host")
         port = request.scope["server"][1]
         suffix = f":{port}" if port != 80 else ""
@@ -286,18 +289,71 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
             raise HTTPException(403, "仅支持 Windows 单机本地更新")
         if app.state.stopping or (session / "update").exists():
             raise HTTPException(409, "正在退出或更新")
-        if not version or version["error"] or not version["latest"] or version["latest"] == version["current"]:
-            raise HTTPException(409, "当前没有可用更新")
+
+    def can_install(version, manual):
+        if app.state.stopping or not local_collector():
+            return False
+        if manual:
+            return True
+        if not config.auto_update or version["previous"] or app.state.update_wake.is_set():
+            return False
+        version["waiting"] = any(key.startswith(("auto:", "watch:", "reserve:", "cancel:", "auto_cancel:"))
+                                 for key in scheduler.tasks)
+        return not version["waiting"]
+
+    async def check_update(*, manual=False):
+        async with update_lock:
+            version = app.state.version
+            if version["updating"] or app.state.stopping or not local_collector():
+                return 1800
+            delay = 30
+            try:
+                if manual or not version["waiting"]:
+                    version["current"] = await asyncio.to_thread(run_git, "rev-parse", "HEAD")
+                    remote = await asyncio.to_thread(run_git, "ls-remote", "--exit-code", "origin", "refs/heads/main")
+                    latest = remote.partition("\t")[0]
+                    available = latest != version["current"] and latest not in (
+                        await asyncio.to_thread(run_git, "rev-list", "HEAD")).splitlines()
+                    version.update(latest=latest, available=available, error="", waiting=False)
+                if not version["available"] or not can_install(version, manual):
+                    return 30 if version["waiting"] else 1800
+                delay = 1800
+                if await asyncio.to_thread(run_git, "branch", "--show-current") != "main":
+                    raise ValueError("请先切换到 main 分支")
+                if await asyncio.to_thread(run_git, "status", "--porcelain", "-uno"):
+                    raise ValueError("本地有未提交的修改，已取消更新")
+                # Git 检查期间开关和任务可能变化，复核与发出通知之间不再让出执行权。
+                if can_install(version, manual):
+                    (app.state.session / "update").touch(exist_ok=False)
+                    version["updating"] = True
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                version.update(error="检查更新超时" if isinstance(exc, subprocess.TimeoutExpired) else str(exc), waiting=False)
+            finally:
+                publish()
+            return 30 if version["waiting"] else delay
+
+    app.state.check_update = check_update
+
+    @app.post("/api/update")
+    async def update(request: Request):
+        require_local_update(request)
+        await check_update(manual=True)
+        version = app.state.version
+        if version["error"]:
+            raise HTTPException(409, version["error"])
+        return {"ok": True, "updating": version["updating"],
+                "msg": "正在更新并重启" if version["updating"] else "已是最新版本"}
+
+    @app.patch("/api/update")
+    async def set_auto_update(request: Request, auto: bool = Body(embed=True)):
+        require_local_update(request)
         try:
-            if await asyncio.to_thread(run_git, "branch", "--show-current") != "main":
-                raise HTTPException(409, "请先切换到 main 分支")
-            if await asyncio.to_thread(run_git, "status", "--porcelain", "-uno"):
-                raise HTTPException(409, "本地有未提交的修改，已取消更新")
-            (session / "update").touch(exist_ok=False)
-        except FileExistsError:
-            raise HTTPException(409, "正在更新")
-        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            config.save_auto_update(auto)
+        except (OSError, ValueError, TypeError) as exc:
             raise HTTPException(409, str(exc))
+        app.state.version["waiting"] = False
+        if auto:
+            app.state.update_wake.set()
         return {"ok": True}
 
     @app.post("/api/config/sync")

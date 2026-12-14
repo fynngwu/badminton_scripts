@@ -17,7 +17,8 @@ export const api = {
     request<ReserveOutcome>('/api/reserve', send('POST')(body)),
   stopReserve: (id: string) =>
     request<OrderResult>(`/api/reserve/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  update: () => request<{ ok: boolean }>('/api/update', send('POST')()),
+  update: () => request<{ updating: boolean; msg: string }>('/api/update', send('POST')()),
+  autoUpdate: (auto: boolean) => request('/api/update', send('PATCH')({ auto })),
   fetchToken: () => request<TokenRefreshOutcome>('/api/token/fetch', send('POST')()),
   syncConfig: () => request<OrderResult>('/api/config/sync', send('POST')()),
   orders: () => request<OrdersOutcome>('/api/orders'),

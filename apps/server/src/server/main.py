@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from server import listeners
-from server.app import create_app, run_git
+from server.app import create_app
 from server.core.api import ReservationAPI
 from server.core.auth import AuthError, AuthManager
 from server.core.device import Device
@@ -27,21 +27,14 @@ from server.utils.log import LogBuffer, close_logging, log, setup_logging
 
 
 async def _check_version(app):
+    wake = app.state.update_wake
     while True:
-        version = app.state.version.copy()
+        wake.clear()
+        delay = await app.state.check_update()
         try:
-            if not version["current"]:
-                version["current"] = await asyncio.to_thread(run_git, "rev-parse", "HEAD")
-            remote = await asyncio.to_thread(run_git, "ls-remote", "--exit-code", "origin", "refs/heads/main")
-            version["latest"] = remote.partition("\t")[0]
-            version["error"] = ""
-        except subprocess.TimeoutExpired:
-            version["error"] = "检查更新超时"
-        except (OSError, ValueError) as exc:
-            version["error"] = str(exc)
-        app.state.version = version
-        app.state.changed()
-        await asyncio.sleep(30 if version["error"] else 1800)
+            await asyncio.wait_for(wake.wait(), delay)
+        except TimeoutError:
+            pass
 
 
 def assemble(folder: Path, template: Path | None = None):
@@ -140,7 +133,9 @@ def assemble(folder: Path, template: Path | None = None):
             await scheduler.start()
             await load_config(startup=True)
             if app.state.session:
-                app.state.version = {"current": "", "latest": "", "error": "", "previous": os.environ.get("COURT_UPDATE_ERROR", "")}
+                app.state.version = {"current": "", "latest": "", "error": "", "available": False,
+                                     "waiting": False, "updating": False,
+                                     "previous": os.environ.get("COURT_UPDATE_ERROR", "")}
                 checker = asyncio.create_task(_check_version(app))
             await vid.start()
             if not device.url:

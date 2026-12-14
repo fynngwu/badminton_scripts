@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Alert, Button, Input, Label, TextField } from '@heroui/react'
+import { Alert, Button, Input, Label, Switch, TextField } from '@heroui/react'
 import { api, errorText } from '../../api'
 import type { Config, DeviceState, Jobs, SystemState } from '../../api'
 import type { App } from '../../state'
@@ -35,15 +35,9 @@ export function Settings({ app, notify, onReload }: {
   const tokenSet = app.device?.token_set ?? false
 
   const version = ['localhost', '127.0.0.1'].includes(globalThis.location?.hostname) ? system.version : null
-  const [updating, setUpdating] = useState(false)
-  useEffect(() => {
-    if (!app.connected) setUpdating(false)
-  }, [app.connected])
-  const available = version?.latest && !version.error && version.latest !== version.current
   const update = () => run('update', async () => {
-    if (!window.confirm('更新将中断运行中的任务并重启整个程序，是否继续？')) return
-    await api.update()
-    setUpdating(true)
+    if (!window.confirm('如有新版本，将中断运行中的任务并重启整个程序，是否继续？')) return
+    return (await api.update()).msg
   })
 
   const fetchToken = () => run('token', async () => {
@@ -119,13 +113,21 @@ export function Settings({ app, notify, onReload }: {
 
       {version && (
         <Panel title="程序更新"
-          desc={updating ? '正在更新并重启' : version.error || (!version.latest ? '正在检查更新' : available ? '发现新版本' : '已是最新版本')}
-          actions={<BusyButton size="sm" variant="secondary" busy={busy === 'update' || updating}
-            isDisabled={!available || !app.connected || updating} onPress={() => void update()}>更新并重启</BusyButton>}
-          contentClassName="flex flex-wrap gap-4 text-sm">
+          desc={version.updating ? '正在更新并重启' : version.error || (version.waiting ? '等待预约任务结束后自动更新'
+            : !version.latest ? '正在检查更新' : version.available ? '发现新版本' : '已是最新版本')}
+          actions={<BusyButton size="sm" variant="secondary" busy={busy === 'update' || version.updating}
+            isDisabled={!app.connected || version.updating} onPress={() => void update()}>更新并重启</BusyButton>}
+          contentClassName="flex flex-wrap items-center gap-4 text-sm">
+          <Switch isSelected={version.auto} isDisabled={!app.connected || version.updating || busy === 'autoUpdate'}
+            onChange={auto => void run('autoUpdate', async () => { await api.autoUpdate(auto) })}>
+            <Switch.Content>
+              <Switch.Control><Switch.Thumb /></Switch.Control>
+              <span>自动更新并重启</span>
+            </Switch.Content>
+          </Switch>
           <span>当前版本 <code title={version.current}>{version.current.slice(0, 8) || '—'}</code></span>
           <span>最新版本 <code title={version.latest}>{version.latest.slice(0, 8) || '—'}</code></span>
-          {version.previous && <span className="text-danger">{version.previous}</span>}
+          {version.previous && <span className="text-danger">{version.previous}，本次运行已暂停自动安装</span>}
         </Panel>
       )}
 

@@ -194,6 +194,13 @@ class Config:
                     raw.setdefault("auto", {})[key] = value
         self.save(data, manual=manual)
 
+    @property
+    def auto_update(self) -> bool:
+        return self._raw.get("update", {}).get("auto", True)
+
+    def save_auto_update(self, enabled: bool) -> None:
+        self.save({**self._raw, "update": {**self._raw.get("update", {}), "auto": enabled}})
+
     def save_auto_cancel(self, plans: dict[str, int]) -> None:
         self.save({**self._raw, "auto_cancel": plans})
 

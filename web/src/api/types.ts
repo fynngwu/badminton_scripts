@@ -229,7 +229,10 @@ export type OrdersOutcome = OrdersState & { kind?: string }
 
 /** 配置初始化的状态：是否需要同步、是否正在同步、上一次失败的原因。 */
 export type SystemState = {
-  version?: { current: string; latest: string; error: string; previous: string } | null
+  version?: {
+    current: string; latest: string; error: string; previous: string
+    auto: boolean; available: boolean; waiting: boolean; updating: boolean
+  } | null
   needs_sync: boolean
   setup_error: string
   ready: boolean
