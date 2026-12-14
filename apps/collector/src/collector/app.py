@@ -70,9 +70,9 @@ class Collector:
                     (folder / "collector.ready").touch()
                     while not (folder / "stop").exists():
                         await asyncio.sleep(0.5)
-        except RuntimeError as exc:
-            # 本地捕获无法就绪时采集端无从工作：明确报错并由进程退出。
-            raise SystemExit(f"采集端未就绪：{exc}") from None
+        except Exception:
+            log.exception("[collector] 采集端运行失败")
+            raise
         finally:
             await self.capture.stop()
 

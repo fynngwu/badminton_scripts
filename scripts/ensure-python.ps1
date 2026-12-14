@@ -1,118 +1,74 @@
-﻿# Shared Python initialization for Windows launchers.
-
+﻿# Windows 环境准备。首次由 start.vbs 无控制台引导，后续由托盘调用。
+param([switch]$Bootstrap)
+$ErrorActionPreference = 'Stop'
+Set-Location -LiteralPath (Split-Path $PSScriptRoot -Parent)
 Remove-Item Env:VIRTUAL_ENV, Env:PYTHONHOME, Env:PYTHONPATH, Env:UV_PROJECT_ENVIRONMENT -ErrorAction SilentlyContinue
+$bin = Join-Path $env:USERPROFILE '.local\bin'
+$env:Path = "$bin;$env:Path"
 
-$UvDirectory = Join-Path $env:USERPROFILE '.local\bin'
-function Step($message) { Write-Host "[setup] $message" -ForegroundColor Cyan }
-function Ok($message)   { Write-Host "[ OK ] $message" -ForegroundColor Green }
-function Fail($message) { throw $message }
-
-function Add-PathDirectory([string]$Directory) {
-    # 用户级 PATH 持久化，保留已有内容且不重复添加。
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $entries = @($userPath -split ';' | Where-Object { $_ })
-    if ($entries -notcontains $Directory) {
-        $newPath = (($entries + $Directory) -join ';')
-        [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
-        Ok "已把 $Directory 加入用户 PATH"
+function Invoke-Tool($exe, $arguments, $until = $null) {
+    $info = [Diagnostics.ProcessStartInfo]::new($exe, $arguments)
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.StandardOutputEncoding = $info.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+    $p = [Diagnostics.Process]::Start($info)
+    $err = $p.StandardError.ReadToEndAsync()
+    $out = $p.StandardOutput.ReadToEndAsync()
+    if ($until) {
+        $deadline = (Get-Date).AddSeconds(45)
+        while (-not $p.WaitForExit(250) -and -not (Test-Path -LiteralPath $until) -and (Get-Date) -lt $deadline) {}
+        if (-not $p.HasExited) { $p.Kill() }
+        $p.WaitForExit()
+        if (Test-Path -LiteralPath $until) { return }
+        throw "生成证书失败：$($err.Result)"
     }
-    # 当前进程 PATH 立即生效，保证本脚本可以执行 uv。
-    $processEntries = @($env:Path -split ';' | Where-Object { $_ })
-    if ($processEntries -notcontains $Directory) {
-        $env:Path = (($processEntries + $Directory) -join ';')
-    }
+    $p.WaitForExit()
+    if ($err.Result) { Write-Host $err.Result }
+    if ($p.ExitCode) { throw "$exe exited with code $($p.ExitCode): $($out.Result)" }
+    return $out.Result.Trim()
 }
 
-function Ensure-Uv {
-    $uvExe = Join-Path $UvDirectory 'uv.exe'
-    if (-not (Get-Command uv.exe -ErrorAction SilentlyContinue) -and -not (Test-Path -LiteralPath $uvExe)) {
-        Step '未检测到 uv，优先通过中科大镜像安装到 %USERPROFILE%\.local\bin'
-        $env:UV_INSTALL_DIR = $UvDirectory
+function Ensure-Python {
+    if (-not (Get-Command uv.exe -ErrorAction SilentlyContinue)) {
+        $env:UV_INSTALL_DIR = $bin
         $env:UV_NO_MODIFY_PATH = '1'
-        try { Install-Uv }
-        catch { Fail "uv 安装失败：$($_.Exception.Message)" }
-        finally {
-            Remove-Item Env:\UV_INSTALL_DIR, Env:\UV_NO_MODIFY_PATH -ErrorAction SilentlyContinue
-        }
-        if (-not (Test-Path -LiteralPath $uvExe)) { Fail "uv 安装完成，但未找到 $uvExe" }
-    }
-    # 官方安装器的 PATH 配置并不总生效，这里主动维护。
-    Add-PathDirectory $UvDirectory
-    $version = & uv --version
-    if ($LASTEXITCODE -ne 0) { Fail 'uv 无法执行，请检查 PATH 与安装结果' }
-    Ok "uv 可用：$version"
-}
-
-function Test-Python([string]$Executable) {
-    if (-not $Executable -or -not (Test-Path -LiteralPath $Executable)) {
-        return $false
-    }
-
-    & $Executable -I -c "import re, json, ssl, sqlite3, asyncio, sys; assert sys.version_info[:2] == (3, 11)"
-    return ($LASTEXITCODE -eq 0)
-}
-
-function Find-ManagedPython {
-    $path = & uv python find --system --managed-python --no-project 3.11
-    if ($LASTEXITCODE -eq 0) {
-        return ([string]$path).Trim()
-    }
-    return ''
-}
-
-function Install-Uv {
-    $mirror = 'https://mirrors.ustc.edu.cn/github-release/astral-sh/uv/LatestRelease/'
-    $powershell = Join-Path $PSHOME 'powershell.exe'
-    & $powershell -NoProfile -Command "`$env:UV_DOWNLOAD_URL = '$mirror'; irm '${mirror}uv-installer.ps1' -TimeoutSec 20 -ErrorAction Stop | iex"
-    if ($LASTEXITCODE -ne 0) {
-        & $powershell -NoProfile -Command "`$env:UV_DOWNLOAD_URL = `$null; irm 'https://astral.sh/uv/install.ps1' -TimeoutSec 20 -ErrorAction Stop | iex"
-    }
-    if ($LASTEXITCODE -ne 0) { throw 'uv installer failed' }
-}
-
-function Sync-ProjectPython([string]$Project) {
-    Step 'Checking Python 3.11'
-
-    $python = Find-ManagedPython
-    if (-not (Test-Python $python)) {
-        Step 'Installing or repairing Python 3.11'
-        & uv python install 3.11 --reinstall --mirror 'https://mirrors.ustc.edu.cn/github-release/astral-sh/python-build-standalone/'
-        if ($LASTEXITCODE -ne 0) {
-            & uv python install 3.11 --reinstall --mirror 'https://github.com/astral-sh/python-build-standalone/releases/download'
-        }
-        if ($LASTEXITCODE -ne 0) {
-            Fail 'Python installation or repair failed'
-        }
-
-        $python = Find-ManagedPython
-        if (-not (Test-Python $python)) {
-            Fail 'Python verification failed'
+        $mirror = 'https://mirrors.ustc.edu.cn/github-release/astral-sh/uv/LatestRelease/'
+        $env:UV_DOWNLOAD_URL = $mirror
+        try { Invoke-Tool "$PSHOME\powershell.exe" "-NoProfile -Command irm '${mirror}uv-installer.ps1' -TimeoutSec 20 -ErrorAction Stop | iex" | Out-Host }
+        catch {
+            $env:UV_DOWNLOAD_URL = $null
+            Invoke-Tool "$PSHOME\powershell.exe" '-NoProfile -Command irm https://astral.sh/uv/install.ps1 -TimeoutSec 20 -ErrorAction Stop | iex' | Out-Host
         }
     }
+    $find = 'python find --system --managed-python --no-project 3.11'
+    try {
+        $python = Invoke-Tool uv.exe $find
+        Invoke-Tool $python '-I -c "import re,json,ssl,sqlite3,asyncio,sys; assert sys.version_info[:2]==(3,11)"' | Out-Host
+    } catch {
+        $install = 'python install 3.11 --reinstall'
+        try { Invoke-Tool uv.exe "$install --mirror https://mirrors.ustc.edu.cn/github-release/astral-sh/python-build-standalone/" | Out-Host }
+        catch { Invoke-Tool uv.exe $install | Out-Host }
+        $python = Invoke-Tool uv.exe $find
+    }
+    return $python
+}
 
-    $venv = Join-Path $Project '.venv'
-    $venvPython = Join-Path $venv 'Scripts\python.exe'
-
+function Sync-ProjectPython($project) {
+    $venv = Join-Path $project '.venv'
     if (Test-Path -LiteralPath $venv) {
-        if (-not (Test-Python $venvPython)) {
-            Step "Removing damaged environment: $venv"
-            Remove-Item -LiteralPath $venv -Recurse -Force
-        }
+        try { Invoke-Tool "$venv\Scripts\python.exe" '-I -c "import ssl,sqlite3,asyncio"' | Out-Host }
+        catch { Remove-Item -LiteralPath $venv -Recurse -Force }
     }
+    $sync = "sync --inexact --project $project --python `"$python`""
+    try { Invoke-Tool uv.exe "$sync --default-index https://pypi.tuna.tsinghua.edu.cn/simple" | Out-Host }
+    catch { Invoke-Tool uv.exe "$sync --default-index https://pypi.org/simple" | Out-Host }
+}
 
-    Step "Synchronizing $Project"
-
-    & uv sync --inexact --project $Project --python $python --default-index 'https://pypi.tuna.tsinghua.edu.cn/simple'
-    if ($LASTEXITCODE -ne 0) {
-        & uv sync --inexact --project $Project --python $python --default-index 'https://pypi.org/simple'
-    }
-    if ($LASTEXITCODE -ne 0) {
-        Fail "Dependency synchronization failed: $Project"
-    }
-
-    if (-not (Test-Python $venvPython)) {
-        Fail "Virtual environment verification failed: $Project"
-    }
-
-    Ok "$Project is ready"
+if ($Bootstrap) {
+    New-Item -ItemType Directory -Force -Path logs,.setup-state | Out-Null
+    Start-Transcript -Path logs\launcher.log -Append | Out-Null
+    $python = Ensure-Python
+    $exe = Join-Path (Split-Path $python -Parent) 'pythonw.exe'
+    [IO.File]::WriteAllText((Join-Path $PWD '.setup-state\pythonw.txt'), $exe, [Text.Encoding]::Unicode)
 }
