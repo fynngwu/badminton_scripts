@@ -14,9 +14,8 @@ from server.core.captcha import get_vid_once
 log = logging.getLogger("court")
 # 单个 VID 的最长存活时间：平台侧有效期比这更短，取用方按剩余时间自行判断。
 VID_MAX_AGE = 7.9
-# 后台补充的有效库存目标与节奏。
+# 后台补充的并发与节奏。
 VID_WORKERS = 7
-VID_REPLENISH_TARGET = 6
 VID_STAGGER = 1.3
 VID_INTERVAL_MIN = 9.0
 VID_INTERVAL_MAX = 11.0
@@ -137,11 +136,8 @@ class VidPool:
         async with self._solve_sem:
             if provider is not self._provider or not self.running:
                 return None, {}
-            if replenish:
-                now = time.time()
-                valid_count = sum(expiry > now for _, expiry in self._available)
-                if not self._can_replenish() or valid_count >= VID_REPLENISH_TARGET:
-                    return None, {}
+            if replenish and not self._can_replenish():
+                return None, {}
             try:
                 vid, timing = await get_vid_once(
                     timeout=VID_SOLVE_TIMEOUT, impersonate=impersonate)
