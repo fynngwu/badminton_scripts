@@ -1,6 +1,5 @@
 ﻿# 独立采集端或单机托盘共用的准备步骤。
-param([switch]$PrepareOnly, [int]$Port = 8000)
-if ($PrepareOnly) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
+param([switch]$Tray, [Alias('-port')][int]$Port = 8000)
 . (Join-Path $PSScriptRoot 'scripts\ensure-python.ps1')
 
 function Clear-PreviousSession {
@@ -15,12 +14,12 @@ function Clear-PreviousSession {
         if (-not $image -or $item.ProcessId -eq $PID) { continue }
         $cmd = $item.CommandLine
         $exe = [regex]::Escape($image)
-        $tray = $item.Name -eq 'powershell.exe' -and $cmd -match "^`"?$exe`"? -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"?$root\\start-server\.ps1`"?( |$)"
+        $legacyTray = $item.Name -eq 'powershell.exe' -and $cmd -match "^`"?$exe`"? -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"?$root\\start-server\.ps1`"?( |$)"
         $service = $image -match "^$root\\apps\\(collector|server)\\\.venv\\Scripts\\python\.exe$" -and $cmd -match "^`"?$exe`"? -m $($Matches[1])\.app( |$)"
         $mitm = $image -eq "$PSScriptRoot\apps\collector\.venv\Scripts\mitmdump.exe" -and $cmd -match " --mode local:WXWorkWeb.exe "
         if ($service -or $mitm -or $owned.ContainsKey($item.ParentProcessId)) {
             $owned[$item.ProcessId] = $true
-        } elseif (-not $tray) { continue }
+        } elseif (-not $legacyTray) { continue }
         $process = Get-Process -Id $item.ProcessId -ErrorAction SilentlyContinue
         if ($process -and [math]::Abs(($process.StartTime - $item.CreationDate).TotalMilliseconds) -lt 1) {
             Write-Host "退出旧实例 $image PID $($process.Id)"
@@ -36,14 +35,40 @@ function Clear-PreviousSession {
     throw "端口 $($busy.LocalPort) 仍被 PID $($busy.OwningProcess) 占用"
 }
 
-if ($PrepareOnly) { Clear-PreviousSession }
+if ($Tray) {
+    $session = Join-Path $PSScriptRoot '.setup-state\tray'
+    New-Item -ItemType Directory -Force -Path logs,$session | Out-Null
+    # 第 1 字节由托盘持有，第 2 字节串行化并发的启动脚本。
+    $lock = [IO.File]::Open("$session\owner.lock", 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
+    foreach ($offset in 1,0) {
+        $deadline = (Get-Date).AddSeconds(90)
+        while ($true) {
+            try { $lock.Lock($offset, 1); break }
+            catch [IO.IOException] {
+                if ($offset -eq 0) { [IO.File]::WriteAllText("$session\replace", '') }
+                if ((Get-Date) -ge $deadline) { throw '等待本项目旧实例退出超时' }
+                Start-Sleep -Milliseconds 200
+            }
+        }
+    }
+    Write-Host '检查旧实例及端口...'
+    Clear-PreviousSession
+    foreach ($name in 'collector.ready','server.ready','stop','update','replace') {
+        [IO.File]::Delete("$session\$name")
+    }
+    Start-Transcript -Path logs\launcher.log -Append | Out-Null
+}
 $python = Ensure-Python
-if ($PrepareOnly) { Sync-ProjectPython 'apps/server' }
+if ($Tray) { Sync-ProjectPython 'apps/server' }
 Sync-ProjectPython 'apps/collector'
 
 $ca = Join-Path $env:USERPROFILE '.mitmproxy\mitmproxy-ca-cert.cer'
 if (-not (Test-Path -LiteralPath $ca)) {
-    Invoke-Tool (Join-Path $PSScriptRoot 'apps\collector\.venv\Scripts\mitmdump.exe') '-q --set server=false' $ca
+    $mitm = Start-Process .\apps\collector\.venv\Scripts\mitmdump.exe -NoNewWindow -PassThru -ArgumentList '-q --set server=false'
+    $deadline = (Get-Date).AddSeconds(45)
+    while (-not $mitm.WaitForExit(250) -and -not (Test-Path -LiteralPath $ca) -and (Get-Date) -lt $deadline) {}
+    if (-not $mitm.HasExited) { $mitm.Kill(); $mitm.WaitForExit() }
+    if (-not (Test-Path -LiteralPath $ca)) { throw '生成证书失败' }
 }
 $thumb = (Get-PfxCertificate -FilePath $ca).Thumbprint
 function Test-Trusted {
@@ -57,7 +82,20 @@ if (-not (Test-Trusted)) {
     $cert = Start-Process (Join-Path (Split-Path $python) 'pythonw.exe') -Verb RunAs -Wait -PassThru -ArgumentList "-I -c `"$code`" `"$ca`""
     if ($cert.ExitCode -ne 0 -or -not (Test-Trusted)) { throw 'CA 安装或指纹校验失败' }
 }
-if (-not $PrepareOnly) {
+if (-not $Tray) {
     & .\apps\collector\.venv\Scripts\python.exe -m collector.app
     exit $LASTEXITCODE
+}
+
+Stop-Transcript | Out-Null
+Write-Host '正在启动托盘、Collector 和 Server...'
+$pythonw = Join-Path (Split-Path $python) 'pythonw.exe'
+$lock.Unlock(0, 1)
+$process = Start-Process $pythonw -WorkingDirectory $PSScriptRoot -ArgumentList "-I tray.pyw --port $Port" -PassThru
+while (-not $process.WaitForExit(200)) {
+    if (Test-Path -LiteralPath "$session\server.ready") { exit 0 }
+}
+if ($process.ExitCode -ne 0) {
+    Get-Content -LiteralPath logs\launcher.log -Encoding UTF8 -Tail 15
+    throw "托盘提前退出，退出码 $($process.ExitCode)"
 }

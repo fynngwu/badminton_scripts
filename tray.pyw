@@ -6,7 +6,6 @@ import os
 import re
 import site
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -18,36 +17,6 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--port", type=int, default=8000)
 PORT = parser.parse_args().port
 HIDDEN = subprocess.CREATE_NO_WINDOW
-
-
-def take_over(lock):
-    import msvcrt
-
-    deadline = time.monotonic() + 90
-    while True:
-        try:
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            break
-        except OSError:
-            (SESSION / "replace").touch()
-            if time.monotonic() >= deadline:
-                raise RuntimeError("等待本项目旧托盘退出超时")
-            time.sleep(.2)
-    for name in ("collector.ready", "server.ready", "stop", "update", "replace"):
-        (SESSION / name).unlink(missing_ok=True)
-
-
-def prepare():
-    ps = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    result = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                             "-File", "start-collector.ps1", "-PrepareOnly", "-Port", str(PORT)],
-                            creationflags=HIDDEN, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT)
-    output = result.stdout.decode("utf-8", "replace").strip()
-    logging.info("%s", output)
-    if result.returncode:
-        raise RuntimeError(f"启动准备失败 ({result.returncode})\n{output[-700:]}")
-    site.addsitedir(str(ROOT / "apps/collector/.venv/Lib/site-packages"))
 
 
 def start_service(name, job, args):
@@ -182,22 +151,23 @@ def pull():
 
 
 def main():
+    import msvcrt
+
     os.chdir(ROOT)
-    for key in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
-        os.environ.pop(key, None)
-    LOGS.mkdir(exist_ok=True)
-    SESSION.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=LOGS / "launcher.log", encoding="utf-8", level=logging.INFO,
                         format="[%(asctime)s] %(message)s")
     with (SESSION / "owner.lock").open("a+b") as lock:
-        take_over(lock)
-        prepare()
-        if (SESSION / "replace").exists() or not services():
-            return
-        pull()
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        # 旧版更新后直接运行 tray.pyw，保留的 stop 和 update 表示已完成拉取。
+        if not ((SESSION / "stop").exists() and (SESSION / "update").exists()):
+            site.addsitedir(str(ROOT / "apps/collector/.venv/Lib/site-packages"))
+            if not services():
+                return
+            pull()
         if (SESSION / "replace").exists():
             return
-    subprocess.Popen([sys.executable, "-I", str(ROOT / "tray.pyw"), *sys.argv[1:]], creationflags=HIDDEN)
+    subprocess.Popen([os.environ["ComSpec"], "/d", "/c", "start.cmd", "-Port", str(PORT)],
+                     creationflags=subprocess.CREATE_NEW_CONSOLE)
 
 
 if __name__ == "__main__":
@@ -205,4 +175,6 @@ if __name__ == "__main__":
         main()
     except Exception as error:
         logging.exception("启动器异常")
+        if not (SESSION / "server.ready").exists():
+            raise SystemExit(1)
         ctypes.windll.user32.MessageBoxW(None, f"{error}\n详见 {LOGS / 'launcher.log'}", TITLE, 16)
