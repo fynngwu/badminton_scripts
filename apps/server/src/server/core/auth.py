@@ -59,6 +59,13 @@ class AuthManager:
     def user(self) -> UserInfo | None:
         return self._user or self._expected_user()
 
+    def token_valid(self) -> bool:
+        credential = self._credential
+        if credential is None:
+            return False
+        _, expires = _display_times(credential)
+        return expires is None or expires > datetime.now().timestamp()
+
     def _capture(self, update: CredentialUpdate) -> bool:
         previous = self._credential or self._latest_token
         if not self.update(update):

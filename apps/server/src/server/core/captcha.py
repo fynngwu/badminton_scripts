@@ -14,7 +14,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from curl_cffi import requests as curl_requests
 from PIL import Image
 
 from protocol.messages import ReservationSite
@@ -35,38 +34,33 @@ class CaptchaSolver:
     W, H, TRAVEL = 242, 180, 242
     BG_W, BG_H = 48, 36
 
-    def __init__(self, timeout: float = 2.0, impersonate: str = "chrome"):
+    def __init__(self, http, timeout: float = 2.0):
+        self.http = http
         self.timeout = timeout
-        self.impersonate = impersonate
         self.timing: dict = {}
 
     async def solve(self) -> str:
         started = time.perf_counter()
-        session = curl_requests.AsyncSession(
-            impersonate=self.impersonate, timeout=self.timeout)
-        try:
-            cid, captcha = await self._generate(session)
-            after_generate = time.perf_counter()
-            start, monotonic = datetime.now(), time.monotonic()
-            move_x = await asyncio.to_thread(self._recognize, captcha)
-            after_recognize = time.perf_counter()
-            track = await asyncio.to_thread(self._make_track_sync, move_x, monotonic)
-            after_track = time.perf_counter()
-            stop = datetime.now()
-            vid = await self._check(session, cid, track, start, stop)
-            finished = time.perf_counter()
-            self.timing = {
-                "imp": self.impersonate,
-                "gen_ms": round((after_generate - started) * 1000, 1),
-                "rec_ms": round((after_recognize - after_generate) * 1000, 1),
-                "trk_ms": round((after_track - after_recognize) * 1000, 1),
-                "chk_ms": round((finished - after_track) * 1000, 1),
-                "total_ms": round((finished - started) * 1000, 1),
-                "move_x": move_x,
-            }
-            return vid
-        finally:
-            await session.close()
+        session = self.http.session()
+        cid, captcha = await self._generate(session)
+        after_generate = time.perf_counter()
+        start, monotonic = datetime.now(), time.monotonic()
+        move_x = await asyncio.to_thread(self._recognize, captcha)
+        after_recognize = time.perf_counter()
+        track = await asyncio.to_thread(self._make_track_sync, move_x, monotonic)
+        after_track = time.perf_counter()
+        stop = datetime.now()
+        vid = await self._check(session, cid, track, start, stop)
+        finished = time.perf_counter()
+        self.timing = {
+            "gen_ms": round((after_generate - started) * 1000, 1),
+            "rec_ms": round((after_recognize - after_generate) * 1000, 1),
+            "trk_ms": round((after_track - after_recognize) * 1000, 1),
+            "chk_ms": round((finished - after_track) * 1000, 1),
+            "total_ms": round((finished - started) * 1000, 1),
+            "move_x": move_x,
+        }
+        return vid
 
     async def _generate(self, session):
         response = await session.post(URL_GEN, json={"type": "ROTATE"},
@@ -190,8 +184,7 @@ class CaptchaSolver:
         return out
 
 
-async def get_vid_once(timeout: float = 2.0,
-                       impersonate: str = "chrome") -> tuple[str, dict]:
-    solver = CaptchaSolver(timeout, impersonate)
+async def get_vid_once(http, timeout: float = 2.0) -> tuple[str, dict]:
+    solver = CaptchaSolver(http, timeout)
     vid = await solver.solve()
     return vid, solver.timing

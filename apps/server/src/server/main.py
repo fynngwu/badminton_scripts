@@ -51,13 +51,13 @@ def assemble(folder: Path, template: Path | None = None):
 
     def vid_ready() -> bool:
         user = auth.user
-        if not (store.venues and config.user and user and config.user.id == user.id):
-            return False
-        state = auth.snapshot()
-        expires = state["expires_epoch"]
-        return state["token_set"] and (expires is None or expires > time.time())
+        expected = config.user
+        return bool(store.venues and expected and user
+                    and (user.id, user.customer_id) == (expected.id, expected.customer_id)
+                    and auth.token_valid())
 
-    http, vid = HttpClient(), VidPool(vid_ready)
+    http = HttpClient()
+    vid = VidPool(http, vid_ready)
     api = ReservationAPI(http, auth, vid, store)
     scheduler, logs = Scheduler(), LogBuffer()
     initialized = asyncio.Event()
@@ -118,9 +118,11 @@ def assemble(folder: Path, template: Path | None = None):
         logs.on_change = lambda: loop.call_soon_threadsafe(changed)
 
         def credential_changed():
+            vid.invalidate()
             ensure_config()
             changed()
 
+        config.on_change = vid.wake
         auth.on_change = credential_changed
         device.on_connected = ensure_config
         setup_logging(folder / "logs" / "debug.log", logs)
@@ -143,7 +145,7 @@ def assemble(folder: Path, template: Path | None = None):
             log.info("[系统] 服务已启动")
             yield
         finally:
-            device.on_connected = auth.on_change = device.on_credential = None
+            device.on_connected = auth.on_change = device.on_credential = config.on_change = None
             if checker:
                 checker.cancel()
                 await asyncio.gather(checker, return_exceptions=True)

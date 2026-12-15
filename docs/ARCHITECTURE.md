@@ -1,6 +1,6 @@
 # 架构
 
-主服务通过 WebSocket 主动连接 Windows Collector，通过共享 HTTP Session 访问预约平台。Collector 管理本地窗口与凭证采集，只依赖 `packages/protocol`。本机部署使用回环地址，分布式部署使用配置中的 Tailscale 地址。React 前端由主服务提供，使用 SSE 接收状态变化。
+主服务通过 WebSocket 主动连接 Windows Collector，通过当前账号共享的原生长 `AsyncSession` 访问预约平台。Collector 管理本地窗口与凭证采集，只依赖 `packages/protocol`。本机部署使用回环地址，分布式部署使用配置中的 Tailscale 地址。React 前端由主服务提供，使用 SSE 接收状态变化。
 
 ## 主服务模块
 
@@ -82,9 +82,9 @@ Collector WebSocket 协议沿用版本 2。`hello` 完成握手，`refresh_reque
 
 每次下单记录一对发送与返回日志，包含场馆、场地、日期、时段、VID 哈希短标识及毫秒时间。返回日志同时记录请求耗时、结果、HTTP 状态和脱敏的响应摘要。
 
-`VidPool` 随 Server 启动并默认开启。场馆配置、账号和 Token 就绪且库存未满时，后台按既有节奏补充。Server 关闭或用户通过前端关闭池时，停止补充并清空库存。
+`VidPool` 随 Server 启动并默认开启。单个 Provider 按 3 秒间隔串行补充验证凭证，库存为最多 3 张的 FIFO 队列，过期凭证自动淘汰；Token 或业务配置无效时暂停。Server 关闭或用户通过前端关闭池时，停止补充并清空库存。
 
-手动预约、自动预约和检漏共用 `VidPool.acquire()`。池开启时优先领取有效库存，最多等待 1.5 秒后按需请求一个 VID。池关闭时返回明确的预约失败。预约任务的启动和结束独立于池的生命周期。
+手动预约、自动预约和检漏共用 `VidPool.acquire()`。池开启时优先领取有效库存，最多等待 1.5 秒；池关闭或凭证无效时返回明确的预约失败。预约任务的启动和结束独立于池的生命周期。
 
 ## 配置、Web 与部署
 

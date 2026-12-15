@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import random
 import time
 from collections import deque
 from collections.abc import Callable
@@ -14,19 +13,11 @@ from server.core.captcha import get_vid_once
 log = logging.getLogger("court")
 # 单个 VID 的最长存活时间：平台侧有效期比这更短，取用方按剩余时间自行判断。
 VID_MAX_AGE = 7.9
-# 后台补充的并发与节奏。
-VID_WORKERS = 7
-VID_STAGGER = 1.3
-VID_INTERVAL_MIN = 9.0
-VID_INTERVAL_MAX = 11.0
+VID_CAPACITY = 3
 VID_SOLVE_TIMEOUT = 2.0
-VID_SOLVE_CONCURRENCY = 3
-# 池开启时等待后台补充的上限：超过后按需请求一个 VID。
+VID_SOLVE_INTERVAL = 3.0
+# 池开启时等待库存的上限：超过后本次预约不提交。
 VID_WAIT_SECONDS = 1.5
-IMPERSONATE_ROTATION = (
-    "chrome", "safari17_0", "firefox133", "edge101",
-    "safari15_5", "chrome124", "chrome152",
-)
 
 
 class VidUnavailable(RuntimeError):
@@ -34,15 +25,17 @@ class VidUnavailable(RuntimeError):
 
 
 class VidPool:
-    def __init__(self, can_replenish: Callable[[], bool]):
+    def __init__(self, http, can_replenish: Callable[[], bool]):
+        self._http = http
         self._can_replenish = can_replenish
-        self._available: deque[tuple[str, float]] = deque(maxlen=6)
+        self._available: deque[tuple[str, float]] = deque(maxlen=VID_CAPACITY)
         self._used: dict[str, float] = {}
-        self._wake = asyncio.Event()
         self._lifecycle = asyncio.Lock()
+        self._state_changed = asyncio.Event()
+        self._stock_changed = asyncio.Event()
         self._stats: deque[dict] = deque(maxlen=8)
-        self._solve_sem = asyncio.Semaphore(VID_SOLVE_CONCURRENCY)
         self._provider: asyncio.Task | None = None
+        self._generation = 0
 
     @property
     def running(self) -> bool:
@@ -58,123 +51,118 @@ class VidPool:
         async with self._lifecycle:
             provider, self._provider = self._provider, None
             self._available.clear()
-            self._wake.set()
+            self._used.clear()
+            self._state_changed.set()
+            self._stock_changed.set()
             if provider is not None:
                 provider.cancel()
                 await asyncio.gather(provider, return_exceptions=True)
 
-    def provide(self, vid: str, *, expires_at: float) -> bool:
+    def invalidate(self) -> None:
+        self._generation += 1
+        self._available.clear()
+        self._used.clear()
+        self._state_changed.set()
+        self._stock_changed.set()
+
+    def wake(self) -> None:
+        self._state_changed.set()
+
+    def _expire(self, now: float) -> None:
+        while self._available and self._available[0][1] <= now:
+            self._available.popleft()
+        self._used = {vid: expiry for vid, expiry in self._used.items() if expiry > now}
+
+    def provide(self, vid: str, *, expires_at: float, generation: int) -> bool:
         """仅由受支持的签发流程在平台验证成功后调用。"""
         now = time.time()
-        if (not self.running or not vid or expires_at <= now
+        self._expire(now)
+        if (generation != self._generation or not self.running or not vid
+                or expires_at <= now
                 or self._used.get(vid, now) > now
-                or any(vid == queued and expiry > now for queued, expiry in self._available)):
+                or any(vid == queued for queued, _ in self._available)):
             return False
         self._available.append((vid, min(expires_at, now + VID_MAX_AGE)))
-        self._wake.set()
+        self._stock_changed.set()
         return True
 
     async def acquire(self, stop: asyncio.Event | None) -> str:
-        """从开启的池领取 VID，空池等待超时后按需请求一个。"""
+        """消费一张有效 VID；池开启时最多等待后台补充 1.5 秒。"""
         provider = self._provider
         deadline = time.monotonic() + VID_WAIT_SECONDS
-        now = time.time()
-        self._used = {vid: expiry for vid, expiry in self._used.items() if expiry > now}
-        while stop is None or not stop.is_set():
-            self._require_running(provider)
+        while True:
+            if not self.running or provider is not self._provider:
+                raise VidUnavailable("VID 池已关闭，预约未提交")
+            if stop is not None and stop.is_set():
+                raise VidUnavailable("任务已停止，未发送预约请求")
+            if not self._can_replenish():
+                raise VidUnavailable("凭证或配置无效，预约未提交")
+            now = time.time()
+            self._expire(now)
             while self._available:
                 vid, expires_at = self._available.popleft()
-                if expires_at > time.time():
+                if expires_at > now:
                     self._used[vid] = expires_at
                     return vid
             remain = deadline - time.monotonic()
-            if remain <= 0 or not self._can_replenish():
-                break
-            self._wake.clear()
-            waiters = [asyncio.create_task(self._wake.wait())]
+            if remain <= 0:
+                raise VidUnavailable("无法取得平台签发的有效验证凭证，预约未提交")
+            self._stock_changed.clear()
+            waiters = [asyncio.create_task(self._stock_changed.wait())]
             if stop is not None:
                 waiters.append(asyncio.create_task(stop.wait()))
             try:
                 done, _ = await asyncio.wait(
                     waiters, timeout=remain, return_when=asyncio.FIRST_COMPLETED)
-                if not done:
-                    break
             finally:
                 for waiter in waiters:
                     waiter.cancel()
                 await asyncio.gather(*waiters, return_exceptions=True)
-        provider = self._require_running(provider)
-        if stop is not None and stop.is_set():
-            raise VidUnavailable("任务已停止，未发送预约请求")
-        vid = await self._solve_inline(provider)
-        if vid is None:
-            raise VidUnavailable("无法取得平台签发的有效验证凭证，预约未提交")
-        return vid
+            if not done:
+                raise VidUnavailable("无法取得平台签发的有效验证凭证，预约未提交")
 
-    def _require_running(self, provider: asyncio.Task | None) -> asyncio.Task:
-        if provider is None or provider is not self._provider or provider.done():
-            raise VidUnavailable("VID 池已关闭，预约未提交")
-        return provider
-
-    async def _solve_inline(self, provider: asyncio.Task) -> str | None:
-        request = asyncio.create_task(self._solve(random.choice(IMPERSONATE_ROTATION), provider))
-        try:
-            # 关闭后即使重新开启，本轮申请也不能使用新一轮池的状态。
-            await asyncio.wait((request, provider), return_when=asyncio.FIRST_COMPLETED)
-            self._require_running(provider)
-            vid, _ = request.result()
-        finally:
-            if not request.done():
-                request.cancel()
-                await asyncio.gather(request, return_exceptions=True)
-        if vid is not None:
-            self._used[vid] = time.time() + VID_MAX_AGE
-        return vid
-
-    async def _solve(self, impersonate: str, provider: asyncio.Task | None, *,
-                     replenish: bool = False) -> tuple[str | None, dict]:
-        async with self._solve_sem:
-            if provider is not self._provider or not self.running:
-                return None, {}
-            if replenish and not self._can_replenish():
-                return None, {}
+    async def _provide(self) -> None:
+        next_at: float | None = None
+        while True:
+            if not self._can_replenish():
+                self._state_changed.clear()
+                if not self._can_replenish():
+                    await self._state_changed.wait()
+                continue
+            now = time.monotonic()
+            if next_at is not None:
+                if now < next_at:
+                    self._state_changed.clear()
+                    if not self._can_replenish():
+                        continue
+                    try:
+                        await asyncio.wait_for(self._state_changed.wait(), next_at - now)
+                    except TimeoutError:
+                        pass
+                    else:
+                        continue
+                    if time.monotonic() < next_at:
+                        continue
+                elif now > next_at:
+                    next_at += (int((now - next_at) // VID_SOLVE_INTERVAL) + 1) * VID_SOLVE_INTERVAL
+                    continue
+            generation = self._generation
+            next_at = time.monotonic() + VID_SOLVE_INTERVAL
             try:
-                vid, timing = await get_vid_once(
-                    timeout=VID_SOLVE_TIMEOUT, impersonate=impersonate)
+                vid, timing = await get_vid_once(self._http, timeout=VID_SOLVE_TIMEOUT)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self._stats.append({"ok": False, "ts": datetime.now().strftime("%H:%M:%S"),
                                     "error": str(exc)[:200]})
                 log.warning("VID 求解失败：%s", str(exc)[:120])
-                return None, {}
-        self._stats.append({"ok": True, "ts": datetime.now().strftime("%H:%M:%S"), **timing})
-        return vid, timing
-
-    async def _provide(self) -> None:
-        """在当前池任务内错峰运行 worker，关闭时等待它们退出。"""
-        workers = [
-            asyncio.create_task(self._worker(index),
-                                name=f"vid-provider-{index + 1}")
-            for index in range(VID_WORKERS)
-        ]
-        try:
-            await asyncio.gather(*workers)
-        finally:
-            for worker in workers:
-                worker.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
-
-    async def _worker(self, index: int) -> None:
-        impersonate = IMPERSONATE_ROTATION[index % len(IMPERSONATE_ROTATION)]
-        await asyncio.sleep(index * VID_STAGGER)
-        while True:
-            vid, _ = await self._solve(impersonate, self._provider, replenish=True)
-            if vid is not None:
-                self.provide(vid, expires_at=time.time() + VID_MAX_AGE)
-            await asyncio.sleep(random.uniform(VID_INTERVAL_MIN, VID_INTERVAL_MAX))
+                continue
+            if generation != self._generation or not self._can_replenish():
+                continue
+            self._stats.append({"ok": True, "ts": datetime.now().strftime("%H:%M:%S"), **timing})
+            if vid:
+                self.provide(vid, expires_at=time.time() + VID_MAX_AGE, generation=generation)
 
     def snapshot(self) -> dict:
-        now = time.time()
-        count = sum(expiry > now for _, expiry in self._available)
-        return {"running": self.running, "count": count, "stats": list(self._stats)}
+        self._expire(time.time())
+        return {"running": self.running, "count": len(self._available), "stats": list(self._stats)}

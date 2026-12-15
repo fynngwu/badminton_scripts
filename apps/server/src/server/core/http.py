@@ -32,6 +32,11 @@ class HttpClient:
         self._read_starts: deque[float] = deque()
         self._read_lock = asyncio.Lock()
 
+    def session(self) -> curl_requests.AsyncSession:
+        if self._session is None:
+            self._session = curl_requests.AsyncSession(timeout=6.0, max_clients=20)
+        return self._session
+
     async def close(self) -> None:
         if self._session is not None:
             await self._session.close()
@@ -47,12 +52,11 @@ class HttpClient:
             await self._limit_reads(stop)
         if stop is not None and stop.is_set():
             return Response(None, None, "任务已停止，未发送请求", 0, time.time())
-        if self._session is None:
-            self._session = curl_requests.AsyncSession(impersonate="chrome", timeout=6.0, max_clients=20)
+        session = self.session()
 
         sent_at = time.time()
         try:
-            raw = await self._session.request(
+            raw = await session.request(
                 method, url, params=params, allow_redirects=False, **kwargs)
         except (CurlError, OSError) as exc:
             timed_out = isinstance(exc, TimeoutError) or getattr(exc, "code", None) == 28

@@ -6,6 +6,7 @@ import math
 import os
 import re
 import tomllib
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
@@ -131,6 +132,7 @@ class Config:
         self.auto_cancel: dict[str, int] = {}
         self.device_url = ""
         self.sync_error = ""
+        self.on_change: Callable[[], None] | None = None
 
     def _apply(self, data: dict, parsed) -> None:
         (self.user, venues, self.autos, self.watches, self.offsets,
@@ -146,6 +148,8 @@ class Config:
         self.store.venues.clear()
         self.store.venues.update(venues)
         self.store.changed()
+        if self.on_change is not None:
+            self.on_change()
 
     def load(self, *, expected_user: UserInfo | None = None) -> tuple[str, str]:
         data = read_toml(self.path)
