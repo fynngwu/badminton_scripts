@@ -217,14 +217,25 @@ def _refresh() -> bool:
         stage = "发送 Ctrl+R"
         time.sleep(0.5)
         activate()
+        focus_started = time.monotonic()
+        try:
+            focused = iuia.iuia.GetFocusedElement()
+            type_id = focused.CurrentControlType
+            control_type = iuia.known_control_type_ids.get(type_id, type_id)
+            focus_details = (f"ControlType={control_type} Name={focused.CurrentName!r} "
+                             f"ClassName={focused.CurrentClassName!r}")
+        except Exception as exc:
+            focus_details = f"读取失败：{exc!r}"
+        log.info("[refresh] Ctrl+R 前 UIA 焦点：%s（查询耗时 %.1fms）",
+                 focus_details, (time.monotonic() - focus_started) * 1000)
         if win32gui.GetForegroundWindow() != hwnd:
             raise RuntimeError("预约窗口失焦，取消刷新")
         input_attempted = True
         if not send_ctrl_r():
             raise RuntimeError("SendInput 发送 Ctrl+R 失败")
         sent = True
-        time.sleep(0.3)
         log.info(f"[refresh] 已发送 Ctrl+R（前台 HWND={win32gui.GetForegroundWindow()}）")
+        time.sleep(0.3)
         if win32gui.GetForegroundWindow() != hwnd:
             log.warning(f"[refresh] 发送 Ctrl+R 后前台被抢占：{foreground_details()}")
         log_stage()
