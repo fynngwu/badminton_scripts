@@ -472,14 +472,18 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
                    "date": day, "start": data.start, "end": data.end, "scope": "manual"}
 
         async def action():
+            started_at = time.monotonic()
             result = await api.reserve(target, venue=venue, date=day,
-                                       stop=scheduler.stop_event(task_id))
+                                       stop=scheduler.stop_event(task_id),
+                                       manual_timing=(registered_at, started_at, holder))
             kind = "ok" if result.ok else "uncertain" if result.status == ResultStatus.UNKNOWN else "err"
             log.log(logging.INFO if result.ok else logging.WARNING, "%s %s %s %s–%s：%s",
                     venue.label, day, court.name, data.start, data.end, result.message)
             publish("order.result", {**details, **response(result), "kind": kind})
             return result
 
+        holder = scheduler.current.id if scheduler.current else "idle"
+        registered_at = time.monotonic()
         scheduler.add(Task(task_id, f"手动预约 {court.name} {data.start}-{data.end}", action,
                            time.time(), priority=MANUAL_PRIORITY, details={"order": {**details, "phase": "submitting"}}))
         return {"accepted": True, **details}

@@ -243,6 +243,7 @@ class ReservationAPI:
     async def reserve(
         self, target: ReservationTarget, *, venue: Venue, date: str,
         stop: asyncio.Event, prepared: dict | None = None,
+        manual_timing: tuple[float, float, str] | None = None,
     ) -> Result:
         court = venue.court_by_id(target.court_id)
         if venue.id != target.venue_id or court is None:
@@ -250,24 +251,41 @@ class ReservationAPI:
         if any(order.matches(target, date, court.name) for order in self.store.orders):
             return Result(ResultStatus.REJECTED, "相同目标已预约")
 
-        wait = self.store.last_reservation_at + RESERVATION_COOLDOWN - time.monotonic()
+        cooldown_start = time.monotonic()
+        wait = self.store.last_reservation_at + RESERVATION_COOLDOWN - cooldown_start
         if wait > 0:
             log.info("预约冷却，等待 %.2fs", wait)
             await asyncio.sleep(wait)
+        vid_start = time.monotonic()
+        cooldown = vid_start - cooldown_start if wait > 0 else 0.0
         try:
             proof = await self.vid.acquire(stop)
         except VidUnavailable as exc:
             log.warning("%s 无法提交预约：%s", venue.label, exc)
             return Result(ResultStatus.REJECTED, str(exc))
+        vid_elapsed = time.monotonic() - vid_start
         prepared = prepared or self.prepare_order(target, venue, court, date)
         tag = (f"{venue.label} {court.name}（编号 {court.no}） {date} {target.start}–{target.end} "
                f"(vid={sha256(proof.encode()).hexdigest()[:8]})")
         order_date = f'{date} {datetime.now().strftime("%H:%M")}:00'
 
         async def prepare(user: UserInfo) -> dict:
-            return {**prepared, "customerId": user.customer_id, "customerName": user.name,
+            nonlocal manual_timing
+            body = {**prepared, "customerId": user.customer_id, "customerName": user.name,
                     "customerTel": user.tel, "id": proof, "orderDate": order_date,
                     "tmpOrderDate": order_date}
+            if manual_timing is not None and not stop.is_set():
+                registered_at, started_at, holder = manual_timing
+                manual_timing = None  # 仅统计首次发送，跳过鉴权和网络重试
+                total = time.monotonic() - registered_at
+                if total > 0.2:
+                    queued = started_at - registered_at
+                    occupied = f" | 占用任务{holder}" if queued > 0.2 else ""
+                    preparation = total - queued - cooldown - vid_elapsed
+                    log.info("手动预约耗时 | 总计%.0fms | 调度%.0fms%s | 冷却%.0fms | VID %.0fms | 鉴权及准备%.0fms",
+                             total * 1000, queued * 1000, occupied, cooldown * 1000,
+                             vid_elapsed * 1000, preparation * 1000)
+            return body
 
         async def submit() -> Result:
             return await self.request("saveOrder", method="POST", write=True,
