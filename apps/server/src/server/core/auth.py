@@ -46,14 +46,14 @@ def _observe_refresh(task: asyncio.Task) -> None:
 class AuthManager:
     def __init__(self, device: Device, expected_user: Callable[[], UserInfo | None]):
         self._device = device
-        device.on_credential = self._capture
+        device.on_credential = self.update
         self._expected_user = expected_user
         self.on_change: Callable[[], None] | None = None
         self._credential: Credential | None = None
         self._user: UserInfo | None = None
         self._latest_token: TokenUpdate | None = None
         self._rejected_token = ""
-        self._refresh_task: asyncio.Task[CredentialUpdate] | None = None
+        self._refresh_task: asyncio.Task[bool] | None = None
 
     @property
     def user(self) -> UserInfo | None:
@@ -65,13 +65,6 @@ class AuthManager:
             return False
         _, expires = _display_times(credential)
         return expires is None or expires > datetime.now().timestamp()
-
-    def _capture(self, update: CredentialUpdate) -> bool:
-        previous = self._credential or self._latest_token
-        if not self.update(update):
-            return False
-        log.info("[凭证] %s", "原 Token 仍然有效" if previous and previous.token == update.token else "获取新 Token")
-        return True
 
     def update(self, credential: CredentialUpdate) -> bool:
         if credential.token == self._rejected_token:
@@ -110,16 +103,21 @@ class AuthManager:
 
     async def refresh(self) -> bool:
         """主动捕获 Token，返回本轮获取的 Token 是否变化。"""
-        previous = self._credential or self._latest_token
         if self._refresh_task is None or self._refresh_task.done():
             deadline = asyncio.get_running_loop().time() + REFRESH_TIMEOUT
-            self._refresh_task = asyncio.create_task(self._device.refresh(deadline), name="credential-refresh")
+            self._refresh_task = asyncio.create_task(self._refresh(deadline), name="credential-refresh")
             self._refresh_task.add_done_callback(_observe_refresh)
+        return await asyncio.shield(self._refresh_task)
+
+    async def _refresh(self, deadline: float) -> bool:
+        previous = self._credential or self._latest_token
         try:
-            update = await asyncio.shield(self._refresh_task)
+            update = await self._device.refresh(deadline)
         except DeviceError as exc:
             raise AuthError(str(exc)) from exc
-        return previous is None or update.token != previous.token
+        changed = previous is None or update.token != previous.token
+        log.info("[凭证] %s", "获取新 Token" if changed else "原 Token 仍然有效")
+        return changed
 
     async def request(self, send: Callable[[Credential], Awaitable[Result]]) -> Result:
         failure = None
