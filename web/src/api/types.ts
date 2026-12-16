@@ -162,11 +162,14 @@ export type RefreshResult = {
   error?: string
 }
 
+export type LogCategory = 'task' | 'credential' | 'vid'
+
 export type LogEntry = {
   seq: number
   ts: string
   level: string
   msg: string
+  category: LogCategory
 }
 
 export type Order = {
@@ -233,6 +236,12 @@ export type SystemState = {
     current: string; latest: string; error: string; previous: string
     auto: boolean; available: boolean; waiting: boolean; updating: boolean
   } | null
+  http?: {
+    impersonate: string
+    version: string | null
+    library: string
+    options: string[]
+  }
   needs_sync: boolean
   setup_error: string
   ready: boolean
@@ -267,6 +276,7 @@ export type ConfigPatch = {
   watch?: WatchConfig
   offset_days?: number
   token?: string
+  impersonate?: string
   slot_start?: string
   slot_end?: string
   save_order_at?: string

@@ -1,5 +1,5 @@
 /** 展示与筛选用的格式化：占用分段、分组、日志级别。 */
-import type { LogEntry, RefreshResult } from '../api'
+import type { LogCategory, LogEntry, RefreshResult } from '../api'
 
 export function mergeBlocks(blocks: NonNullable<RefreshResult['blocks']>) {
   const busy = blocks.filter((block) => block.status != null && block.status !== '1')
@@ -41,10 +41,12 @@ export function logLevel(entry: LogEntry): LogLevel {
   return 'info'
 }
 
-/** 日志筛选：级别下限与关键字（不分大小写）。 */
-export function filterLogs(entries: LogEntry[], level: LogLevel | 'all', keyword: string): LogEntry[] {
+/** 日志筛选：分类、级别下限与关键字（不分大小写）。 */
+export function filterLogs(entries: LogEntry[], level: LogLevel | 'all', keyword: string,
+                           categories: LogCategory[]): LogEntry[] {
   const needle = keyword.trim().toLowerCase()
   return entries.filter((entry) => {
+    if (!categories.includes(entry.category)) return false
     const own = logLevel(entry)
     if (level === 'error' && own !== 'error') return false
     if (level === 'warn' && own === 'info') return false

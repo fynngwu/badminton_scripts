@@ -47,6 +47,7 @@ class ConfigIn(BaseModel):
     venue: str | None = None
     offset_days: int | None = None
     token: str | None = None
+    impersonate: str | None = None
     slot_start: str | None = None
     slot_end: str | None = None
     save_order_at: str | None = None
@@ -182,6 +183,7 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
         return {"ready": ready, "needs_sync": bool(auth.user and not ready),
                 "syncing": scheduler.get("config:sync") is not None,
                 "setup_error": config.sync_error,
+                "http": api.http.describe(),
                 "version": {**app.state.version, "auto": config.auto_update}
                 if app.state.version and local_collector() else None}
 
@@ -372,7 +374,7 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
 
     @app.patch("/api/config")
     async def set_config(data: ConfigIn):
-        changes = data.model_dump(exclude_none=True, exclude={"venue", "token"})
+        changes = data.model_dump(exclude_none=True, exclude={"venue", "token", "impersonate"})
         venue = gym_for(data.venue) if changes else None
         key = venue.category if venue else ""
 
@@ -383,6 +385,9 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
                     raise ValueError(f"{venue.label} 没有场地 {court!r}")
                 token = data.token.strip() if data.token else ""
                 credential = await auth.verify_manual(token, verify=api.verify_user) if token else None
+                if data.impersonate is not None:
+                    config.save_impersonate(data.impersonate)
+                    api.http.configure(data.impersonate)
                 if changes or credential:
                     config.update(key, changes, manual=credential)
                 if credential:

@@ -8,6 +8,12 @@ from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 
 log = logging.getLogger("court")
+CATEGORY_BY_MODULE = {
+    "auth": "credential",
+    "device": "credential",
+    "vid": "vid",
+    "captcha": "vid",
+}
 
 
 class LogBuffer(logging.Handler):
@@ -19,11 +25,14 @@ class LogBuffer(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         self.sequence += 1
+        category = (getattr(record, "category", None)
+                    or CATEGORY_BY_MODULE.get(record.module, "task"))
         self.entries.append({
             "seq": self.sequence,
             "ts": datetime.fromtimestamp(record.created).strftime("%H:%M:%S.%f")[:-3],
             "level": record.levelname,
             "msg": record.getMessage(),
+            "category": category,
         })
         if self.on_change:
             self.on_change()

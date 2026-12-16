@@ -17,6 +17,7 @@ from tempfile import NamedTemporaryFile
 import tomli_w
 from protocol.messages import Credential, UserInfo
 
+from server.core.http import DEFAULT_IMPERSONATE, IMPERSONATE_OPTIONS
 from server.data.models import (
     WATCH_MIN_INTERVAL, AutoConfig, Court, ReservationTarget, Result, ResultStatus, Venue, WatchConfig,
 )
@@ -130,6 +131,7 @@ class Config:
         self.watches: dict[str, WatchConfig] = {}
         self.offsets: dict[str, int] = {}
         self.auto_cancel: dict[str, int] = {}
+        self.impersonate = DEFAULT_IMPERSONATE
         self.device_url = ""
         self.sync_error = ""
         self.on_change: Callable[[], None] | None = None
@@ -137,6 +139,10 @@ class Config:
     def _apply(self, data: dict, parsed) -> None:
         (self.user, venues, self.autos, self.watches, self.offsets,
          self.auto_cancel, host, port) = parsed
+        impersonate = str((data.get("http") or {}).get("impersonate") or DEFAULT_IMPERSONATE)
+        if impersonate not in IMPERSONATE_OPTIONS:
+            raise ValueError(f"[http] impersonate 无效：{impersonate}")
+        self.impersonate = impersonate
         self.device_url = f"ws://{host}:{port}/device" if host else ""
         self._raw = data
         for key, venue in venues.items():
@@ -207,6 +213,11 @@ class Config:
 
     def save_auto_cancel(self, plans: dict[str, int]) -> None:
         self.save({**self._raw, "auto_cancel": plans})
+
+    def save_impersonate(self, impersonate: str) -> None:
+        if impersonate not in IMPERSONATE_OPTIONS:
+            raise ValueError(f"[http] impersonate 无效：{impersonate}")
+        self.save({**self._raw, "http": {**self._raw.get("http", {}), "impersonate": impersonate}})
 
     def auto(self, key: str) -> AutoConfig:
         return self.autos[key]

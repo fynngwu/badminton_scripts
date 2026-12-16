@@ -53,6 +53,14 @@ export function Settings({ app, notify, onReload }: {
     return result.msg || '配置已同步'
   })
 
+  const http = system.http
+  const changeHttp = (impersonate: string) => void run('http', async () => {
+    const result = await api.patchConfig({ impersonate })
+    if (!result.ok) return { kind: 'err' as const, msg: result.msg || '保存失败' }
+    await onReload()
+    return { kind: 'ok' as const, msg: '浏览器配置已更新' }
+  })
+
   return (
     <>
       {!system.ready && system.setup_error && (
@@ -92,6 +100,33 @@ export function Settings({ app, notify, onReload }: {
         {device?.issued_at && <TokenLifetime device={device} />}
         <VidStatus vid={app.jobs.vid} busy={busy === 'vid'}
           onToggle={() => void run('vid', () => vid(!app.jobs.vid.running))} />
+      </Panel>
+
+      <Panel
+        title="HTTP Session"
+        desc="所有平台请求共用同一浏览器兼容配置"
+        contentClassName="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm"
+      >
+        <label className="flex items-center gap-2 text-xs text-muted">
+          <span>浏览器配置</span>
+          <select
+            aria-label="浏览器配置"
+            className="h-8 rounded-lg border border-separator bg-field px-2 text-xs text-foreground"
+            value={http?.impersonate || ''}
+            disabled={busy === 'http'}
+            onChange={(event) => changeHttp(event.target.value)}
+          >
+            {(http?.options || []).map((option) => (
+              <option key={option} value={option}>{option}</option>
+            ))}
+          </select>
+        </label>
+        <span className="text-xs text-muted">
+          浏览器版本：<code>{http?.version || '未配置'}</code>
+        </span>
+        <span className="text-xs text-muted">
+          curl_cffi 版本：<code>{http?.library || '未知'}</code>
+        </span>
       </Panel>
 
       <Panel

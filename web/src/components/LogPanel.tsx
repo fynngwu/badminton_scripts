@@ -1,9 +1,9 @@
 import { useEffect, useRef } from 'react'
 import { Button, Input, ScrollShadow } from '@heroui/react'
-import type { LogEntry } from '../api'
+import type { LogCategory, LogEntry } from '../api'
 import { filterLogs, logLevel } from '../lib'
 import type { LogLevel } from '../lib'
-import { useLogView } from './logView'
+import { LOG_CATEGORIES, useLogView } from './logView'
 import { Dot } from './ui'
 import { TerminalIcon } from './icons'
 
@@ -19,13 +19,25 @@ const LEVELS: Array<{ id: LogLevel | 'all'; label: string }> = [
   { id: 'error', label: '仅错误' },
 ]
 
+const CATEGORY_LABELS: Record<LogCategory, string> = {
+  task: '任务',
+  credential: '凭证',
+  vid: 'VID',
+}
+
 const MAX_LINES = 2000
 
 /** 独立的实时日志页面。 */
 export function LogPanel({ logs, connected }: { logs: LogEntry[]; connected: boolean }) {
   const [view, setView] = useLogView()
   const box = useRef<HTMLDivElement>(null)
-  const shown = filterLogs(logs, view.level, view.q).slice(-MAX_LINES)
+  const shown = filterLogs(logs, view.level, view.q, view.categories).slice(-MAX_LINES)
+  const allCategories = view.categories.length === LOG_CATEGORIES.length
+  const toggleCategory = (category: LogCategory) => setView({
+    categories: view.categories.includes(category)
+      ? view.categories.filter((item) => item !== category)
+      : [...view.categories, category],
+  })
   const counts = logs.reduce<Record<string, number>>((acc, entry) => {
     const level = logLevel(entry)
     acc[level] = (acc[level] || 0) + 1
@@ -70,6 +82,20 @@ export function LogPanel({ logs, connected }: { logs: LogEntry[]; connected: boo
             />
           </div>
         )}
+      </div>
+      <div role="group" aria-label="日志分类" className="flex flex-wrap items-center gap-1.5 pb-2">
+        <Button size="sm" className="h-7 px-2 text-xs"
+          variant={allCategories ? 'secondary' : 'ghost'}
+          onPress={() => setView({ categories: [...LOG_CATEGORIES] })}>
+          全部
+        </Button>
+        {LOG_CATEGORIES.map((category) => (
+          <Button key={category} size="sm" className="h-7 px-2 text-xs"
+            variant={view.categories.includes(category) ? 'secondary' : 'ghost'}
+            onPress={() => toggleCategory(category)}>
+            {CATEGORY_LABELS[category]}
+          </Button>
+        ))}
       </div>
       {(
         <ScrollShadow ref={box} className="h-[calc(100dvh-180px)] overflow-auto pb-2 font-mono text-xs leading-5">

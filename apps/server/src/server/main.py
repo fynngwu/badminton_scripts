@@ -83,6 +83,7 @@ def assemble(folder: Path, template: Path | None = None):
 
     async def load_config(*, startup: bool = False) -> None:
         token, issued_at = config.load(expected_user=config.user or auth.user)
+        http.configure(config.impersonate)
         if token:
             try:
                 credential = await auth.verify_manual(token, verify=api.verify_user, issued_at=issued_at)
@@ -92,7 +93,8 @@ def assemble(folder: Path, template: Path | None = None):
             except (AuthError, OSError, ValueError) as exc:
                 if not startup:
                     raise
-                log.warning("[凭证] 无法载入手动 Token：%s", exc)
+                log.warning("[凭证] 无法载入手动 Token：%s", exc,
+                            extra={"category": "credential"})
         if config.user:
             ensure_config()
         app.state.restore_plans()

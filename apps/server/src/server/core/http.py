@@ -6,14 +6,22 @@ import logging
 import time
 from collections import deque
 from dataclasses import dataclass
+from typing import get_args
 
-from curl_cffi import CurlError
+from curl_cffi import CurlError, __version__ as curl_cffi_version
 from curl_cffi import requests as curl_requests
+from curl_cffi.requests.impersonate import BrowserTypeLiteral, resolve_latest_browser_type
 
 log = logging.getLogger("court")
 
 READ_LIMIT = 14
 READ_WINDOW = 8.7
+IMPERSONATE_OPTIONS = tuple(
+    name for name in get_args(BrowserTypeLiteral)
+    if name.startswith(("edge", "firefox", "safari"))
+    and not any(part in name for part in ("_ios", "_android", "_macos"))
+)
+DEFAULT_IMPERSONATE = "edge101"
 
 
 @dataclass(frozen=True)
@@ -27,14 +35,34 @@ class Response:
 
 
 class HttpClient:
-    def __init__(self):
+    def __init__(self, impersonate: str = DEFAULT_IMPERSONATE):
+        if impersonate not in IMPERSONATE_OPTIONS:
+            raise ValueError(f"不支持的浏览器配置：{impersonate}")
+        self.impersonate = impersonate
         self._session: curl_requests.AsyncSession | None = None
         self._read_starts: deque[float] = deque()
         self._read_lock = asyncio.Lock()
 
+    def configure(self, impersonate: str) -> None:
+        if impersonate not in IMPERSONATE_OPTIONS:
+            raise ValueError(f"不支持的浏览器配置：{impersonate}")
+        self.impersonate = impersonate
+        if self._session is not None:
+            self._session.impersonate = impersonate
+
+    def describe(self) -> dict:
+        impersonate = self._session.impersonate if self._session is not None else self.impersonate
+        return {
+            "impersonate": impersonate,
+            "version": resolve_latest_browser_type(impersonate) if impersonate else None,
+            "library": curl_cffi_version,
+            "options": list(IMPERSONATE_OPTIONS),
+        }
+
     def session(self) -> curl_requests.AsyncSession:
         if self._session is None:
-            self._session = curl_requests.AsyncSession(timeout=6.0, max_clients=20)
+            self._session = curl_requests.AsyncSession(
+                impersonate=self.impersonate, timeout=6.0, max_clients=20)
         return self._session
 
     async def close(self) -> None:
