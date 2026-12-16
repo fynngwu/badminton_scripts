@@ -20,6 +20,7 @@ import comtypes
 import win32con
 import win32gui
 import win32process
+from pywinauto.controls.hwndwrapper import HwndWrapper
 from pywinauto.uia_defines import IUIA, get_elem_interface
 from pywinauto.uia_element_info import UIAElementInfo
 from pywinauto.win32functions import SendInput
@@ -117,7 +118,8 @@ def _refresh() -> bool:
         log.info(f"[refresh] 窗口失焦，尝试置前：{foreground_details()}")
         for _ in range(3):
             try:
-                win32gui.SetForegroundWindow(hwnd)
+                # 历史提交 5b29b2c：裸 SetForegroundWindow() 实测 6 次有 5 次置前失败，勿改回。
+                HwndWrapper(hwnd).set_focus()
             except Exception as exc:
                 log.warning(f"[refresh] 置前尝试失败: {exc!r}")
             if win32gui.GetForegroundWindow() == hwnd:
