@@ -1,318 +1,43 @@
-"""企业微信预约窗口的刷新操作。
+"""向企业微信预约窗口后台投递 F5，凭证获取结果由 Device 判断。"""
 
-    对调用方只有 refresh()：串行执行一次窗口刷新，返回是否成功发出刷新快捷键。
-    线程管理、操作预算与桌面恢复都在本模块内部完成，调用方不感知线程。
-
-    - 线程必须是守护线程：超时后采集端仍能立即退出，而不是被卡住的窗口操作拖住。
-    - 旧线程退出前不得启动第二次窗口操作，否则两次操作会互相争抢前台与输入。
-    - 窗口日志统一走 Python logging，进入采集端日志文件。
-"""
-from __future__ import annotations
-
-import asyncio
-import ctypes
 import logging
-import threading
-import time
-import traceback
 
-import comtypes
 import win32con
 import win32gui
-import win32process
-from pywinauto.controls.hwndwrapper import HwndWrapper
-from pywinauto.uia_defines import IUIA, get_elem_interface
-from pywinauto.uia_element_info import UIAElementInfo
-from pywinauto.win32functions import SendInput
-from pywinauto.win32structures import INPUT, KEYBDINPUT
 
 from protocol.messages import ReservationSite
 
-
 log = logging.getLogger("collector")
-
-# 一次窗口操作的预算与进程级超时：操作本身超出预算会自行中止，线程未返回则由这里兜底。
-OPERATION_BUDGET = 2.0
-WINDOW_REFRESH_BUDGET_SEC = 2.5
-
-# 串行化窗口操作：上一次的线程仍在运行（包括已超时但未退出）时，不得启动第二次。
-_worker_lock = threading.Lock()
-_worker: threading.Thread | None = None
-
-_VK_R = ord("R")
-
-
-def _send_inputs(*events) -> bool:
-    array = (INPUT * len(events))(*events)
-    return SendInput(len(events), ctypes.byref(array), ctypes.sizeof(INPUT)) == len(events)
-
-
-def _key(vk: int, up: bool = False):
-    event = INPUT()
-    event.type = 1
-    event.ki = KEYBDINPUT(wVk=vk, dwFlags=win32con.KEYEVENTF_KEYUP if up else 0)
-    return event
-
-
-def send_ctrl_r() -> bool:
-    return _send_inputs(
-        _key(win32con.VK_CONTROL), _key(_VK_R),
-        _key(_VK_R, True), _key(win32con.VK_CONTROL, True),
-    )
-
-
-def release_inputs() -> None:
-    try:
-        _send_inputs(_key(_VK_R, True),
-                     _key(win32con.VK_CONTROL, True))
-    except Exception:
-        pass
-
-
-def foreground_details() -> str:
-    hwnd = win32gui.GetForegroundWindow()
-    if not hwnd:
-        return "前台 HWND=0"
-    try:
-        title = win32gui.GetWindowText(hwnd)
-        pid = win32process.GetWindowThreadProcessId(hwnd)[1]
-    except Exception:
-        title, pid = "", 0
-    return f"前台 HWND={hwnd} 标题={title!r} PID={pid}"
-
-
-def _refresh() -> bool:
-    started = time.monotonic()
-    deadline = started + OPERATION_BUDGET
-    stage = "初始化"
-    stage_started = started
-    hwnd = original_fg = 0
-    placements = []
-    sent = False
-    input_attempted = False
-
-    def log_stage() -> None:
-        nonlocal stage_started
-        now = time.monotonic()
-        log.info(f"[refresh] {stage}耗时 {(now - stage_started) * 1000:.0f}ms"
-                 f"（累计 {(now - started) * 1000:.0f}ms）")
-        stage_started = now
-
-    def remaining() -> float:
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise RuntimeError(f"窗口操作预算 {OPERATION_BUDGET:.1f}s 已用尽")
-        return left
-
-    def wait_until(check, timeout: float, failure: str) -> None:
-        end = time.monotonic() + min(timeout, remaining())
-        while not check():
-            if time.monotonic() >= end:
-                raise RuntimeError(failure)
-            time.sleep(0.02)
-
-    def activate() -> None:
-        remaining()
-        if win32gui.GetForegroundWindow() == hwnd:
-            return
-        log.info(f"[refresh] 窗口失焦，尝试置前：{foreground_details()}")
-        for _ in range(3):
-            try:
-                # 历史提交 5b29b2c：裸 SetForegroundWindow() 实测 6 次有 5 次置前失败，勿改回。
-                HwndWrapper(hwnd).set_focus()
-            except Exception as exc:
-                log.warning(f"[refresh] 置前尝试失败: {exc!r}")
-            if win32gui.GetForegroundWindow() == hwnd:
-                return
-            time.sleep(0.05)
-        raise RuntimeError(f"预约窗口无法置前：{foreground_details()}")
-
-    try:
-        comtypes.CoInitializeEx()
-        original_fg = win32gui.GetForegroundWindow()
-
-        stage = "窗口查找"
-        found: list[int] = []
-
-        def collect(window, _param):
-            try:
-                title = win32gui.GetWindowText(window)
-            except Exception:
-                return True
-            if title.startswith((ReservationSite.host, f"https://{ReservationSite.host}")):
-                found.append(window)
-            return True
-
-        win32gui.EnumWindows(collect, None)
-        if len(found) != 1:
-            raise RuntimeError(f"预约窗口数量={len(found)}，需要唯一窗口")
-        hwnd = found[0]
-        owner = hwnd
-        while owner:
-            placements.append((
-                owner,
-                win32gui.GetWindowPlacement(owner),
-                win32gui.IsWindowVisible(owner),
-            ))
-            owner = win32gui.GetWindow(owner, win32con.GW_OWNER)
-        log_stage()
-
-        stage = "恢复窗口"
-        if win32gui.IsIconic(hwnd):
-            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-            wait_until(lambda: not win32gui.IsIconic(hwnd), 1.0, "窗口恢复超时")
-        log_stage()
-
-        stage = "定位控件"
-        if not win32gui.IsWindow(hwnd):
-            raise RuntimeError("预约窗口在操作期间被重建或销毁")
-        t0 = time.monotonic()
-        window = UIAElementInfo(hwnd)
-        log.info("[profile] window = UIAElementInfo(hwnd): %.1fms", (time.monotonic()-t0)*1000)
-        t0 = time.monotonic()
-        iuia = IUIA()
-        log.info("[profile] iuia = IUIA(): %.1fms", (time.monotonic()-t0)*1000)
-        scope = iuia.tree_scope["descendants"]
-        nav_condition = iuia.build_condition(
-            title=ReservationSite.nav_title, control_type="Text")
-
-        def nav_targets() -> list:
-            api = iuia.iuia
-            dll = iuia.UIA_dll
-            condition = nav_condition
-
-            for prop, value in (
-                (dll.UIA_IsEnabledPropertyId, True),
-                (dll.UIA_IsOffscreenPropertyId, False),
-                (dll.UIA_IsInvokePatternAvailablePropertyId, True),
-            ):
-                condition = api.CreateAndCondition(
-                    condition,
-                    api.CreatePropertyCondition(prop, value),
-                )
-
-            try:
-                t0 = time.monotonic()
-                result = window.element.FindFirst(scope, condition)
-                log.info("[profile] FindFirst: %.1fms",
-                         (time.monotonic() - t0) * 1000)
-                return [UIAElementInfo(result)] if result else []
-            except (comtypes.COMError, ValueError):
-                return []
-
-        end = time.monotonic() + min(2.0, remaining())
-        while True:
-            targets = nav_targets()
-            if len(targets) == 1:
-                target = targets[0]
-                break
-            if time.monotonic() >= end:
-                raise RuntimeError(f"导航控件数量={len(targets)}，无法唯一定位")
-            time.sleep(0.02)
-        log_stage()
-
-        stage = "调用导航"
-        get_elem_interface(target.element, "Invoke").Invoke()
-        log.info(f"[refresh] 已调用「{ReservationSite.nav_title}」")
-        log_stage()
-
-        stage = "发送 Ctrl+R"
-        time.sleep(0.5)
-        activate()
-        focus_started = time.monotonic()
-        try:
-            focused = iuia.iuia.GetFocusedElement()
-            type_id = focused.CurrentControlType
-            control_type = iuia.known_control_type_ids.get(type_id, type_id)
-            focus_details = (f"ControlType={control_type} Name={focused.CurrentName!r} "
-                             f"ClassName={focused.CurrentClassName!r}")
-        except Exception as exc:
-            focus_details = f"读取失败：{exc!r}"
-        log.info("[refresh] Ctrl+R 前 UIA 焦点：%s（查询耗时 %.1fms）",
-                 focus_details, (time.monotonic() - focus_started) * 1000)
-        if win32gui.GetForegroundWindow() != hwnd:
-            raise RuntimeError("预约窗口失焦，取消刷新")
-        input_attempted = True
-        if not send_ctrl_r():
-            raise RuntimeError("SendInput 发送 Ctrl+R 失败")
-        sent = True
-        log.info(f"[refresh] 已发送 Ctrl+R（前台 HWND={win32gui.GetForegroundWindow()}）")
-        time.sleep(0.3)
-        if win32gui.GetForegroundWindow() != hwnd:
-            log.warning(f"[refresh] 发送 Ctrl+R 后前台被抢占：{foreground_details()}")
-        log_stage()
-    except RuntimeError as exc:
-        log.warning(f"[refresh] 中止于「{stage}」：{exc}"
-                    f"（累计 {(time.monotonic() - started) * 1000:.0f}ms）")
-    except Exception as exc:
-        log.critical(f"[refresh] 中止于「{stage}」：{type(exc).__name__}: {exc!r}\n"
-                     f"{traceback.format_exc()}")
-    finally:
-        if input_attempted:
-            release_inputs()
-        restore_focus = win32gui.GetForegroundWindow() in {
-            item[0] for item in placements
-        }
-        for window, placement, visible in reversed(placements):
-            try:
-                if not win32gui.IsWindow(window):
-                    continue
-                if win32gui.GetWindowPlacement(window) != placement:
-                    win32gui.SetWindowPlacement(window, placement)
-                if not visible and win32gui.IsWindowVisible(window):
-                    win32gui.ShowWindow(window, win32con.SW_HIDE)
-            except Exception as exc:
-                log.warning(f"[refresh] 恢复窗口状态失败: {exc!r}")
-
-        if (restore_focus and original_fg
-                and win32gui.IsWindow(original_fg)
-                and win32gui.GetForegroundWindow() != original_fg):
-            try:
-                win32gui.SetForegroundWindow(original_fg)
-            except Exception as exc:
-                log.warning(f"[refresh] 恢复原前台失败: {exc!r}")
-        log.info(f"[refresh] 窗口操作总耗时 {(time.monotonic() - started) * 1000:.0f}ms"
-                 f"（结果={'已发送 Ctrl+R' if sent else '未发送 Ctrl+R'}）")
-        try:
-            comtypes.CoUninitialize()
-        except Exception:
-            pass
-    return sent
 
 
 async def refresh() -> bool:
-    """请求一次窗口刷新；同一时刻最多一个窗口操作。"""
-    global _worker
-    with _worker_lock:
-        if _worker is not None and _worker.is_alive():
-            log.warning("[refresh] 上一次窗口操作仍在进行，跳过本次刷新")
-            return False
-        outcome: dict = {}
+    """按下与抬起消息均投递成功时返回 True，不等待网页加载。"""
+    windows: list[int] = []
+    prefixes = (ReservationSite.host, f"https://{ReservationSite.host}")
 
-        def work() -> None:
-            try:
-                outcome["sent"] = _refresh()
-            except Exception:
-                log.exception("[refresh] 窗口操作异常")
-                outcome["sent"] = False
-
-        _worker = threading.Thread(target=work, name="window-refresh", daemon=True)
-        worker = _worker
-        started = time.monotonic()
-        worker.start()
+    def collect(hwnd, _):
+        if win32gui.GetWindowText(hwnd).startswith(prefixes):
+            windows.append(hwnd)
+        return True
 
     try:
-        # 超时后不取消线程：继续保留它的存活状态，直到它自行退出。
-        while worker.is_alive() and time.monotonic() - started < WINDOW_REFRESH_BUDGET_SEC:
-            await asyncio.sleep(0.05)
-    finally:
-        with _worker_lock:
-            if _worker is worker and not worker.is_alive():
-                _worker = None
+        win32gui.EnumWindows(collect, None)
+        if len(windows) != 1:
+            log.warning("[refresh] 需要唯一预约窗口，找到 %d 个", len(windows))
+            return False
 
-    if worker.is_alive():
-        log.warning("[refresh] 窗口操作超过 %.0fs 未返回", WINDOW_REFRESH_BUDGET_SEC)
+        # 企业微信在这层容器处理 F5，直接投递给 Chromium 渲染窗口无效。
+        webview = win32gui.FindWindowEx(windows[0], 0, "OpenAPIWebViewWindow", None)
+        if not webview:
+            log.warning("[refresh] 未找到预约窗口的 OpenAPIWebViewWindow")
+            return False
+
+        # F5 扫描码为 0x3F，重复次数为 1，抬键时置位第 30、31 位。
+        win32gui.PostMessage(webview, win32con.WM_KEYDOWN, win32con.VK_F5, 0x003F0001)
+        win32gui.PostMessage(webview, win32con.WM_KEYUP, win32con.VK_F5, 0xC03F0001)
+    except win32gui.error as exc:
+        log.warning("[refresh] 后台 F5 投递失败：%s", exc)
         return False
-    sent = bool(outcome.get("sent"))
-    log.info("[refresh] 窗口操作完成 sent=%s (%.0fms)", sent, (time.monotonic() - started) * 1000)
-    return sent
+
+    log.info("[refresh] 已投递后台 F5")
+    return True
