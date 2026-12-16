@@ -385,11 +385,10 @@ def create_app(config, store, auth, device, vid, api, scheduler: Scheduler, logs
                     raise ValueError(f"{venue.label} 没有场地 {court!r}")
                 token = data.token.strip() if data.token else ""
                 credential = await auth.verify_manual(token, verify=api.verify_user) if token else None
+                if changes or credential or data.impersonate is not None:
+                    config.update(key, changes, manual=credential, impersonate=data.impersonate)
                 if data.impersonate is not None:
-                    config.save_impersonate(data.impersonate)
                     api.http.configure(data.impersonate)
-                if changes or credential:
-                    config.update(key, changes, manual=credential)
                 if credential:
                     auth.update(credential)
             except (AuthError, OSError, TypeError, ValueError) as exc:

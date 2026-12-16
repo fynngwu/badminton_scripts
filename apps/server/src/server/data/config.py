@@ -119,7 +119,10 @@ def parse(data: dict):
     if raw_venues and not venues:
         raise ValueError("config.toml 中没有可用的场馆")
     plans = {str(key): int(at) for key, at in (data.get("auto_cancel") or {}).items()}
-    return user, venues, autos, watches, offsets, plans, host, port
+    impersonate = str((data.get("http") or {}).get("impersonate") or DEFAULT_IMPERSONATE)
+    if impersonate not in IMPERSONATE_OPTIONS:
+        raise ValueError(f"[http] impersonate 无效：{impersonate}")
+    return user, venues, autos, watches, offsets, plans, host, port, impersonate
 
 
 class Config:
@@ -138,11 +141,7 @@ class Config:
 
     def _apply(self, data: dict, parsed) -> None:
         (self.user, venues, self.autos, self.watches, self.offsets,
-         self.auto_cancel, host, port) = parsed
-        impersonate = str((data.get("http") or {}).get("impersonate") or DEFAULT_IMPERSONATE)
-        if impersonate not in IMPERSONATE_OPTIONS:
-            raise ValueError(f"[http] impersonate 无效：{impersonate}")
-        self.impersonate = impersonate
+         self.auto_cancel, host, port, self.impersonate) = parsed
         self.device_url = f"ws://{host}:{port}/device" if host else ""
         self._raw = data
         for key, venue in venues.items():
@@ -193,8 +192,11 @@ class Config:
                 temp.unlink(missing_ok=True)
         self._apply({**data, "order": order}, parsed)
 
-    def update(self, venue: str, changes: dict, *, manual: Credential | None = None) -> None:
+    def update(self, venue: str, changes: dict, *, manual: Credential | None = None,
+               impersonate: str | None = None) -> None:
         data = deepcopy(self._raw)
+        if impersonate is not None:
+            data.setdefault("http", {})["impersonate"] = impersonate
         if changes:
             raw = data["venues"][venue]
             for key, value in changes.items():
@@ -213,11 +215,6 @@ class Config:
 
     def save_auto_cancel(self, plans: dict[str, int]) -> None:
         self.save({**self._raw, "auto_cancel": plans})
-
-    def save_impersonate(self, impersonate: str) -> None:
-        if impersonate not in IMPERSONATE_OPTIONS:
-            raise ValueError(f"[http] impersonate 无效：{impersonate}")
-        self.save({**self._raw, "http": {**self._raw.get("http", {}), "impersonate": impersonate}})
 
     def auto(self, key: str) -> AutoConfig:
         return self.autos[key]

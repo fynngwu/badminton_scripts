@@ -9,7 +9,8 @@ function readCategories(): LogCategory[] {
   try {
     const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null')
     if (Array.isArray(stored)) {
-      return LOG_CATEGORIES.filter((category) => stored.includes(category))
+      const selected = LOG_CATEGORIES.filter((category) => stored.includes(category))
+      return selected.length ? selected : [...LOG_CATEGORIES]
     }
   } catch {
     // 忽略损坏的本地记录
@@ -31,7 +32,14 @@ export function useLogView() {
   }))
   const update = (patch: Partial<LogView>) => setView((current) => {
     const next = { ...current, ...patch }
-    if (patch.categories) localStorage.setItem(STORAGE_KEY, JSON.stringify(next.categories))
+    if (next.categories.length === 0) next.categories = [...LOG_CATEGORIES]
+    if (patch.categories) {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(next.categories))
+      } catch {
+        // 忽略本地存储写入失败
+      }
+    }
     return next
   })
   return [view, update] as const
