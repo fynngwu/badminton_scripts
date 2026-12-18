@@ -35,7 +35,7 @@ function Ensure-VCRuntime($python) {
         try { $proc = Start-Process $exe -Verb RunAs -Wait -PassThru -ArgumentList '/install /quiet /norestart' }
         catch { throw '需要管理员权限安装 Visual C++ 运行库，已取消或提权失败' }
         if ($proc.ExitCode -eq 3010) {
-            Write-Host 'Visual C++ 运行库已安装，但系统需要重启才能完全生效。请重启 Windows 后重新运行启动脚本。'
+            throw 'Visual C++ 运行库已安装成功，请重启 Windows 后重新启动程序。'
         } elseif ($proc.ExitCode -ne 0) {
             throw "Visual C++ 运行库安装失败，退出码 $($proc.ExitCode)"
         }
