@@ -53,20 +53,20 @@ export function Layout({ page, onNavigate, config, connected, current, onVenueCh
 
   return (
     <div className="flex min-h-dvh bg-background text-foreground">
-      <aside className={`sticky top-0 hidden h-dvh shrink-0 flex-col border-r border-separator lg:flex ${collapsed ? 'w-16' : 'w-56'}`}>
-        <Sidebar page={page} collapsed={collapsed} config={config} connected={connected} onNavigate={navigate} />
+      <aside className={`sticky top-0 hidden h-dvh shrink-0 flex-col bg-surface lg:flex ${collapsed ? 'w-16' : 'w-48'}`}>
+        <Sidebar page={page} collapsed={collapsed} config={config} onNavigate={navigate} />
       </aside>
 
       <Drawer.Backdrop isOpen={drawer && !isDesktop} onOpenChange={setDrawer}>
         <Drawer.Content placement="left">
           <Drawer.Dialog aria-label="导航菜单" className="w-64 p-0">
-            <Sidebar page={page} collapsed={false} config={config} connected={connected} onNavigate={navigate} />
+            <Sidebar page={page} collapsed={false} config={config} onNavigate={navigate} />
           </Drawer.Dialog>
         </Drawer.Content>
       </Drawer.Backdrop>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-40 flex h-14 shrink-0 items-center gap-2 border-b border-separator bg-background/80 px-3 backdrop-blur-md sm:px-6">
+        <header className="sticky top-0 z-40 flex min-h-16 shrink-0 flex-wrap items-center gap-2 bg-background/95 py-2 px-3 backdrop-blur-md sm:px-6">
           <Button isIconOnly aria-label="打开菜单" variant="ghost" className="lg:hidden" onPress={() => setDrawer(true)}>
             <MenuIcon />
           </Button>
@@ -77,7 +77,7 @@ export function Layout({ page, onNavigate, config, connected, current, onVenueCh
             </Button>
             <Tooltip.Content>{collapsed ? '展开侧边栏' : '收起侧边栏'}</Tooltip.Content>
           </Tooltip>
-          <h1 className="truncate text-base font-semibold sm:text-lg">{title}</h1>
+          <h1 className="truncate text-lg font-semibold tracking-tight sm:text-[22px]">{title}</h1>
           {page === 'reservation' && config?.ready && (
             <VenueSelect config={config} current={current} onChange={onVenueChange} />
           )}
@@ -86,7 +86,7 @@ export function Layout({ page, onNavigate, config, connected, current, onVenueCh
             <ThemeSwitch theme={theme} onToggle={() => setTheme(theme === 'dark' ? 'light' : 'dark')} />
           </div>
         </header>
-        <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-3 px-3 pb-3 pt-3 sm:px-6 sm:pt-4">
+        <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-4 px-3 pt-2 pb-6 sm:gap-5 sm:px-6">
           {children}
         </main>
       </div>
@@ -102,16 +102,13 @@ function VenueSelect({ config, current, onChange }: {
   onChange: (venue: string) => void
 }) {
   return (
-    <div className="flex shrink-0 gap-1 rounded-lg bg-field p-1"
+    <div className="segment order-last sm:order-none"
       aria-label="切换场馆" role="group">
       {config.venue_order.map((key) => (
         <button key={key} type="button" aria-pressed={current === key}
           onClick={() => onChange(key)}
-          className={`whitespace-nowrap rounded-md px-3 py-1.5 text-sm ${
-            current === key ? 'bg-default font-medium text-foreground'
-              : 'text-muted hover:text-foreground'
-          }`}>
-          {config.venues[key].icon}{' '}{key === 'badminton' ? '羽毛球' : '网球'}
+        >
+          {key === 'badminton' ? '羽毛球' : '网球'}
         </button>
       ))}
     </div>
@@ -131,22 +128,19 @@ function ThemeSwitch({ theme, onToggle }: { theme: 'light' | 'dark'; onToggle: (
   )
 }
 
-function Sidebar({ page, collapsed, config, connected, onNavigate }: {
+function Sidebar({ page, collapsed, config, onNavigate }: {
   page: Page
   collapsed: boolean
   config: Config | null
-  connected: boolean
   onNavigate: (page: Page) => void
 }) {
   return (
     <>
       <div className={`flex items-center gap-2 ${collapsed ? 'justify-center px-2 py-4' : 'px-4 py-4'}`}>
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-accent-soft text-xs font-bold text-accent-soft-foreground">
-          场
-        </span>
+        <img src="/favicon.svg" width={32} height={32} alt="" />
         {!collapsed && (
           <div className="min-w-0">
-            <div className="truncate text-sm font-semibold">场馆预约助手</div>
+            <div className="truncate text-[15px] font-semibold">场馆预约助手</div>
             <div className="truncate text-xs text-muted">
               {config?.ready ? `${config.venue_order.length} 个场馆` : '等待初始化'}
             </div>
@@ -154,10 +148,7 @@ function Sidebar({ page, collapsed, config, connected, onNavigate }: {
         )}
       </div>
 
-      <nav aria-label="导航" className="flex flex-1 flex-col gap-0.5 px-2">
-        <div className={`px-2.5 pb-1 pt-2 text-[11px] font-medium text-muted ${collapsed ? 'text-center' : ''}`}>
-          {collapsed ? '··' : '功能'}
-        </div>
+      <nav aria-label="导航" className="flex flex-1 flex-col gap-1.5 px-3">
         {PAGES.map((item) => {
           const Icon = item.icon
           const active = page === item.id
@@ -169,9 +160,8 @@ function Sidebar({ page, collapsed, config, connected, onNavigate }: {
                 aria-current={active ? 'page' : undefined}
                 aria-label={item.label}
                 onPress={() => onNavigate(item.id)}
-                className={`h-9 justify-start gap-2.5 px-2.5 text-sm font-normal ${
-                  active ? 'bg-default text-foreground' : 'text-muted hover:text-foreground'
-                } ${collapsed ? 'justify-center px-0' : ''}`}
+                className={`h-10 gap-3 text-sm ${active ? '' : 'text-muted hover:text-foreground'}
+                  ${collapsed ? 'justify-center px-0' : 'justify-start px-3'}`}
               >
                 <Icon className="size-4 shrink-0" />
                 {!collapsed && <span className="truncate">{item.label}</span>}
@@ -181,12 +171,6 @@ function Sidebar({ page, collapsed, config, connected, onNavigate }: {
           )
         })}
       </nav>
-
-      <div className={`flex flex-col gap-1 border-t border-separator text-xs text-muted ${collapsed ? 'items-center px-2 py-3' : 'px-4 py-3'}`}>
-        <Dot tone={connected ? 'success' : 'warning'}>
-          {connected ? '实时连接正常' : '实时连接中断'}
-        </Dot>
-      </div>
     </>
   )
 }

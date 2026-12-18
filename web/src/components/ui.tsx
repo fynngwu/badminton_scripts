@@ -18,12 +18,12 @@ export function Panel({ title, desc, actions, children, className = '', contentC
   contentClassName?: string
 }) {
   return (
-    <Card className={className}>
+    <Card className={`gap-4 sm:p-5 ${className}`}>
       {(title || actions) && (
         <Card.Header className="flex flex-row flex-wrap items-center gap-x-3 gap-y-2">
           <div className="min-w-0">
-            {title && <Card.Title>{title}</Card.Title>}
-            {desc && <Card.Description>{desc}</Card.Description>}
+            {title && <Card.Title className="text-base font-semibold">{title}</Card.Title>}
+            {desc && <Card.Description className="mt-1 text-xs leading-5">{desc}</Card.Description>}
           </div>
           {actions && <div className="ml-auto flex flex-wrap items-center gap-2">{actions}</div>}
         </Card.Header>
@@ -45,7 +45,7 @@ export function Stat({ label, value, tone, hint }: {
     : tone === 'danger' ? 'text-danger' : ''
   return (
     <div className="flex min-w-0 flex-col gap-0.5">
-      <span className={`truncate text-lg font-semibold tabular-nums ${color}`}>{value}</span>
+      <span className={`truncate text-xl font-semibold tabular-nums ${color}`}>{value}</span>
       <span className="truncate text-xs text-muted">{label}</span>
       {hint && <span className="truncate text-[11px] text-muted">{hint}</span>}
     </div>
@@ -83,7 +83,7 @@ export function Chip({ tone = 'default', children, className = '' }: {
   )
 }
 
-/** 运行 / 停止按钮：运行中用 danger 语气，停止用 secondary。 */
+/** 运行 / 停止按钮：停止操作使用中性描边。 */
 export function ToggleButton({ running, label, busy, onPress, isDisabled, stopping }: {
   running: boolean
   label: string
@@ -95,7 +95,7 @@ export function ToggleButton({ running, label, busy, onPress, isDisabled, stoppi
 }) {
   return (
     <BusyButton size="sm" busy={busy} isDisabled={isDisabled || stopping}
-      variant={running ? 'danger' : 'secondary'} onPress={onPress}>
+      variant={running ? 'outline' : 'secondary'} onPress={onPress}>
       {stopping ? `${label}停止中` : running ? `停止${label}` : `启动${label}`}
     </BusyButton>
   )

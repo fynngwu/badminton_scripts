@@ -84,10 +84,10 @@ export function Orders({ app, notify, onOpenSettings }: {
                 <Table.Body>
                   {orders.orders.map((order, index) => (
                     <Table.Row key={order.id || `local-${index}`} id={order.id || `local-${index}`}>
-                      <Table.Cell className="whitespace-nowrap font-mono text-xs">{order.date}</Table.Cell>
+                      <Table.Cell className="whitespace-nowrap font-medium tabular-nums">{order.date}</Table.Cell>
                       <Table.Cell>{order.gym || venueName(order.gym_id)}</Table.Cell>
-                      <Table.Cell>{order.court}</Table.Cell>
-                      <Table.Cell className="whitespace-nowrap font-mono text-xs">{order.start}-{order.end}</Table.Cell>
+                      <Table.Cell className="font-semibold">{order.court}</Table.Cell>
+                      <Table.Cell className="whitespace-nowrap font-medium tabular-nums">{order.start}-{order.end}</Table.Cell>
                       <Table.Cell>
                         <AutoCancelCell task={autoCancelTask(order)} disabled={busy !== null || !order.id}
                           busy={busy === `auto:${order.id}`}
@@ -125,7 +125,7 @@ function AutoCancelCell({ task, busy, disabled, onChange }: {
     })
     : ''
   return (
-    <div className="flex flex-col gap-1">
+    <div className="flex flex-col gap-1.5">
       <Switch isSelected={!!task} isDisabled={disabled} onChange={onChange}
         aria-label="开场前 15 分钟自动退订">
         <Switch.Content>

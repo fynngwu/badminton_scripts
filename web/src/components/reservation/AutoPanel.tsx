@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { DatePicker } from './DatePicker'
 import { Label, ListBox, Select, Switch } from '@heroui/react'
 import type { AutoConfig, AutoPlan, AutoState } from '../../api'
 import type { VenueView } from '../../state'
@@ -10,8 +11,6 @@ const AUTO_PHASE: Record<string, string> = {
   init: '初始化', critical: '临界阶段', probed: '已探测', preparing: '准备下单', ordering: '下单中',
   waiting: '等待下单', done: '已结束', stopped: '已停止', idle: '未运行',
 }
-
-const OFFSETS = [0, 1, 2]
 
 /**
  * 自动预约：未启动时编辑下一次启动的配置，运行期间只展示冻结的 AutoPlan。
@@ -74,30 +73,7 @@ function AutoConfigEditor({ venue, auto, busy, stopping, onLaunch }: {
     <>
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-xs font-medium text-muted">目标预约日期</span>
-        <div className="flex gap-1.5">
-          {OFFSETS.map((offset) => (
-            <BusyButton key={offset} size="sm"
-              variant={autoOffset === offset ? 'primary' : 'secondary'}
-              onPress={() => setAutoOffset(offset)}>
-              {['今天', '明天', '后天'][offset]}
-            </BusyButton>
-          ))}
-        </div>
-        <span className="font-mono text-xs text-muted">{dateOfOffset(autoOffset)}</span>
-      </div>
-
-      <div className="flex flex-wrap items-end gap-2">
-        <TimeSelect label="开始" value={plan.slot_start} options={startOptions(gym.rules)}
-          onChange={(value) => edit('slot_start', value)} />
-        <TimeSelect label="结束" value={plan.slot_end} options={endOptions(gym.rules, plan.slot_start)}
-          onChange={(value) => edit('slot_end', value)} />
-        <div className="flex flex-col gap-1">
-          <span className="text-xs font-medium text-muted">触发时刻</span>
-          <input aria-label="触发时刻"
-            className="h-9 w-28 rounded-field border border-separator bg-field px-2 font-mono text-sm"
-            value={plan.save_order_at}
-            onChange={(event) => edit('save_order_at', event.target.value)} />
-        </div>
+        <DatePicker offset={autoOffset} targetDate={dateOfOffset(autoOffset)} onChange={setAutoOffset} />
         <Switch isSelected={plan.daily_restart}
           onChange={(value) => edit('daily_restart', value)}>
           <Switch.Content>
@@ -107,12 +83,30 @@ function AutoConfigEditor({ venue, auto, busy, stopping, onLaunch }: {
         </Switch>
       </div>
 
+      <div className="flex flex-wrap items-end gap-3">
+        <TimeSelect label="开始" value={plan.slot_start} options={startOptions(gym.rules)}
+          onChange={(value) => edit('slot_start', value)} />
+        <TimeSelect label="结束" value={plan.slot_end} options={endOptions(gym.rules, plan.slot_start)}
+          onChange={(value) => edit('slot_end', value)} />
+        <div className="flex flex-col gap-1">
+          <span className="text-xs font-medium text-muted">触发时刻</span>
+          <input aria-label="触发时刻"
+            className="native-field w-28 tabular-nums"
+            value={plan.save_order_at}
+            onChange={(event) => edit('save_order_at', event.target.value)} />
+        </div>
+        <BusyButton variant="primary" busy={busy} isDisabled={stopping}
+          onPress={() => onLaunch(plan, autoOffset)}>
+          {stopping ? '停止中' : '启动全自动'}
+        </BusyButton>
+      </div>
+
       <div className="flex flex-col gap-1.5">
         <Label>目标场地</Label>
         <div className="flex flex-wrap gap-1.5">
           {Object.keys(gym.courts).sort(courtSort).map((no) => (
             <BusyButton key={no} size="sm"
-              variant={plan.court_no === no ? 'primary' : 'secondary'}
+              variant="outline" aria-pressed={plan.court_no === no}
               onPress={() => edit('court_no', no)}>
               {gym.courts[no]}
             </BusyButton>
@@ -120,14 +114,8 @@ function AutoConfigEditor({ venue, auto, busy, stopping, onLaunch }: {
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2">
-        <BusyButton size="sm" variant="primary" busy={busy} isDisabled={stopping}
-          onPress={() => onLaunch(plan, autoOffset)}>
-          {stopping ? '停止中' : '启动全自动'}
-        </BusyButton>
-        {!plan.court_no && <Dot tone="warning">请先选择目标场地</Dot>}
-        {auto.plan && !auto.running && <Dot tone="default">上次计划见下方结果</Dot>}
-      </div>
+      {!plan.court_no && <Dot tone="warning">请先选择目标场地</Dot>}
+      {auto.plan && !auto.running && <Dot tone="default">上次计划见下方结果</Dot>}
     </>
   )
 }
@@ -140,9 +128,9 @@ function RunningPlan({ plan, busy, stopping, onStop }: {
   onStop: () => void
 }) {
   return (
-    <div className="flex flex-col gap-3 rounded-lg border border-accent/40 bg-accent-soft p-3">
+    <div className="flex flex-col gap-3 rounded-xl bg-surface-secondary p-4">
       <div className="flex flex-wrap items-center gap-2">
-        <Chip tone="warning">本次计划已锁定</Chip>
+        <Chip>本次计划已锁定</Chip>
         <Dot tone="default">如需修改配置，先停止再重新启动</Dot>
       </div>
       <div className="flex flex-col gap-0.5">
@@ -159,7 +147,7 @@ function RunningPlan({ plan, busy, stopping, onStop }: {
         <span>下单触发 <b className="font-mono font-semibold text-foreground">{plan.trigger_at}</b></span>
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <BusyButton size="sm" variant="danger" busy={busy} isDisabled={stopping} onPress={onStop}>
+        <BusyButton size="sm" variant="outline" busy={busy} isDisabled={stopping} onPress={onStop}>
           {stopping ? '停止中' : '停止全自动'}
         </BusyButton>
       </div>
@@ -177,10 +165,10 @@ function AutoStatus({ auto, stopping }: { auto: AutoState; stopping: boolean }) 
   const critical = auto.running && auto.phase !== 'init'
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <Chip tone={stopping ? 'warning' : !auto.running ? 'default' : critical ? 'warning' : 'success'}>
+      <Chip tone={stopping ? 'warning' : !auto.running ? 'default' : critical ? 'accent' : 'success'}>
         {stopping ? '停止中' : auto.running ? (AUTO_PHASE[auto.phase] || auto.phase) : '未运行'}
       </Chip>
-      <Dot tone={!auto.running ? 'default' : critical ? 'warning' : 'success'}>
+      <Dot tone={!auto.running ? 'default' : critical ? 'accent' : 'success'}>
         {auto.msg || '等待启动'}
       </Dot>
     </div>
@@ -191,7 +179,7 @@ function AutoStatus({ auto, stopping }: { auto: AutoState; stopping: boolean }) 
 function AutoResults({ auto }: { auto: AutoState }) {
   if (auto.applied.length === 0) return null
   return (
-    <div className="flex flex-col gap-1 rounded-lg border border-separator p-2 text-xs">
+    <div className="flex flex-col gap-1 rounded-lg bg-surface-secondary p-3 text-xs">
       {auto.applied.map((entry, index) => (
         <span key={`${entry.court}-${index}`} className="flex flex-wrap gap-x-2 text-muted">
           <span className="font-medium text-foreground">{entry.name}</span>

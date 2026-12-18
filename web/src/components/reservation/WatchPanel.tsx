@@ -9,7 +9,7 @@ const IN_PROGRESS = /正在(自动)?预约/
 
 const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日']
 
-type Tone = 'success' | 'warning' | 'accent' | 'default'
+type Tone = 'success' | 'accent' | 'default'
 
 /** 当前阶段的一句话说明：本轮进度优先，其次看预约结果与任务是否注册。 */
 function leakStatus(leak: LeakState, found: LeakRecord | undefined): { text: string; tone: Tone } {
@@ -18,7 +18,7 @@ function leakStatus(leak: LeakState, found: LeakRecord | undefined): { text: str
       ? { text: `正在查询 ${leak.done}/${leak.total}`, tone: 'accent' }
       : { text: '正在核对订单', tone: 'accent' }
   }
-  if (IN_PROGRESS.test(leak.msg)) return { text: '正在预约', tone: 'warning' }
+  if (IN_PROGRESS.test(leak.msg)) return { text: '正在预约', tone: 'accent' }
   if (!leak.running) return { text: '未启动', tone: 'default' }
   if (found?.result === 'ok') return { text: '预约成功', tone: 'success' }
   return { text: '等待下一轮', tone: 'default' }
@@ -69,7 +69,7 @@ export function WatchPanel({ venue, notify }: {
         ? '本轮按启动时冻结的规则查询；修改规则请先停止检漏'
         : '按所选星期与场地周期查询，发现可约时段立即下单'}
       actions={leak.running && (
-        <BusyButton size="sm" variant="danger" busy={busy === 'leak'} isDisabled={stopping}
+        <BusyButton size="sm" variant="outline" busy={busy === 'leak'} isDisabled={stopping}
           onPress={() => void stop()}>
           {stopping ? '停止中' : '停止检漏'}
         </BusyButton>
@@ -109,7 +109,7 @@ function WatchEditor({ venue, busy, stopping, onLaunch }: {
       <Field label="目标星期">
         {WEEKDAYS.map((name, day) => (
           <BusyButton key={day} size="sm"
-            variant={watch.weekdays.includes(day) ? 'primary' : 'secondary'}
+            variant="outline" aria-pressed={watch.weekdays.includes(day)}
             onPress={() => toggle('weekdays', day)}>
             周{name}
           </BusyButton>
@@ -125,13 +125,13 @@ function WatchEditor({ venue, busy, stopping, onLaunch }: {
       }>
         {courts.map((no) => (
           <BusyButton key={no} size="sm"
-            variant={watch.courts.includes(no) ? 'primary' : 'secondary'}
+            variant="outline" aria-pressed={watch.courts.includes(no)}
             onPress={() => toggle('courts', no)}>
             {gym.courts[no]}
           </BusyButton>
         ))}
       </Field>
-      <div className="flex flex-wrap items-end gap-2">
+      <div className="flex flex-wrap items-end gap-3">
         <TimeSelect label="最早开始" value={watch.start} onChange={(v) => edit('start', v)}
           options={startOptions(gym.rules)} />
         <TimeSelect label="最晚开始" value={watch.end} onChange={(v) => edit('end', v)}
@@ -141,7 +141,7 @@ function WatchEditor({ venue, busy, stopping, onLaunch }: {
           onChange={(v) => edit('duration', v)} />
         <NumberField label="每轮间隔（秒）" value={watch.interval} min={10} step={1}
           onChange={(v) => edit('interval', v)} />
-        <BusyButton size="sm" variant="primary" busy={busy} isDisabled={stopping}
+        <BusyButton variant="primary" busy={busy} isDisabled={stopping}
           onPress={() => onLaunch(watch)}>
           {stopping ? '停止中' : '启动检漏'}
         </BusyButton>
@@ -161,7 +161,7 @@ function RunningWatch({ venue, leak }: { venue: VenueView; leak: LeakState }) {
       <div className="flex flex-wrap items-center gap-2">
         <Chip tone={status.tone}>{status.text}</Chip>
         <Dot tone={leak.failed ? 'warning' : 'default'}>{leak.msg || '等待检查'}</Dot>
-        <Chip tone="warning">本次规则已冻结</Chip>
+        <Chip>本次规则已冻结</Chip>
       </div>
       <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted">
         <span>星期 {config.weekdays.map((day) => `周${WEEKDAYS[day]}`).join('')}</span>
@@ -172,7 +172,7 @@ function RunningWatch({ venue, leak }: { venue: VenueView; leak: LeakState }) {
           <span>下一轮 <b className="font-semibold text-foreground tabular-nums">{leak.next_in}s</b></span>
         )}
       </div>
-      <div className="flex flex-wrap gap-1.5">
+      <div className="flex flex-wrap gap-2">
         {leak.dates.map((date) => (
           <Chip key={date} tone={date === leak.date ? 'accent' : 'default'}>{date}</Chip>
         ))}
@@ -194,7 +194,7 @@ function RunningWatch({ venue, leak }: { venue: VenueView; leak: LeakState }) {
 function LeakFound({ found }: { found?: LeakRecord }) {
   if (!found) return null
   return (
-    <div className="flex flex-wrap gap-x-3 gap-y-1 rounded-lg border border-separator p-2 text-xs">
+    <div className="flex flex-wrap gap-x-3 gap-y-1 rounded-lg bg-surface-secondary p-3 text-xs">
       <span className="font-medium">{found.name}</span>
       <span className="font-mono">{found.date} {found.start}-{found.end}</span>
       <span className="text-muted">发现 {found.found_at || '-'}</span>
@@ -218,7 +218,7 @@ function Field({ label, extra, children }: {
         <span className="text-xs font-medium text-muted">{label}</span>
         {extra && <span className="ml-auto">{extra}</span>}
       </div>
-      <div className="flex flex-wrap gap-1.5">{children}</div>
+      <div className="flex flex-wrap gap-2">{children}</div>
     </div>
   )
 }
@@ -235,7 +235,7 @@ function NumberField({ label, value, min, step, max, onChange }: {
     <label className="flex flex-col gap-1 text-xs text-muted">
       {label}
       <input type="number" min={min} max={max} step={step} value={value}
-        className="h-8 w-24 rounded-field border border-separator bg-field px-2 font-mono text-sm text-foreground"
+        className="native-field w-28 tabular-nums"
         onChange={(event) => onChange(Number(event.target.value))} />
     </label>
   )

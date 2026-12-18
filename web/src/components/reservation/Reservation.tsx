@@ -2,7 +2,7 @@ import { api } from '../../api'
 import { Alert, Button } from '@heroui/react'
 import type { App } from '../../state'
 import type { VenueView } from '../../state'
-import { Chip, Dot, Panel, SetupGuide, ToggleButton, useAction } from '../ui'
+import { Dot, Panel, SetupGuide, ToggleButton, useAction } from '../ui'
 import { Availability, Occupancy, reserveKey } from './Availability'
 import { AutoPanel } from './AutoPanel'
 import { DatePicker } from './DatePicker'
@@ -39,7 +39,7 @@ export function Reservation({ app, venue, notify, onOpenSettings }: {
         <div className="flex flex-wrap items-center gap-3">
           <DatePicker offset={offset} targetDate={date} onChange={venue.changeDate} />
           <div className="ml-auto flex flex-wrap items-center gap-2">
-            <Button size="sm" variant="secondary"
+            <Button size="sm" variant="ghost"
               onPress={() => venue.changeDate((offset + 1) % 3)}>
               下一日期
             </Button>
@@ -48,52 +48,53 @@ export function Reservation({ app, venue, notify, onOpenSettings }: {
           </div>
         </div>
         {venue.background && <Dot tone="warning">{venue.background}</Dot>}
+
+        <details className="text-xs text-muted">
+          <summary className="cursor-pointer py-1 hover:text-foreground">
+            场地状态　{results.length} / {Object.keys(gym.courts).length} 块已查询
+            <span className={refresh.running ? 'ml-3 text-success' : 'ml-3'}>
+              {refresh.running ? '正在刷新场地' : '未刷新'}
+            </span>
+          </summary>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {Object.entries(gym.courts).sort(([a], [b]) => a.localeCompare(b, 'zh-Hans-CN', { numeric: true }))
+              .map(([no, name]) => {
+                const result = results.find((item) => item.court === no)
+                const free = result ? result.avail ? Object.values(result.avail).filter((status) => status === '1').length : 0 : 0
+                return (
+                  <span key={no} className="flex items-center gap-1.5 rounded-lg bg-surface-secondary px-2.5 py-1.5">
+                    <span className="font-medium text-foreground">{name}</span>
+                    {result
+                      ? <span className={free ? 'text-success' : 'text-muted'}>{free ? `${free} 格空闲` : '无空闲'}</span>
+                      : <span className="text-muted">未查询</span>}
+                    {result && <span className="tabular-nums">{result.ts}</span>}
+                  </span>
+                )
+              })}
+          </div>
+        </details>
+
+        {order.busy && (
+          <Alert status="warning">
+            <Alert.Indicator />
+            <Alert.Content>
+              <Alert.Title>下单进行中</Alert.Title>
+              <Alert.Description>
+                {config.venues[order.venue || '']?.name || order.venue}
+                {' '}{order.date} {order.name} {order.start}-{order.end}（{order.scope}/{order.phase}）
+                {manualTask && (
+                  <Button size="sm" variant="secondary" onPress={() => void run('stop-reserve', async () => {
+                    const result = await api.stopReserve(manualTask)
+                    return result.ok ? '已请求停止预约' : { kind: 'warn' as const, msg: '该任务已结束' }
+                  })}>停止预约</Button>
+                )}
+              </Alert.Description>
+            </Alert.Content>
+          </Alert>
+        )}
+
+        <Availability venue={gym} date={date} results={results} busy={busy} onReserve={reserve} />
       </Panel>
-
-      {order.busy && (
-        <Alert status="warning">
-          <Alert.Indicator />
-          <Alert.Content>
-            <Alert.Title>下单进行中</Alert.Title>
-            <Alert.Description>
-              {config.venues[order.venue || '']?.name || order.venue}
-              {' '}{order.date} {order.name} {order.start}-{order.end}（{order.scope}/{order.phase}）
-              {manualTask && (
-                <Button size="sm" variant="secondary" onPress={() => void run('stop-reserve', async () => {
-                  const result = await api.stopReserve(manualTask)
-                  return result.ok ? '已请求停止预约' : { kind: 'warn' as const, msg: '该任务已结束' }
-                })}>停止预约</Button>
-              )}
-            </Alert.Description>
-          </Alert.Content>
-        </Alert>
-      )}
-
-      <Panel title="场地状态" contentClassName="flex flex-col gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <Chip tone={refresh.running ? 'success' : 'default'}>{refresh.running ? '刷新中' : '未刷新'}</Chip>
-          <Chip>{results.length} / {Object.keys(gym.courts).length} 块已查询</Chip>
-          <Dot tone="default">{refresh.running ? '正在刷新场地' : '刷新会逐场地查询并更新占用数据'}</Dot>
-        </div>
-        <div className="flex flex-wrap gap-1.5">
-          {Object.entries(gym.courts).sort(([a], [b]) => a.localeCompare(b, 'zh-Hans-CN', { numeric: true }))
-            .map(([no, name]) => {
-              const result = results.find((item) => item.court === no)
-              const free = result ? result.avail ? Object.values(result.avail).filter((status) => status === '1').length : 0 : 0
-              return (
-                <span key={no} className="flex items-center gap-1.5 rounded-md border border-separator px-2 py-1 text-xs">
-                  <span className="font-medium">{name}</span>
-                  {result
-                    ? <span className={free ? 'text-success' : 'text-muted'}>{free ? `${free} 格空闲` : '无空闲'}</span>
-                    : <span className="text-muted">未查询</span>}
-                  {result && <span className="text-[10px] text-muted">{result.ts}</span>}
-                </span>
-              )
-            })}
-        </div>
-      </Panel>
-
-      <Availability venue={gym} date={date} results={results} busy={busy} onReserve={reserve} />
       <Occupancy venue={gym} results={results} />
     </>
   )

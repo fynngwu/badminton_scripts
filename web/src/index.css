@@ -3,105 +3,123 @@
 
 @custom-variant dark (&:is(.dark *));
 
-/* 低亮度中性灰主题：深色为默认，卡片与背景只差一档明度，靠细边框分层。
-   主题只由 html 上的 .dark/.light 类与 data-theme 决定：旧的本地偏好或系统深色
-   偏好都进不了这些选择器，明暗切换完全跟随内联脚本与 applyTheme()。 */
-:root,
-.light,
-[data-theme="light"] {
-  --background: oklch(0.975 0.002 286);
-  --surface: oklch(1 0 0);
-  --surface-secondary: oklch(0.968 0.002 286);
-  --surface-tertiary: oklch(0.955 0.003 286);
-  --foreground: oklch(0.24 0.008 286);
-  --muted: oklch(0.54 0.012 286);
-  --default: oklch(0.935 0.003 286);
-  --default-foreground: oklch(0.24 0.008 286);
-  --border: oklch(0.9 0.004 286);
-  --separator: oklch(0.915 0.003 286);
+:root {
+  color-scheme: light;
+  --background: #faf8f5;
+  --surface: #fff;
+  --surface-secondary: #f5f2ee;
+  --surface-tertiary: #eee9e4;
+  --foreground: #2e2926;
+  --muted: #736963;
+  --border: #ddd5cd;
+  --separator: #eae4de;
+  --coral: #ed7059;
+  --accent: #c64530;
+  --accent-foreground: #fff;
+  --accent-soft: #fff0e9;
+  --success: #197457;
+  --success-soft: #e7f6ef;
+  --warning: #955a0b;
+  --danger: #b42859;
+  --surface-shadow: 0 2px 8px #42251108, 0 0 0 1px var(--separator);
+}
+
+html.dark {
+  color-scheme: dark;
+  --background: #1c1918;
+  --surface: #272321;
+  --surface-secondary: #342e2b;
+  --surface-tertiary: #403934;
+  --foreground: #faf2eb;
+  --muted: #bfb3ab;
+  --border: #534942;
+  --separator: #403934;
+  --coral: #ff927b;
+  --accent: var(--coral);
+  --accent-foreground: #321c17;
+  --accent-soft: #482e27;
+  --success: #79d8b0;
+  --success-soft: #213e34;
+  --warning: #f4be68;
+  --danger: #ff89ae;
+  --surface-shadow: 0 0 0 1px var(--separator);
+}
+
+/* HeroUI 的派生变量在主题根节点统一定义。 */
+:root {
+  --radius: 0.5rem;
+  --field-radius: 0.625rem;
+  --default: var(--surface-secondary);
+  --default-foreground: var(--foreground);
+  --overlay: var(--surface);
   --field-background: var(--surface);
   --field-foreground: var(--foreground);
-  --field-border: oklch(0.88 0.004 286);
-  --radius: 0.625rem;
-  --accent: oklch(0.58 0.14 252);
-  --accent-foreground: oklch(0.99 0 0);
-  --success: oklch(0.63 0.13 152);
-  --success-foreground: oklch(0.99 0 0);
-  --warning: oklch(0.75 0.13 74);
-  --warning-foreground: oklch(0.22 0.01 74);
-  --danger: oklch(0.6 0.17 25);
-  --danger-foreground: oklch(0.99 0 0);
-}
-
-.dark,
-[data-theme="dark"] {
-  --background: oklch(0.178 0.004 286);
-  --surface: oklch(0.216 0.004 286);
-  --surface-secondary: oklch(0.248 0.004 286);
-  --surface-tertiary: oklch(0.272 0.004 286);
-  --foreground: oklch(0.93 0.004 286);
-  --muted: oklch(0.66 0.01 286);
-  --default: oklch(0.278 0.005 286);
-  --default-foreground: oklch(0.93 0.004 286);
-  --border: oklch(0.3 0.005 286);
-  --separator: oklch(0.278 0.005 286);
-  --field-background: oklch(0.198 0.004 286);
-  --field-foreground: var(--foreground);
-  --field-border: oklch(0.305 0.005 286);
-  --radius: 0.625rem;
-  --accent: oklch(0.68 0.12 252);
-  --accent-foreground: oklch(0.19 0.01 252);
-  --success: oklch(0.7 0.12 152);
-  --success-foreground: oklch(0.19 0.01 152);
-  --warning: oklch(0.79 0.12 76);
-  --warning-foreground: oklch(0.2 0.01 76);
-  --danger: oklch(0.63 0.16 25);
-  --danger-foreground: oklch(0.98 0 0);
-  --surface-shadow: 0 0 0 0 transparent;
-  --overlay-shadow: 0 0 1px 0 oklch(1 0 0 / 0.25) inset, 0 8px 24px 0 oklch(0 0 0 / 0.35);
-}
-
-html {
-  color-scheme: dark;
-}
-
-html.light {
-  color-scheme: light;
+  --field-border: var(--border);
+  --field-shadow: inset 0 0 0 1px var(--field-border);
+  --accent-hover: color-mix(in oklab, var(--accent) 90%, var(--foreground));
+  --accent-soft-foreground: color-mix(in oklab, var(--accent) 85%, var(--foreground));
+  --success-foreground: var(--accent-foreground);
+  --warning-foreground: var(--accent-foreground);
+  --danger-foreground: var(--accent-foreground);
+  --focus: var(--accent);
+  accent-color: var(--accent);
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in oklab, var(--foreground) 20%, transparent) transparent;
 }
 
 body {
-  margin: 0;
   min-width: 320px;
-  min-height: 100vh;
+  min-height: 100dvh;
   background: var(--background);
   color: var(--foreground);
   -webkit-font-smoothing: antialiased;
 }
 
-/* 卡片：细边框 + 无阴影，深色下靠 1px 分隔线区分层次 */
-.card {
-  border: 1px solid var(--separator);
-  box-shadow: none;
-  background: var(--surface);
+.card { border-radius: 1rem; }
+.button { border-radius: var(--field-radius); }
+.button--secondary { --button-fg: var(--foreground); }
+.switch__thumb, .switch__control { transition-duration: 180ms; }
+.chip { border-radius: 0.45rem; }
+.button:active, .button[data-pressed="true"] { transform: translateY(1px); }
+.switch { --switch-control-bg: var(--border); }
+.switch__thumb { box-shadow: none; }
+.switch[data-selected="true"] .switch__thumb { background: var(--accent-foreground); }
+
+.native-field {
+  @apply h-9 rounded-field border border-field-border bg-field px-3 text-sm text-foreground transition-shadow;
+}
+:is(.native-field, .input, .select__trigger):focus-visible {
+  outline: 1px solid var(--focus);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--coral) 24%, transparent);
 }
 
-/* 紧凑表格：行高与内边距比默认小一档 */
-.table__cell,
-.table__column {
-  padding-block: 0.45rem;
+.segment {
+  @apply inline-flex w-fit flex-wrap items-center gap-0.5 rounded-field bg-surface-secondary p-1;
 }
-
-/* 滚动条低调处理，悬停时变亮 */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: color-mix(in oklch, var(--foreground) 18%, transparent) transparent;
+.segment > button {
+  @apply rounded-md px-2.5 py-1 text-sm whitespace-nowrap text-muted transition-colors hover:text-foreground;
+}
+.segment > button[aria-pressed="true"] {
+  @apply bg-surface font-semibold text-accent-soft-foreground shadow-xs;
+}
+.button:is([aria-pressed="true"], [aria-current="page"]) {
+  --button-bg: var(--accent-soft);
+  border-color: var(--coral);
+  --button-fg: var(--accent-soft-foreground);
+  color: var(--button-fg);
+  --button-bg-hover: color-mix(in oklab, var(--accent-soft) 93%, var(--accent));
+  font-weight: 600;
+}
+.button.available {
+  --button-bg: var(--success-soft);
+  --button-fg: var(--success);
+  --button-bg-hover: color-mix(in oklab, var(--success-soft) 86%, var(--success));
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
+  *, *::before, *::after {
     transition: none !important;
     animation: none !important;
   }
+  .button:active, .button[data-pressed="true"] { transform: none; }
 }

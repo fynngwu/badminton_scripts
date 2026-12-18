@@ -107,11 +107,11 @@ export function Settings({ app, notify, onReload }: {
         desc="所有平台请求共用同一浏览器兼容配置"
         contentClassName="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm"
       >
-        <label className="flex items-center gap-2 text-xs text-muted">
+        <label className="flex flex-wrap items-center gap-3 text-sm text-muted">
           <span>浏览器配置</span>
           <select
             aria-label="浏览器配置"
-            className="h-8 rounded-lg border border-separator bg-field px-2 text-xs text-foreground"
+            className="native-field max-w-full"
             value={http?.impersonate || ''}
             disabled={busy === 'http'}
             onChange={(event) => changeHttp(event.target.value)}
@@ -139,7 +139,7 @@ export function Settings({ app, notify, onReload }: {
         contentClassName="flex flex-col gap-3"
       >
         <TokenForm tokenSet={tokenSet} notify={notify} onSaved={onReload} />
-        <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted">
+        <div className="flex flex-wrap gap-x-5 gap-y-2 text-sm text-muted">
           <span>账号配置{config?.ready ? '已就绪' : '未生成'}</span>
           <span>{config?.venue_order.length || 0} 个场馆</span>
           {system.syncing && <span className="text-warning">正在同步</span>}
@@ -166,11 +166,8 @@ export function Settings({ app, notify, onReload }: {
         </Panel>
       )}
 
-      <Panel title="外观" desc="深色为默认主题；选择保存在本浏览器" contentClassName="flex flex-col gap-3">
+      <Panel title="外观" desc="默认使用浅色主题，选择会保存在本浏览器" contentClassName="flex flex-col gap-3">
         <ThemeChoice value={theme} onChange={setTheme} />
-        <p className="text-xs text-muted">
-          低亮度中性灰背景、细边框与紧凑间距，状态色只表达运行、警告与失败。
-        </p>
       </Panel>
     </>
   )
@@ -224,7 +221,7 @@ function VidStatus({ vid: pool, busy, onToggle }: {
   const last = pool.stats.at(-1)
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-separator pt-3">
-      <span className="text-xs font-medium">VID 池</span>
+      <span className="text-sm font-medium">VID 池</span>
       <Chip tone={pool.running ? 'success' : 'default'}>{pool.running ? '运行中' : '未运行'}</Chip>
       <span className="text-xs text-muted">队列 <b className="font-semibold text-foreground tabular-nums">{pool.count}</b></span>
       <span className="text-xs text-muted">
@@ -232,7 +229,7 @@ function VidStatus({ vid: pool, busy, onToggle }: {
           {last ? (last.ok ? `${Math.round(last.total_ms || 0)}ms` : '失败') : '-'}
         </b>
       </span>
-      <BusyButton size="sm" variant={pool.running ? 'danger' : 'secondary'}
+      <BusyButton size="sm" variant={pool.running ? 'outline' : 'secondary'}
         busy={busy} onPress={onToggle}>
         {pool.running ? '停止 VID' : '启动 VID'}
       </BusyButton>
@@ -243,8 +240,8 @@ function VidStatus({ vid: pool, busy, onToggle }: {
 function ThemeChoice({ value, onChange }: { value: Theme; onChange: (theme: Theme) => void }) {
   return (
     <div className="flex gap-1.5">
-      {(['dark', 'light'] as const).map((theme) => (
-        <Button key={theme} size="sm" variant={value === theme ? 'primary' : 'secondary'}
+      {(['light', 'dark'] as const).map((theme) => (
+        <Button key={theme} size="sm" variant="outline" aria-pressed={value === theme}
           onPress={() => onChange(theme)}>
           {theme === 'dark' ? '深色' : '浅色'}
         </Button>
@@ -277,7 +274,7 @@ function TokenForm({ tokenSet, notify, onSaved }: {
   }
   return (
     <div className="flex flex-wrap items-end gap-2">
-      <TextField className="min-w-64 flex-1" value={token} onChange={setToken}>
+      <TextField className="min-w-0 basis-64 grow" value={token} onChange={setToken}>
         <Label>手工填写 Token</Label>
         <Input placeholder={tokenSet ? '已配置（粘贴新 Token 覆盖）' : '粘贴 Token'} />
       </TextField>

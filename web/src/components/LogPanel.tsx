@@ -51,12 +51,12 @@ export function LogPanel({ logs, connected }: { logs: LogEntry[]; connected: boo
   return (
     <section
       aria-label="实时日志"
-      className="min-w-0 rounded-xl border border-separator bg-surface px-3"
+      className="min-w-0 rounded-2xl bg-surface px-4 shadow-surface sm:px-5"
     >
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 py-2">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-3 py-4">
         <div className="flex items-center gap-1.5">
           <TerminalIcon className="size-4" />
-          <span className="text-sm font-medium">实时日志</span>
+          <span className="text-base font-semibold">实时日志</span>
         </div>
         <Dot tone={connected ? 'success' : 'warning'}>
           {connected ? 'SSE 已连接' : 'SSE 断开，正在重连'}
@@ -67,14 +67,14 @@ export function LogPanel({ logs, connected }: { logs: LogEntry[]; connected: boo
         {(
           <div className="ml-auto flex flex-wrap items-center gap-1.5">
             {LEVELS.map((level) => (
-              <Button key={level.id} size="sm" className="h-7 px-2 text-xs"
-                variant={view.level === level.id ? 'secondary' : 'ghost'}
+              <Button key={level.id} size="sm" className="h-8 px-3 text-xs"
+                variant="ghost" aria-pressed={view.level === level.id}
                 onPress={() => setView({ level: level.id })}>
                 {level.label}
               </Button>
             ))}
             <Input
-              className="h-7 w-44 text-xs"
+              className="h-9 w-44 text-sm"
               aria-label="搜索日志"
               value={view.q}
               placeholder="搜索日志内容"
@@ -83,27 +83,27 @@ export function LogPanel({ logs, connected }: { logs: LogEntry[]; connected: boo
           </div>
         )}
       </div>
-      <div role="group" aria-label="日志分类" className="flex flex-wrap items-center gap-1.5 pb-2">
-        <Button size="sm" className="h-7 px-2 text-xs"
-          variant={allCategories ? 'secondary' : 'ghost'}
+      <div role="group" aria-label="日志分类" className="flex flex-wrap items-center gap-2 pb-3">
+        <Button size="sm" className="h-8 px-3 text-xs"
+          variant="ghost" aria-pressed={allCategories}
           onPress={() => setView({ categories: [...LOG_CATEGORIES] })}>
           全部
         </Button>
         {LOG_CATEGORIES.map((category) => (
-          <Button key={category} size="sm" className="h-7 px-2 text-xs"
-            variant={view.categories.includes(category) ? 'secondary' : 'ghost'}
+          <Button key={category} size="sm" className="h-8 px-3 text-xs"
+            variant="ghost" aria-pressed={view.categories.includes(category)}
             onPress={() => toggleCategory(category)}>
             {CATEGORY_LABELS[category]}
           </Button>
         ))}
       </div>
       {(
-        <ScrollShadow ref={box} className="h-[calc(100dvh-180px)] overflow-auto pb-2 font-mono text-xs leading-5">
+        <ScrollShadow ref={box} className="h-[calc(100dvh-236px)] min-h-56 overflow-auto border-t border-separator py-3 font-mono text-xs leading-6">
           {shown.length === 0 && <span className="text-muted">暂无日志</span>}
           {shown.map((entry) => (
             <div key={entry.seq} className={`whitespace-pre-wrap break-all ${LEVEL_TEXT[logLevel(entry)]}`}>
               <span className="text-muted">{entry.ts}</span>{' '}
-              <span className={`rounded bg-surface-secondary px-1 text-[10px] uppercase ${LEVEL_TEXT[logLevel(entry)]}`}>
+              <span className={`rounded bg-surface-secondary px-1 text-[11px] uppercase ${LEVEL_TEXT[logLevel(entry)]}`}>
                 {entry.level}
               </span>{' '}
               {entry.msg}

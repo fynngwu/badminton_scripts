@@ -6,12 +6,12 @@ export function TaskQueue({ jobs }: { jobs: Jobs }) {
   const { tasks, holder } = jobs.scheduler
 
   return (
-    <aside className="sticky top-0 hidden h-dvh w-60 shrink-0 flex-col border-l border-separator xl:flex">
-      <div className="flex h-14 shrink-0 items-center gap-2 border-b border-separator px-4">
+    <aside className="sticky top-0 hidden h-dvh w-52 shrink-0 flex-col bg-surface xl:flex">
+      <div className="flex h-16 shrink-0 items-center gap-2 px-5">
         <h2 className="text-sm font-semibold">任务队列</h2>
-        <span className="ml-auto text-xs text-muted tabular-nums">{tasks.length}</span>
+        <span className="ml-auto rounded-md bg-surface-secondary px-2 py-1 text-xs text-muted tabular-nums">{tasks.length}</span>
       </div>
-      <div className="flex flex-1 flex-col gap-1.5 overflow-y-auto p-3">
+      <div className="flex flex-1 flex-col overflow-y-auto px-5">
         {tasks.length === 0
           ? <p className="px-1 py-2 text-xs text-muted">暂无任务</p>
           : tasks.map((task) => (
@@ -32,10 +32,12 @@ function TaskCard({ name, priority, active }: {
   active: boolean
 }) {
   return (
-    <div className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
-      active ? 'border-warning/60 bg-warning-soft' : 'border-separator'}`}>
-      <span className={`min-w-0 flex-1 truncate ${active ? 'font-medium' : ''}`}>{name}</span>
-      <span className={`font-mono tabular-nums ${active ? 'text-warning' : 'text-muted'}`}>{priority}</span>
+    <div className="flex flex-col gap-2 border-b border-separator py-3 text-sm">
+      <span className="break-words font-medium">{name}</span>
+      <div className="flex items-center justify-between text-xs text-muted">
+        <span className={active ? 'text-success' : ''}>{active ? '● 执行中' : '等待中'}</span>
+        <span className="tabular-nums">优先级 {priority}</span>
+      </div>
     </div>
   )
 }

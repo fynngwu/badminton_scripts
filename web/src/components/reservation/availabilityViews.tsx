@@ -36,10 +36,10 @@ export function SlotView({ candidates, busy, onReserve }: ViewProps) {
   return (
     <div className="flex flex-col gap-1.5">
       {group(candidates, (item) => `${item.start}-${item.end}`).map(([slot, items]) => (
-        <div key={slot} className="flex flex-wrap items-center gap-1.5 rounded-lg border border-separator p-2">
+        <div key={slot} className="flex flex-wrap items-center gap-2 border-b border-separator py-3 last:border-0">
           <span className="w-24 shrink-0 font-mono text-xs font-medium">{slot}</span>
           {items.sort((a, b) => courtSort(a.court, b.court)).map((item) => (
-            <BusyButton key={item.court} size="sm" variant="secondary"
+            <BusyButton key={item.court} size="sm" variant="secondary" className="available"
               busy={busy === reserveKey(item.court, item.start, item.end)}
               onPress={() => onReserve(item.court, item.start, item.end)}>
               {item.name}
@@ -58,10 +58,10 @@ export function CourtView({ candidates, busy, onReserve }: ViewProps) {
       {group(candidates, (item) => item.court)
         .sort(([a], [b]) => courtSort(a, b))
         .map(([court, items]) => (
-          <div key={court} className="flex flex-wrap items-center gap-1.5 rounded-lg border border-separator p-2">
+          <div key={court} className="flex flex-wrap items-center gap-2 border-b border-separator py-3 last:border-0">
             <span className="w-20 shrink-0 text-xs font-medium">{items[0].name}</span>
             {items.map((item) => (
-              <BusyButton key={`${item.start}-${item.end}`} size="sm" variant="secondary"
+              <BusyButton key={`${item.start}-${item.end}`} size="sm" variant="secondary" className="available"
                 busy={busy === reserveKey(item.court, item.start, item.end)}
                 onPress={() => onReserve(item.court, item.start, item.end)}>
                 {item.start}-{item.end}
@@ -88,7 +88,7 @@ export function MatrixView({ venue, results, candidates, busy, onReserve }: View
           <tr>
             <th className="sticky left-0 z-10 bg-surface px-2 py-1.5 text-left font-medium text-muted">预约时段</th>
             {columns.map(({ no, name }) => (
-              <th key={no} className="px-1.5 py-1.5 text-center font-medium">
+              <th key={no} className="px-1.5 py-2.5 text-center font-medium">
                 {name}
                 {!queried.has(no) && <span className="ml-1 text-[10px] text-muted">未查询</span>}
               </th>
@@ -98,21 +98,21 @@ export function MatrixView({ venue, results, candidates, busy, onReserve }: View
         <tbody>
           {rows.map((row) => (
             <tr key={row}>
-              <th className="sticky left-0 z-10 bg-surface px-2 py-1 text-left font-mono font-normal">{row}</th>
+              <th className="sticky left-0 z-10 bg-surface px-2 py-1 text-left font-medium tabular-nums">{row}</th>
               {columns.map(({ no }) => {
                 const item = index.get(`${row}/${no}`)
                 return (
                   <td key={no} className="px-1 py-1 text-center">
                     {item ? (
-                      <BusyButton size="sm" variant="secondary" className="min-w-9 px-0"
+                      <BusyButton size="sm" variant="secondary" className="available w-full min-w-11 px-0"
                         aria-label={`预约 ${item.name} ${item.start}-${item.end}`}
                         busy={busy === reserveKey(item.court, item.start, item.end)}
                         onPress={() => onReserve(item.court, item.start, item.end)}>
                         <span className="text-success">✓</span>
                       </BusyButton>
                     ) : (
-                      <span className={queried.has(no) ? 'text-muted/50' : 'text-muted/25'}
-                        title={queried.has(no) ? '不可预约' : '尚未查询'}>·</span>
+                      <span className={queried.has(no) ? 'text-muted' : 'text-muted/25'}
+                        title={queried.has(no) ? '不可预约' : '尚未查询'}>—</span>
                     )}
                   </td>
                 )
@@ -138,10 +138,10 @@ export function TimelineView({ venue, results, busy, onReserve }: ViewProps) {
       {rows.map((result) => {
         const free = freeSpans(result, venue.rules)
         return (
-          <div key={result.court} className="flex flex-col gap-1 rounded-lg border border-separator p-2">
+          <div key={result.court} className="flex flex-col gap-2 border-b border-separator py-3 last:border-0">
             <div className="flex items-center gap-2">
               <span className="w-20 shrink-0 text-xs font-medium">{result.name}</span>
-              <div className="relative h-5 flex-1 overflow-hidden rounded bg-default">
+              <div className="relative h-3 flex-1 overflow-hidden rounded-full bg-default">
                 {free.map((item) => (
                   <span key={`${item.start}-${item.end}`}
                     className="absolute inset-y-0 bg-success/70"
@@ -156,7 +156,7 @@ export function TimelineView({ venue, results, busy, onReserve }: ViewProps) {
                     ? null : `${result.court}/${item.start}`)}
                   className={`rounded-md border px-2 py-0.5 font-mono text-xs transition-colors ${
                     open === `${result.court}/${item.start}`
-                      ? 'border-success text-success' : 'border-separator text-muted hover:text-foreground'}`}>
+                      ? 'border-success bg-success-soft text-success' : 'border-separator text-muted hover:text-foreground'}`}>
                   {item.start}-{item.end} 空闲
                 </button>
               ))}
@@ -188,7 +188,7 @@ function SlotPicker({ court, name, span, rules, busy, onReserve }: {
       <Chip tone="default">{name} 选择时段</Chip>
       <span className="text-xs text-muted">共 {slots.length} 个合法时段</span>
       {slots.map((slot) => (
-        <BusyButton key={`${slot.start}-${slot.end}`} size="sm" variant="secondary"
+        <BusyButton key={`${slot.start}-${slot.end}`} size="sm" variant="secondary" className="available"
           busy={busy === reserveKey(court, slot.start, slot.end)}
           onPress={() => onReserve(court, slot.start, slot.end)}>
           {slot.start}-{slot.end} · {duration(slot.start, slot.end)} 分
